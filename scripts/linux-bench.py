@@ -86,12 +86,17 @@ def launch(args, plan, env_extra, label, hidden=None):
         # 2560x1440 outputs (visible to the compositor, so presentation isn't throttled, but
         # off the user's screens, without focus).
         env["SDL_APP_ID"] = {"4k": "dsbench4k", "2k": "dsbench2k"}[getattr(args, "res", "4k")]
+        # Test runs are silent: their audio stream gets its own name, so the mute (which
+        # WirePlumber remembers per name) never carries over to the player's own "dsport" games.
+        env["SDL_APP_NAME"] = "dsbench"
     env.update(env_extra)
     before = set(RUNS.iterdir()) if RUNS.exists() else set()
     log = open(BENCH / f".stdout-{label}", "w")
     p = subprocess.Popen([str(binary(args)), "--control", str(ctl), "--app", GAME], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     if hidden:
         threading.Thread(target=fullscreen_on_headless, args=(p.pid,), daemon=True).start()
+        if not getattr(args, "sound", False):
+            threading.Thread(target=mute_bench_audio, args=(p,), daemon=True).start()
     run_dir = None
     for _ in range(60):
         time.sleep(1)
@@ -574,6 +579,19 @@ def cmd_vdiff(args):
     return res
 
 
+def mute_bench_audio(p):
+    """Keep the run's audio stream (application.name "dsbench") muted while it runs. Audio still
+    plays into the sound server, so underrun measurements are unchanged; only the output is silent."""
+    while p.poll() is None:
+        try:
+            for si in json.loads(subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"], capture_output=True, text=True, timeout=5).stdout or "[]"):
+                if si.get("properties", {}).get("application.name") == "dsbench" and not si.get("mute"):
+                    subprocess.run(["pactl", "set-sink-input-mute", str(si["index"]), "1"], capture_output=True, timeout=5)
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+
 def fullscreen_on_headless(pid, timeout=90.0):
     """Fullscreen the game's window on its headless output by address (no focus change): the
     window opens floating at 1100x760 there, and the game renders at the window's size."""
@@ -596,6 +614,7 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--binary")
     a.add_argument("--visible", action="store_true", help="open on the user's screen (no SDL_APP_ID)")
+    a.add_argument("--sound", action="store_true", help="don't mute test runs' audio")
     a.add_argument("--res", choices=["4k", "2k"], default="4k", help="the headless output to run on (dsbench4k / dsbench2k)")
     s = a.add_subparsers(dest="cmd", required=True)
     r = s.add_parser("record"); r.add_argument("name")
