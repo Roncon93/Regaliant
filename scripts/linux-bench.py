@@ -16,7 +16,8 @@ Each run boots straight to the recording's start (movies cut, the title and Cont
 the title's automation, `cp11_gameLoad` of the recorded state), makes the player invulnerable
 and enemies harmless, replays the camera one recorded frame per frame, and quits. The player's
 saves are restored after each run. The game directory is never written."""
-import argparse, json, threading, os, re, shutil, statistics, subprocess, sys, tarfile, time
+import argparse
+import atexit, json, threading, os, re, shutil, statistics, subprocess, sys, tarfile, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -82,8 +83,8 @@ def launch(args, plan, env_extra, label, hidden=None):
     if hidden:
         # (The window's class: a Hyprland rule may open it on an unseen workspace without focus.
         # Not for recordings, which the player plays.)
-        # dsbench4k / dsbench2k: session-only Hyprland rules put these on headless 3840x2160 /
-        # 2560x1440 outputs (visible to the compositor, so presentation isn't throttled, but
+        # dsbench4k / dsbench2k: headless_up() makes a 3840x2160 / 2560x1440 headless display for this run only and
+        # puts the window there (visible to the compositor, so presentation isn't throttled, but
         # off the user's screens, without focus).
         env["SDL_APP_ID"] = {"4k": "dsbench4k", "2k": "dsbench2k"}[getattr(args, "res", "4k")]
         # Test runs are silent: their audio stream gets its own name, so the mute (which
@@ -92,8 +93,11 @@ def launch(args, plan, env_extra, label, hidden=None):
     env.update(env_extra)
     before = set(RUNS.iterdir()) if RUNS.exists() else set()
     log = open(BENCH / f".stdout-{label}", "w")
+    if hidden:
+        out = headless_up(getattr(args, "res", "4k"))
     p = subprocess.Popen([str(binary(args)), "--control", str(ctl), "--app", GAME], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     if hidden:
+        threading.Thread(target=headless_down_after, args=(p, out), daemon=True).start()
         threading.Thread(target=fullscreen_on_headless, args=(p.pid,), daemon=True).start()
         if not getattr(args, "sound", False):
             threading.Thread(target=mute_bench_audio, args=(p,), daemon=True).start()
@@ -577,6 +581,40 @@ def cmd_vdiff(args):
             shutil.rmtree(dirs[k])
         print(f"deleted the frames of {args.b} (A and the noise run kept for further comparisons; delete them with --keep off on their last use)")
     return res
+
+
+HEADLESS = {"4k": ("dsbench4k", "3840x2160@60", "20000x0", 41), "2k": ("dsbench2k", "2560x1440@60", "26000x0", 51)}
+_made_outputs = set()
+
+
+def headless_up(res):
+    """Create the run's virtual (headless) display only for this run: it exists while the game
+    runs and is removed when it exits, so the player's own games never open on it."""
+    name, mode, pos, ws = HEADLESS[res]
+    have = json.loads(subprocess.run(["hyprctl", "monitors", "all", "-j"], capture_output=True, text=True, timeout=5).stdout or "[]")
+    if not any(m.get("name") == name for m in have):
+        subprocess.run(["hyprctl", "output", "create", "headless", name], capture_output=True, timeout=5)
+        _made_outputs.add(name)
+    subprocess.run(["hyprctl", "eval", 'hl.monitor({ output = "%s", mode = "%s", position = "%s", scale = 1 })' % (name, mode, pos)], capture_output=True, timeout=5)
+    subprocess.run(["hyprctl", "eval", 'hl.workspace_rule({ workspace = "%d", monitor = "%s" })' % (ws, name)], capture_output=True, timeout=5)
+    subprocess.run(["hyprctl", "eval", 'hl.window_rule({ match = { class = "^%s$" }, workspace = "%d silent", no_initial_focus = true })' % (name, ws)], capture_output=True, timeout=5)
+    return name
+
+
+def headless_down(name):
+    subprocess.run(["hyprctl", "output", "remove", name], capture_output=True, timeout=5)
+    _made_outputs.discard(name)
+
+
+def headless_down_after(p, name):
+    p.wait()
+    headless_down(name)
+
+
+@atexit.register
+def _headless_cleanup():
+    for name in list(_made_outputs):
+        headless_down(name)
 
 
 def mute_bench_audio(p):
