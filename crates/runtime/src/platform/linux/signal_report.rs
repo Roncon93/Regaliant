@@ -1,7 +1,7 @@
 //! Fatal-only diagnostics. Read current mappings at the fault, including dlopen'd drivers.
 //! No loader lock, allocation, logger, TLS or file formatting in the signal path.
 use super::Line;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
 static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
 struct Slot {
@@ -72,11 +72,27 @@ unsafe fn read_memory(addr: u64, bytes: &mut [u8]) -> usize {
     unsafe { libc::syscall(libc::SYS_process_vm_readv, libc::getpid(), &local, 1, &remote, 1, 0).max(0) as usize }
 }
 
+/// The report's buffers (about 10 KB). Static, not on the stack: the faulting thread may be a
+/// driver's or std's with a small alternate signal stack (Rust's is a few KB), where a 10 KB
+/// frame faults at its first probe and the handler re-enters itself until the stack is gone.
+struct Scratch { l: Line, note: Line, message: [u8; 512], buf: [u8; 4096], row: [u8; 1536] }
+struct Shared(std::cell::UnsafeCell<Scratch>);
+unsafe impl Sync for Shared {}
+static SCRATCH: Shared = Shared(std::cell::UnsafeCell::new(Scratch {
+    l: Line { bytes: [0; 2048], used: 0 }, note: Line { bytes: [0; 2048], used: 0 },
+    message: [0; 512], buf: [0; 4096], row: [0; 1536],
+}));
+/// One report per process. A second fault (another thread's, or one inside the report) returns
+/// at once and its handler exits.
+static REPORTING: AtomicBool = AtomicBool::new(false);
+
 pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
+    if REPORTING.swap(true, Ordering::AcqRel) { return; }
+    let Scratch { l, note, message, buf, row } = unsafe { &mut *SCRATCH.0.get() };
     let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
     let mut name = [0u8; 16];
     unsafe { libc::syscall(libc::SYS_prctl, libc::PR_GET_NAME, name.as_mut_ptr(), 0, 0, 0); }
-    let mut l = Line { bytes: [0; 2048], used: 0 };
+    l.used = 0;
     l.text(b"fault tid="); l.hex(tid as u64); l.text(b" name=");
     l.text(&name[..name.iter().position(|b| *b == 0).unwrap_or(name.len())]);
     l.text(b"\nrip bytes:");
@@ -86,18 +102,17 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
         l.text(&[b' ', b"0123456789abcdef"[(b >> 4) as usize], b"0123456789abcdef"[(b & 15) as usize]]);
     }
     if n == 0 { l.text(b" unreadable"); }
-    l.text(b"\n"); unsafe { emit(&l, fd); }
+    l.text(b"\n"); unsafe { emit(l, fd); }
     // NVIDIA's compiler fatal callback takes a message pointer in RSI. Read it safely even
     // for other faults; never dereference a register directly or assume it is a C string.
-    let mut message = [0u8; 512];
-    let n = unsafe { read_memory(rsi, &mut message) };
+    let n = unsafe { read_memory(rsi, message) };
     if n != 0 {
         l.used = 0; l.text(b"rsi pointee (printable; may be compiler diagnostic): ");
         for &b in &message[..n] {
             if b == 0 { break; }
             l.text(&[if b.is_ascii_graphic() || b == b' ' { b } else { b'.' }]);
         }
-        l.text(b"\n"); unsafe { emit(&l, fd); }
+        l.text(b"\n"); unsafe { emit(l, fd); }
     }
     // Stream /proc, rather than a fixed full snapshot that truncates late mappings or one
     // captured at startup before the driver loads its compiler. Bounded memory, raw syscalls.
@@ -105,8 +120,6 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
     let mut compiler = false;
     let mut found = [false; 25];
     if maps >= 0 {
-        let mut buf = [0u8; 4096];
-        let mut row = [0u8; 1536];
         let mut used = 0;
         loop {
             let n = unsafe { libc::syscall(libc::SYS_read, maps, buf.as_mut_ptr(), buf.len()) };
@@ -121,7 +134,7 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
                         l.used = 0;
                         if i == 0 { l.text(b"rip mapping "); } else { l.text(b"stack["); l.hex((i - 1) as u64); l.text(b"] mapping "); }
                         l.hex(addr); l.text(b" file_offset="); l.hex(offset + addr - base);
-                        l.text(b" "); l.text(&row[..used]); l.text(b"\n"); unsafe { emit(&l, fd); }
+                        l.text(b" "); l.text(&row[..used]); l.text(b"\n"); unsafe { emit(l, fd); }
                     }
                 }
                 used = 0;
@@ -132,13 +145,13 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
     for (i, addr) in std::iter::once(rip).chain(words.iter().copied()).enumerate() {
         if !found[i] {
             l.used = 0; l.text(b"unmapped address index (rip=0): "); l.hex(i as u64);
-            l.text(b" address="); l.hex(addr); l.text(b"\n"); unsafe { emit(&l, fd); }
+            l.text(b" address="); l.hex(addr); l.text(b"\n"); unsafe { emit(l, fd); }
         }
     }
     for s in &COMPILES {
         let owner = s.tid.load(Ordering::Acquire);
         if owner <= 0 { continue; }
-        let mut note = Line { bytes: [0; 2048], used: 0 };
+        note.used = 0;
         for b in &s.text {
             let b = b.load(Ordering::Relaxed);
             if b == 0 { break; }
@@ -147,7 +160,7 @@ pub(super) unsafe fn fatal(rip: u64, rsi: u64, words: &[u64], fd: i32) {
         if s.tid.load(Ordering::Acquire) != owner { continue; }
         l.used = 0; l.text(b"active pipeline tid="); l.hex(owner as u64);
         l.text(if owner == tid { b" (faulting thread): " } else { b" (other thread; not attributed): " });
-        l.text(&note.bytes[..note.used]); l.text(b"\n"); unsafe { emit(&l, fd); }
+        l.text(&note.bytes[..note.used]); l.text(b"\n"); unsafe { emit(l, fd); }
         // Only a confirmed compiler mapping on the caller's own thread. Never blacklist all
         // in-flight compiles because an internal driver worker died without attribution.
         if compiler && owner == tid && CRASH_FD.load(Ordering::Relaxed) >= 0 {
@@ -195,6 +208,47 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
             assert_eq!(out.status.code(), Some(132), "{}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(note, "c0000000000000123 test-driver compute pipeline\n");
+        }
+    }
+    /// NVIDIA 620.85's compiler aborts (ud2) on a thread whose alternate signal stack is small,
+    /// not one of ours. The report must still finish, attribute the pipeline and exit 132,
+    /// rather than fault in its own frame and re-enter until the stack is gone (SIGSEGV).
+    #[test]
+    fn compiler_fault_on_a_small_signal_stack_still_reports() {
+        const CHILD: &str = "REGALIANT_SMALL_STACK_FAULT_TEST";
+        if let Some(path) = std::env::var_os(CHILD) {
+            use std::os::fd::AsRawFd;
+            let root = std::path::PathBuf::from(path);
+            super::super::ensure_installed().unwrap();
+            // 16 KiB above a guard page, as a driver or std thread might have.
+            const SIZE: usize = 16 * 1024;
+            unsafe {
+                let mem = libc::mmap(std::ptr::null_mut(), SIZE + 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+                assert_ne!(mem, libc::MAP_FAILED);
+                assert_eq!(libc::mprotect(mem, 4096, libc::PROT_NONE), 0);
+                let st = libc::stack_t { ss_sp: mem.cast::<u8>().add(4096).cast(), ss_flags: 0, ss_size: SIZE };
+                assert_eq!(libc::sigaltstack(&st, std::ptr::null_mut()), 0);
+            }
+            super::compiler_crash_file(&root.join("crashed.txt"));
+            let _note = super::CompileNote::new("g0000000000000456 test-driver graphics pipeline");
+            let path = root.join("libnvidia-gpucomp.so.test");
+            std::fs::write(&path, [0x0f, 0x0b]).unwrap();
+            let file = std::fs::File::open(path).unwrap();
+            unsafe {
+                let code = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE, file.as_raw_fd(), 0);
+                assert_ne!(code, libc::MAP_FAILED);
+                std::mem::transmute::<*mut libc::c_void, extern "C" fn()>(code)();
+            }
+        } else {
+            let root = std::env::temp_dir().join(format!("regaliant-small-stack-fault-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "platform::signals::report::tests::compiler_fault_on_a_small_signal_stack_still_reports", "--nocapture"])
+                .env(CHILD, &root).output().unwrap();
+            let note = std::fs::read_to_string(root.join("crashed.txt")).unwrap_or_default();
+            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(out.status.code(), Some(132), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(note, "g0000000000000456 test-driver graphics pipeline\n");
         }
     }
     #[test]
