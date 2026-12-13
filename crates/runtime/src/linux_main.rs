@@ -435,8 +435,8 @@ fn run() -> Result<(), String> {
                 // Mapping changes (the stutter's writers on the kernel's mmap_lock), cumulative:
                 // load-independent counts for A/Bs on a busy machine.
                 let h: Vec<u64> = mem::HOST_CALLS.iter().map(|c| c.load(Relaxed)).collect();
-                let [sp_over, sp_unmap, sp_prot, sp_inplace] = crate::sections::split_counts();
-                info!("Linux mapping: {seconds}s map_gen={} commits={} commit_us={} decommits={} decommit_us={} protects={} protect_us={} unmaps={} unmap_us={} splits_over={sp_over} splits_unmapped={sp_unmap} splits_protected={sp_prot} splits_in_place={sp_inplace}",
+                let [sp_over, sp_unmap, sp_prot] = crate::sections::split_counts();
+                info!("Linux mapping: {seconds}s map_gen={} commits={} commit_us={} decommits={} decommit_us={} protects={} protect_us={} unmaps={} unmap_us={} splits_over={sp_over} splits_unmapped={sp_unmap} splits_protected={sp_prot}",
                     mem::MAP_GEN.load(Relaxed), h[0], h[1] / 1000, h[2], h[3] / 1000, h[5], h[6] / 1000, h[7], h[8] / 1000);
             }
             if let Some(v) = vmstat_line() { info!("Linux vmstat: {seconds}s {v} thp_disabled={}", THP_DISABLED.load(Relaxed)); }

@@ -13,7 +13,11 @@ import json, re, statistics, sys
 from datetime import datetime
 from pathlib import Path
 
-RESULTS = Path(__file__).resolve().parent.parent / "local-data/linux-port/bench-results"
+import os
+_REPO = Path(__file__).resolve().parent.parent
+# Same place as linux-bench.py: beside the other linux-port data (a worktree under it, or the repo).
+_LP = _REPO.parent if _REPO.parent.name == "linux-port" else _REPO / "local-data/linux-port"
+RESULTS = Path(os.environ.get("DS_BENCH_RESULTS", _LP / "bench-results"))
 MAP = re.compile(r"Linux mapping: (\d+)s (.*)")
 NOTE = re.compile(r"control: 'note (bench-start|bench-end)'")
 
@@ -57,14 +61,20 @@ def mean_load(loadlog, start, seconds):
 
 
 def run_start(run_dir):
-    # linux-runs/<YYYYmmdd-HHMMSS>-<pid>
-    m = re.match(r"\d{8}-(\d\d)(\d\d)(\d\d)-", Path(run_dir).name)
-    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) if m else None
+    # linux-runs/<YYYYmmdd-HHMMSS>-<pid>, in UTC; the load log is in local time
+    m = re.match(r"(\d{8}-\d{6})-", Path(run_dir).name)
+    if not m:
+        return None
+    from datetime import timezone
+    t = datetime.strptime(m[1], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).astimezone()
+    return t.hour * 3600 + t.minute * 60 + t.second
 
 
 def load(route, label):
     out = []
-    for p in sorted((RESULTS / route).glob(f"{label}-r*-0.json"), key=lambda p: int(re.search(r"-r(\d+)-0\.json$", p.name)[1])):
+    # `ab` writes <label>-<n>.json; hand-run pairs were <label>-r<n>-0.json
+    files = list((RESULTS / route).glob(f"{label}-r*-0.json")) or [p for p in (RESULTS / route).glob(f"{label}-*.json") if re.fullmatch(rf"{re.escape(label)}-\d+\.json", p.name)]
+    for p in sorted(files, key=lambda p: [int(x) for x in re.findall(r"\d+", p.name[len(label):])]):
         out.append(json.loads(p.read_text()))
     return out
 
@@ -76,7 +86,7 @@ def main():
         i = args.index("--load"); loadlog = args[i + 1]; del args[i:i + 2]
     route, la, lb = args
     ra, rb = load(route, la), load(route, lb)
-    keys = ["commits", "decommits", "protects", "unmaps", "splits_over", "splits_unmapped", "splits_protected", "splits_in_place"]
+    keys = ["commits", "decommits", "protects", "unmaps", "splits_over", "splits_unmapped", "splits_protected"]
     ratios, rows = [], []
     for i, (a, b) in enumerate(zip(ra, rb)):
         if not (a.get("ok") and b.get("ok")):
