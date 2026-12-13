@@ -32,13 +32,12 @@ _LP = REPO.parent if REPO.parent.name == "linux-port" else REPO / "local-data/li
 RESULTS = Path(os.environ.get("DS_BENCH_RESULTS", _LP / "bench-results"))
 SKIP = "attract_movie,logo_intro"
 
-BOOT = [
-    'wait 3.0',
-    'print "dsport-control: press cross 6"',
-    'wait 3.0',
-    'print "dsport-control: press cross 6"',
-    'wait 2.0',
-    'print "dsport-control: press cross 6"',
+# Title -> Continue -> in game. Three presses suffice on an idle machine, but under load the
+# front end comes up later than fixed waits expect and the presses are lost (three runs never
+# reached the world, 2026-12-04..06). So keep pressing for ~40 s: extra presses before the
+# menu do nothing, during loading are ignored, and in game at most roll the player, whose
+# state `cp11_gameLoad` then replaces anyway.
+BOOT = ['wait 3.0'] + ['print "dsport-control: press cross 6"', 'wait 2.5'] * 16 + [
     'waitForLevelLoading',
     'waitForResourceLoading',
 ]
@@ -95,7 +94,13 @@ def launch(args, plan, env_extra, label, hidden=None):
     log = open(BENCH / f".stdout-{label}", "w")
     if hidden:
         out = headless_up(getattr(args, "res", "4k"))
-    p = subprocess.Popen([str(binary(args)), "--control", str(ctl), "--app", GAME], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    cmd = [str(binary(args)), "--control", str(ctl), "--app", GAME]
+    if hidden and shutil.which("systemd-run"):
+        # The run's own scope with 10x the default CPU weight: when other work contends for the
+        # CPUs, the game is served first and the other work gets the rest (nothing else is
+        # paused, reniced or pinned). systemd-run execs the game, so p.pid is the game's.
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"CPUWeight={os.environ.get('DS_BENCH_CPU_WEIGHT', '1000')}"] + cmd
+    p = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     if hidden:
         threading.Thread(target=headless_down_after, args=(p, out), daemon=True).start()
         threading.Thread(target=fullscreen_on_headless, args=(p.pid,), daemon=True).start()
