@@ -439,7 +439,6 @@ fn run() -> Result<(), String> {
                 info!("Linux mapping: {seconds}s map_gen={} commits={} commit_us={} decommits={} decommit_us={} protects={} protect_us={} unmaps={} unmap_us={} splits_over={sp_over} splits_unmapped={sp_unmap} splits_protected={sp_prot} splits_in_place={sp_inplace}",
                     mem::MAP_GEN.load(Relaxed), h[0], h[1] / 1000, h[2], h[3] / 1000, h[5], h[6] / 1000, h[7], h[8] / 1000);
             }
-            info!("Linux pre_copy: {seconds}s cross_refused_inflight={} cross_refused_gpu_pages={}", gpu::exec::PRE_INFLIGHT_REFUSED.load(Relaxed), gpu::exec::PRE_GPU_PAGES_REFUSED.load(Relaxed));
             if let Some(v) = vmstat_line() { info!("Linux vmstat: {seconds}s {v} thp_disabled={}", THP_DISABLED.load(Relaxed)); }
             if let Some([x, y, z]) = crate::camhook::player_pos() { info!("Linux position: {seconds}s at {x:.1} {y:.1} {z:.1}"); }
             if platform::write_watch::play_telemetry() {
