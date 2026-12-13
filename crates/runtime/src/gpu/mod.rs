@@ -35,7 +35,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 190] = [
+    static ALL: [Tunable; 191] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -226,6 +226,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
+        Tunable { name: "pre_cross", env: "DS_PRE_CROSS", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -329,6 +330,15 @@ pub mod tune {
     #[inline]
     pub fn pre_max() -> u64 {
         get(15)
+    }
+
+    /// Batch-start copies (`Exec::pre_copy`) also refused for memory another queue's unfinished
+    /// batch writes, or that any queue's GPU work writes in 0x70_0000_0000..0x74_0000_0000
+    /// (ported from PriSm5 065bd273 by Andrew Duncan: stale character vertices on macOS).
+    /// 0 = off (as before).
+    #[inline]
+    pub fn pre_cross() -> bool {
+        get(190) != 0
     }
 
     /// Diagnosis only (1; breaks rendering): written buffer bindings too large

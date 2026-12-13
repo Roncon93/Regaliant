@@ -285,6 +285,17 @@ pub fn try_split_in_place(base: u64, at: u64, end: u64) -> bool {
     false
 }
 
+/// View splits so far for the heartbeat: [mappings over a part, parts unmapped, parts
+/// protected, splits in place].
+pub fn split_counts() -> [u64; 4] {
+    let n: Vec<u64> = SPLITS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    #[cfg(target_os = "linux")]
+    let inplace = IN_PLACE_SPLITS.load(Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    let inplace = 0;
+    [n[0], n[1], n[2], inplace]
+}
+
 /// Splits so far and the last one (diagnostics).
 pub fn split_line() -> String {
     let (lo, hi, at) = *LAST_SPLIT.lock();
