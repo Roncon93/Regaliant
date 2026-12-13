@@ -5164,7 +5164,7 @@ impl Images {
                     // went (diagnosis, as for the CPU path's).
                     let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
                     let now = std::time::Instant::now();
-                    if ms(t_start, now) >= 30.0 {
+                    if ms(t_start, now) >= upload_diag_ms(30.0) {
                         crate::info!(
                             "images: GPU-detiled upload of {:#x} {}x{}x{} {:?} ({} parts, {} KiB{}) took {:.0} ms: held pages' release {c4_ms:.0}, write marks {take_ms:.0}, the rest before the choice {:.0}, choosing {:.0} (table and import windows {:.0}, reader lock {:.0}, the rest: queries, hashes), recording and submitting {:.0}, the first upload's hashes {:.0}",
                             t.base,
@@ -5275,7 +5275,7 @@ impl Images {
                     // Batched uploads of 50 ms or more: where their time went (diagnosis).
                     let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
                     let now = std::time::Instant::now();
-                    if ms(t_start, now) >= 50.0 {
+                    if ms(t_start, now) >= upload_diag_ms(50.0) {
                         crate::info!(
                             "images: batched upload of {:#x} {}x{}x{} {:?} ({} parts, {} KiB{}, the GPU path {}) took {:.0} ms: held pages' release {c4_ms:.0}, write marks {take_ms:.0}, choosing {:.0} (table {:.0}, reader lock {:.0}, the rest: queries, hashes), staging buffer {:.0}, detiling {:.0}, the rest {:.0}",
                             t.base,
@@ -5316,7 +5316,7 @@ impl Images {
         // Uploads of 50 ms or more: where their time went (diagnosis).
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
         let now = std::time::Instant::now();
-        if ms(t_start, now) >= 50.0 {
+        if ms(t_start, now) >= upload_diag_ms(50.0) {
             crate::info!(
                 "images: upload of {:#x} {}x{}x{} {:?} ({} parts, {} KiB) took {:.0} ms: held pages' release {c4_ms:.0}, write marks {take_ms:.0}, choosing {:.0} (table {:.0}, reader lock {:.0}, the rest: queries, hashes), staging buffer {:.0}, detiling {:.0}, transfer {:.0}, freeing {:.0}",
                 t.base,
@@ -6969,8 +6969,10 @@ impl Images {
                 self.report(format!("image {:#x} overwritten through a buffer: guest memory not readable", k.base));
                 continue;
             }
+            let t_scan = std::time::Instant::now();
             let bytes = unsafe { std::slice::from_raw_parts(k.base as *const u8, span as usize) };
             let zero = bytes.chunks(4096).all(|c| c.iter().fold(0u8, |a, &x| a | x) == 0);
+            let scan_ms = t_scan.elapsed().as_secs_f64() * 1e3;
             let how = if zero {
                 let format = k.format;
                 self.one_shot(|cmd| unsafe {
@@ -6999,6 +7001,10 @@ impl Images {
                 self.report(format!("image {:#x} ({:?}) overwritten through a buffer with non-zero data: not applied", k.base, k.format));
                 continue;
             };
+            let total_ms = t_scan.elapsed().as_secs_f64() * 1e3;
+            if total_ms >= upload_diag_ms(f64::INFINITY) {
+                crate::info!("images: reload of overwritten {:#x} {}x{} {:?} ({} KiB) {how} took {total_ms:.1} ms: zero scan {scan_ms:.1}", k.base, k.width, k.height, k.format, span >> 10);
+            }
             static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
             if SEEN.lock().get_or_insert_with(Default::default).insert(k.base) {
                 crate::info!("images: {:#x} {}x{}x{} {:?} overwritten through a buffer view of its memory: {how}", k.base, k.width, k.height, k.layers, k.format);
@@ -8846,4 +8852,11 @@ mod refresh_completion_tests {
         assert!(!super::super::track::is_dirty(new_job.region));
         super::super::track::unwatch(new_job.region);
     }
+}
+
+/// `DS_UPLOAD_DIAG_MS=N` (boot): log where an upload's time went from N ms on, not only for
+/// the slowest (30 or 50 ms); also the overwritten-image reloads (`reload_overwritten`).
+fn upload_diag_ms(default: f64) -> f64 {
+    static V: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("DS_UPLOAD_DIAG_MS").ok().and_then(|v| v.parse().ok())).unwrap_or(default)
 }
