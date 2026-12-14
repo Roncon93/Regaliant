@@ -78,6 +78,7 @@ fn run() -> Result<(), String> {
     let mut app = std::env::var_os("DS_GAME_DIR").map(PathBuf::from);
     let mut scatter_check = None;
     let mut load_only = false;
+    let mut native_prepare = false;
     let mut headless = false;
     let mut offscreen = false;
     let mut run_seconds = None;
@@ -124,6 +125,7 @@ fn run() -> Result<(), String> {
             Some("--rpc") => rpc_path = Some(PathBuf::from(args.next().ok_or("--rpc needs a socket path")?)),
             Some("--relay-newgame") => relay = true,
             Some("--relay-continue") => { relay = true; relay_continue = true; },
+            Some("--native-prepare") => native_prepare = true,
             Some("--headless") => headless = true,
             Some("--offscreen") => offscreen = true,
             Some("--run-seconds") => {
@@ -151,8 +153,15 @@ fn run() -> Result<(), String> {
         let code = platform::prepare::run(&app.ok_or("--app <game-folder> is required")?, threads, prepare_seconds.unwrap_or(14400))?;
         std::process::exit(code);
     }
+    // (The native renderer's switches, `DS_RENDERER=native`; its preparation runs with them, as
+    // play does, so its exact write-back marks are play's.)
+    if native_prepare && std::env::var_os("DS_RENDERER").is_none() {
+        unsafe { std::env::set_var("DS_RENDERER", "native") };
+    }
+    unsafe { apply_renderer_defaults() };
+    info!("{}", renderer_line());
     if prepare_seconds.is_some() { return Err("--prepare-seconds requires --prepare-shaders".into()); }
-    if prepare_stage.is_none() && (prepare_root.is_some() || prepare_chunk.is_some() || progress.is_some()) { return Err("internal preparation arguments require --prepare-play".into()); }
+    if prepare_stage.is_none() && (prepare_root.is_some() || prepare_chunk.is_some() || (progress.is_some() && !native_prepare)) { return Err("internal preparation arguments require --prepare-play".into()); }
     if prepare_stage.is_some() && (headless || load_only || relay || precompile.is_some() || pb_check.is_some() || !offscreen) { return Err("--prepare-play needs its isolated --offscreen child".into()); }
     if let Some((input, output)) = scatter_check {
         if let Some(app) = &app {
@@ -207,6 +216,9 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     // Environment-backed setup must precede log::init, which starts a flush thread.
     if std::env::var_os("DS_SECTIONS").is_none() { unsafe { std::env::set_var("DS_SECTIONS", "1"); } }
+    // (The native renderer's preparation, `native_rt::libprep`: its own device, main's renderer
+    // never started.)
+    if native_prepare { headless = true; }
     if headless || load_only { unsafe { std::env::set_var("DS_GPU", "0"); } }
     else { gpu::exec::default_on(); }
     audio::SPATIAL.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -265,7 +277,16 @@ fn run() -> Result<(), String> {
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());
     if offscreen { gpu::tune::set("headless_present", 0); }
-    if !headless && !load_only {
+    if !headless && !load_only && native_rt::own() {
+        // (The native renderer on its own: the SDL window alone, main's device never made; the
+        // native device's instance takes SDL's surface extensions, its presenter the window.)
+        if offscreen { return Err("the native renderer has no --offscreen mode on Linux".into()); }
+        gpu::vk::present::init_window_only("Regaliant - Demon's Souls")?;
+        let _ = ::native::gpu::WINDOW_EXTS.set(gpu::vk::window::instance_extensions()?);
+        start_freeze_watch();
+        gpu::particles::start(game.source.clone());
+        gpu::start_profiler();
+    } else if !headless && !load_only {
         // SDL instance extensions and surfaces must be obtained on this thread, before HLE
         // workers can initialize Vulkan. Offscreen flips use the same GPU image readback as
         // Windows captures; they never acquire a hidden Wayland swapchain image.
@@ -288,6 +309,15 @@ fn run() -> Result<(), String> {
         gpu::start_profiler();
     }
     if let Some(phase) = pb_check { shutdown(gpu::pcache::pb_check(&phase)); }
+    if native_prepare {
+        let code = native_rt::libprep::run(&game.code_dir, progress.as_deref());
+        if code == 0 {
+            native_rt::libprep::compact_store();
+        }
+        prepplay::write_health(progress.as_deref(), &prepplay::health_line("native", code));
+        ::native::store::clear_crash_suspects();
+        shutdown(code);
+    }
     if let Some(threads) = precompile {
         gpu::pcache::background_process();
         let code = gpu::compbench::precompile_all(&game.source, threads as usize, None, Some(&shaders.join("prepared.txt")));

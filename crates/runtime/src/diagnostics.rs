@@ -105,6 +105,10 @@ const NATIVE_DEFAULTS: [(&str, &str); 18] = [
 
 /// Whether the game runs on main's renderer (`DS_RENDERER=main`), else the native one.
 pub(crate) fn main_renderer() -> bool {
+    // (Linux: main's unless `DS_RENDERER=native`, while the native line's Linux build is new.)
+    #[cfg(target_os = "linux")]
+    return !std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("native"));
+    #[cfg(not(target_os = "linux"))]
     std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("main"))
 }
 

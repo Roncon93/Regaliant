@@ -477,6 +477,19 @@ pub unsafe fn surface(
         .map_err(|e| e.to_string())
     })
 }
+/// A surface for the SDL window on another Vulkan instance (the native renderer's own device's),
+/// from any thread once the window exists.
+pub unsafe fn surface_on(instance: vk::Instance) -> Result<vk::SurfaceKHR, String> {
+    use sdl3::sys::vulkan::{SDL_Vulkan_CreateSurface, VkInstance, VkSurfaceKHR};
+    let w = WINDOW.get().ok_or("no SDL window")?;
+    let mut out: VkSurfaceKHR = unsafe { std::mem::zeroed() };
+    let inst: VkInstance = unsafe { std::mem::transmute_copy(&instance) };
+    if !unsafe { SDL_Vulkan_CreateSurface(w.hwnd as *mut _, inst, std::ptr::null(), &mut out) } {
+        let e = unsafe { std::ffi::CStr::from_ptr(sdl3::sys::error::SDL_GetError()) };
+        return Err(e.to_string_lossy().into_owned());
+    }
+    Ok(unsafe { std::mem::transmute_copy(&out) })
+}
 fn note_display(window: &sdl3::video::Window) {
     use sdl3::sys::video::*;
     let mode = unsafe { SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.raw())) };

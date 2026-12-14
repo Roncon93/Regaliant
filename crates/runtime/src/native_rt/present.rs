@@ -1675,8 +1675,8 @@ fn own_present_mode() -> Option<vk::PresentModeKHR> {
 /// Why the own presenter cannot be made on `gpu` (empty: it can).
 pub fn own_why_not(gpu: &::native::gpu::Gpu) -> String {
     let mut why = Vec::new();
-    if gpu.surface_i.is_none() || gpu.win32_i.is_none() {
-        why.push("no window surface functions (VK_KHR_surface, VK_KHR_win32_surface)");
+    if gpu.surface_i.is_none() || (cfg!(windows) && gpu.win32_i.is_none()) {
+        why.push("no window surface functions (VK_KHR_surface and the window system's)");
     }
     if gpu.swapchain_d.is_none() {
         why.push("no swapchain (VK_KHR_swapchain)");
@@ -1703,7 +1703,7 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
     if !why.is_empty() {
         return Err(why);
     }
-    let (Some(surface_i), Some(win32_i), Some(swapchain_d), Some(w)) = (gpu.surface_i.clone(), gpu.win32_i.clone(), gpu.swapchain_d.clone(), crate::gpu::vk::window::get()) else {
+    let (Some(surface_i), Some(swapchain_d), Some(w)) = (gpu.surface_i.clone(), gpu.swapchain_d.clone(), crate::gpu::vk::window::get()) else {
         return Err("no surface, swapchain or window".into());
     };
     let (queue, shared) = match gpu.pqueue {
@@ -1712,7 +1712,16 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
     };
     let device = gpu.device.clone();
     unsafe {
-        let surface = win32_i.create_win32_surface(&vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance).hwnd(w.hwnd), None).map_err(|e| format!("the window's surface: {e}"))?;
+        #[cfg(windows)]
+        let surface = {
+            let win32_i = gpu.win32_i.clone().ok_or("no VK_KHR_win32_surface")?;
+            win32_i.create_win32_surface(&vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance).hwnd(w.hwnd), None).map_err(|e| format!("the window's surface: {e}"))?
+        };
+        #[cfg(not(windows))]
+        let surface = {
+            let _ = w;
+            crate::gpu::vk::window::surface_on(gpu.instance.handle()).map_err(|e| format!("the window's surface: {e}"))?
+        };
         let mem = gpu.instance.get_physical_device_memory_properties(gpu.pdev);
         let mut o = Own {
             instance: gpu.instance.clone(),
