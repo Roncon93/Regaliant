@@ -518,13 +518,15 @@ const RG_LEAVES: usize = (GUEST_END >> RG_LEAF_SHIFT) as usize;
 struct RgLeaf {
     ok: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
     mixed: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
+    /// `ok` granules whose mapping the CPU may read (`rg_cpu_readable`).
+    cpu: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
 }
 
 static RG: [std::sync::atomic::AtomicPtr<RgLeaf>; RG_LEAVES] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; RG_LEAVES];
 
 /// Sets granules [g0, g1) to (`ok`, `mixed`) (under the MEM lock). Leaves are
 /// made only to hold set bits: a missing leaf reads as nothing usable.
-fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
+fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool, cpu: bool) {
     use std::sync::atomic::Ordering;
     let per = RG_LEAF_GRANULES as u64;
     let mut g = g0;
@@ -540,7 +542,7 @@ fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
                 g = lend;
                 continue;
             }
-            let leaf = Box::new(RgLeaf { ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS] });
+            let leaf = Box::new(RgLeaf { ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], cpu: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS] });
             p = Box::into_raw(leaf);
             RG[li].store(p, Ordering::Release);
         }
@@ -552,6 +554,11 @@ fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
             let b0 = i % 64;
             let n = (iend - i).min(64 - b0);
             let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << b0 };
+            if cpu && ok && !mixed {
+                leaf.cpu[w].fetch_or(m, Ordering::AcqRel);
+            } else {
+                leaf.cpu[w].fetch_and(!m, Ordering::AcqRel);
+            }
             if ok {
                 leaf.ok[w].fetch_or(m, Ordering::AcqRel);
             } else {
@@ -596,6 +603,7 @@ fn rg_clear(start: u64, end: u64) {
                 let b0 = i % 64;
                 let n = (iend - i).min(64 - b0);
                 let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << b0 };
+                leaf.cpu[w].fetch_and(!m, Ordering::AcqRel);
                 let ok = leaf.ok[w].load(Ordering::Acquire) & m;
                 if ok != 0 {
                     leaf.mixed[w].fetch_or(ok, Ordering::AcqRel);
@@ -682,7 +690,7 @@ impl MemState {
                 // Granules wholly inside one mapping: by its kind.
                 Some(v) if v.end() >= ge => {
                     let last = (v.end() >> RG_SHIFT).min(g1).max(g + 1);
-                    rg_set_range(g, last, usable(v), false);
+                    rg_set_range(g, last, usable(v), false, usable(v) && v.prot & PROT_CPU_READ != 0);
                     g = last;
                     continue;
                 }
@@ -691,7 +699,7 @@ impl MemState {
                     let next = self.vmas.range(gs..).next().map(|(&k, _)| k).unwrap_or(u64::MAX);
                     if next >= ge {
                         let last = (next >> RG_SHIFT).min(g1).max(g + 1);
-                        rg_set_range(g, last, false, false);
+                        rg_set_range(g, last, false, false, false);
                         g = last;
                         continue;
                     }
@@ -721,7 +729,7 @@ impl MemState {
                 }
             }
             let _ = any_bad;
-            rg_set_range(g, g + 1, false, any_ok);
+            rg_set_range(g, g + 1, false, any_ok, false);
             g += 1;
         }
     }
@@ -4027,7 +4035,7 @@ impl std::ops::DerefMut for HeldGuard {
 pub fn holds_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let ph: Vec<u64> = MAP_PHASES.iter().map(|x| x.load(Relaxed) / 1_000_000).collect();
-    format!("map_phases_ms unmap_over={} commit={} insert={} rg_update={} dmempool={} ", ph[0], ph[1], ph[2], ph[3], ph[4]) + &["map", "unmap", "protect", "dmem_release", "readable_wait"].iter().enumerate().map(|(i, n)| {
+    format!("readable_fast={} ", RG_FAST.load(Relaxed)) + &format!("map_phases_ms unmap_over={} commit={} insert={} rg_update={} dmempool={} ", ph[0], ph[1], ph[2], ph[3], ph[4]) + &["map", "unmap", "protect", "dmem_release", "readable_wait"].iter().enumerate().map(|(i, n)| {
         let h = &HOLDS[i];
         format!("{n}={} {n}_ms={} {n}_max_ms={} {n}_5ms={} {n}_20ms={}", h[0].load(Relaxed), h[1].load(Relaxed) / 1_000_000, h[2].load(Relaxed) / 1_000_000, h[3].load(Relaxed), h[4].load(Relaxed))
     }).collect::<Vec<_>>().join(" ")
@@ -4047,3 +4055,40 @@ fn note_map_phases(d: [std::time::Duration; 5], size: u64, over: bool, kind: Vma
     }
 }
 
+
+/// Whether every granule over guest [a, a + len) lies in one mapping the CPU may read, by the
+/// readability map without the table's lock (false: not known so, `guest_readable` then asks
+/// the table). Granules being unmapped or reprotected are cleared before the change
+/// (`rg_clear`), so a range in flux is never reported readable here.
+pub fn rg_cpu_readable(a: u64, len: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(end) = a.checked_add(len.max(1)) else { return false };
+    if a < GUEST_BASE || end > GUEST_END {
+        return false;
+    }
+    let per = RG_LEAF_GRANULES as u64;
+    let (g0, g1) = (a >> RG_SHIFT, (end - 1) >> RG_SHIFT);
+    let mut g = g0;
+    while g <= g1 {
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return false;
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        if leaf.cpu[i / 64].load(Ordering::Acquire) & (1 << (i % 64)) == 0 {
+            return false;
+        }
+        g += 1;
+    }
+    true
+}
+
+/// `guest_readable` answers from the readability map when it can (on by default: audio
+/// conversion otherwise waits on the table's lock while the title maps memory, and the sound
+/// drops out; `DS_RG_READABLE=0` asks the table every time).
+pub fn rg_readable_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RG_READABLE").ok().as_deref() != Some("0"))
+}
+pub static RG_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

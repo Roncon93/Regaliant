@@ -28,6 +28,10 @@ pub fn guest_readable(a: u64, len: u64) -> bool {
     else {
         return false;
     };
+    if crate::mem::rg_readable_check() && crate::mem::rg_cpu_readable(a, len) {
+        crate::mem::RG_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     let t_wait = std::time::Instant::now();
     let memory = crate::mem::MEM.lock();
     crate::mem::note_hold(crate::mem::WAIT_READABLE, t_wait.elapsed().as_nanos() as u64);
