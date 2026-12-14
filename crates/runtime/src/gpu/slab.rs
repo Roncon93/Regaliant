@@ -39,7 +39,7 @@ const SYS: u32 = u32::MAX - 1;
 impl Mem {
     #[cfg(test)]
     pub(super) fn test_empty() -> Self {
-        Self { memory: vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN }
+        Self { memory: vk::DeviceMemory::null(), offset: 0, size: 0, slab: OWN, ty: 0, export: false }
     }
 
     /// Whether it is system memory (`SYS`), not video memory.

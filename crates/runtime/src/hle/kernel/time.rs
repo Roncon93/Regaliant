@@ -37,6 +37,11 @@ pub fn process_time_us() -> u64 {
     clock().start.elapsed().as_micros() as u64
 }
 
+/// `process_time_us`, or None before `init` (unit tests reaching timed code).
+pub fn try_process_time_us() -> Option<u64> {
+    CLOCK.get().map(|c| c.start.elapsed().as_micros() as u64)
+}
+
 pub fn tsc_hz() -> u64 {
     clock().tsc_hz
 }

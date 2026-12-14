@@ -409,9 +409,9 @@ pub fn gpu_window_clause() -> String {
     )
 }
 
-/// The clock the presented flips are timed with (us since start).
+/// The clock the presented flips are timed with (us since start; 0 before the clock starts).
 pub fn now_us() -> u64 {
-    crate::hle::kernel::time::process_time_us()
+    crate::hle::kernel::time::try_process_time_us().unwrap_or(0)
 }
 
 /// Notes work of `kind` from `start` to `end` (us, `now_us`) on this thread

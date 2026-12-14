@@ -303,7 +303,11 @@ pub fn graphics_items() -> Vec<Item> {
     // files are there and the card has not been found without it, or FSR's where its library is
     // there and the device has its queues, `native_rt::framegen::may_offer`; main's renderer's
     // only with its switch, `framegen::enabled`, not in 0.1.10.)
-    items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect()
+    // (Linux keeps its own FSR3 row, `crate::gpu::framegen`; the filter is for Windows' DLSS-G and AMD's.)
+    #[cfg(windows)]
+    return items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect();
+    #[cfg(not(windows))]
+    items
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
