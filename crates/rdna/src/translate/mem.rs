@@ -129,9 +129,59 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
             let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
-            for k in 0..=tid_cnt.min(2) {
-                let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
-                tr.set_vreg_raw(k, c)?;
+            if tr.w2 {
+                // The wave as one subgroup: each half's lane (s, s + 32) of wave `SubgroupId`
+                // is that thread of the program's group, its IDs from its index. Several waves:
+                // a last wave's lanes past the group's threads start inactive.
+                let s = tr.subgroup_lane()?;
+                let [lx, ly, _] = tr.spec.cs_local_size.map(|x| x.max(1));
+                let threads = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>();
+                let wave_lanes = if tr.spec.wave64 { 64 } else { 32 };
+                let first = if tr.w2_waves > 1 {
+                    let v = tr.input(tr.t.u32, Some(BuiltIn::SubgroupId), None);
+                    let w = e(tr.b.load(tr.t.u32, None, v, None, []))?;
+                    let kw = tr.u(wave_lanes);
+                    Some(e(tr.b.i_mul(tr.t.u32, None, w, kw))?)
+                } else {
+                    None
+                };
+                let mut exec = [tr.u(0), tr.u(0)];
+                for h in 0..tr.halves {
+                    let kh = tr.u(32 * h);
+                    let lane = e(tr.b.i_add(tr.t.u32, None, s, kh))?;
+                    tr.lane_ids[h as usize] = Some(lane);
+                    tr.set_half(h);
+                    let flat = match first {
+                        Some(f) => e(tr.b.i_add(tr.t.u32, None, f, lane))?,
+                        None => lane,
+                    };
+                    if first.is_some() && threads % wave_lanes != 0 {
+                        let kt = tr.u(threads);
+                        let ok = e(tr.b.u_less_than(tr.t.bool_, None, flat, kt))?;
+                        exec[h as usize] = tr.sg_ballot_word(ok)?;
+                    }
+                    let kx = tr.u(lx);
+                    let kxy = tr.u(lx * ly);
+                    let ky = tr.u(ly);
+                    let x = e(tr.b.u_mod(tr.t.u32, None, flat, kx))?;
+                    let y = e(tr.b.u_div(tr.t.u32, None, flat, kx))?;
+                    let y = e(tr.b.u_mod(tr.t.u32, None, y, ky))?;
+                    let z = e(tr.b.u_div(tr.t.u32, None, flat, kxy))?;
+                    for (k, c) in [x, y, z].into_iter().enumerate().take(tid_cnt.min(2) as usize + 1) {
+                        tr.set_vreg_raw(k as u32, c)?;
+                    }
+                }
+                tr.set_half(0);
+                tr.lane_id = tr.lane_ids[0];
+                if first.is_some() && threads % wave_lanes != 0 {
+                    tr.set_sreg(crate::OP_EXEC_LO as u32, exec[0])?;
+                    tr.set_sreg(crate::OP_EXEC_HI as u32, exec[1])?;
+                }
+            } else {
+                for k in 0..=tid_cnt.min(2) {
+                    let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
+                    tr.set_vreg_raw(k, c)?;
+                }
             }
             // Batched dispatches: x within the workgroup's own command.
             let w = match (tr.batch_wg, wid) {
@@ -155,9 +205,15 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
-            tr.local_index = Some(idx);
+            // (The wave as one subgroup: no workgroup exchanges, lanes set above.)
+            tr.local_index = if tr.w2 { None } else { Some(idx) };
+            // (`Spec::dump` with the wave as one subgroup: the invocation's slot, its high half's
+            // registers 32 slots on.)
+            if tr.w2 && tr.spec.dump.is_some() {
+                tr.dump_li = Some(idx);
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
-            if !tr.sg_waves {
+            if !tr.sg_waves && !tr.w2 {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
@@ -206,15 +262,7 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     if let Some(v) = tr.rt_vsharp.filter(|v| v.r == r) {
         return rt_ref(tr, v, off, ty, bytes);
     }
-    let (base, range) = match tr.addr_vals.get(&r) {
-        Some(&v) => v,
-        None => {
-            let lo = tr.addr_info(r, 0)?;
-            let hi = tr.addr_info(r, 1)?;
-            let range = tr.addr_info(r, 2)?;
-            (u64_of(tr, lo, hi)?, range)
-        }
-    };
+    let (base, range) = addr_base_range(tr, r)?;
     // off + bytes <= range without wrapping: range >= bytes, off <= range - bytes.
     let nb = tr.u(bytes);
     let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
@@ -235,6 +283,24 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
     let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
     Ok((p, inr))
+}
+
+/// The device address and the range of address-mode resource `r`'s binding (loaded once in the
+/// entry block where the program reads it often, `addr_vals`).
+fn addr_base_range(tr: &mut T, r: usize) -> R<(Word, Word)> {
+    if let Some(&v) = tr.addr_vals.get(&r) {
+        return Ok(v);
+    }
+    let lo = tr.addr_info(r, 0)?;
+    let hi = tr.addr_info(r, 1)?;
+    let range = tr.addr_info(r, 2)?;
+    Ok((u64_of(tr, lo, hi)?, range))
+}
+
+/// The zero page's device address (u64), loaded here unless the entry block loaded it
+/// (`Spec::exec_counts`: the counts' address, loaded in the entry block).
+pub(super) fn zero_page_addr(tr: &mut T) -> R<Word> {
+    zero_page(tr)
 }
 
 /// The zero page's device address (loaded once in the entry block).
@@ -451,6 +517,39 @@ fn gpu_smem(tr: &mut T, ins: &Inst, d: u32, n: u32) -> R<()> {
     }
     let am = tr.u64c(!3u64);
     let a = e(tr.b.bitwise_and(u64t, None, a, am))?;
+    if tr.spec.pt_linear {
+        // (A linear mirror, front end 2's and the native renderer's: dword j at the first one's
+        // device address plus 4j, read when the load lies inside the span, else the zero page's
+        // zeros. One range check a load instead of the page table's choice between two pages for
+        // every dword: each such load had ~8 more instructions a dword, the GPU 1-3 ms a flip
+        // busier with the native loads on, run -074235.)
+        let (dev0, ok0) = pt_translate(tr, a, None)?;
+        let ok = if n > 1 {
+            let last = tr.u64c(4 * (n as u64 - 1));
+            let al = e(tr.b.i_add(u64t, None, a, last))?;
+            let end = tr.u64c(super::PT_END);
+            let lt = e(tr.b.u_less_than(b, None, al, end))?;
+            e(tr.b.logical_and(b, None, ok0, lt))?
+        } else {
+            ok0
+        };
+        let z = zero_page(tr)?;
+        let base = e(tr.b.select(u64t, None, ok, dev0, z))?;
+        let pty = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        for j in 0..n {
+            let dev = if j == 0 {
+                base
+            } else {
+                let o = tr.u64c(4 * j as u64);
+                e(tr.b.i_add(u64t, None, base, o))?
+            };
+            let p = e(tr.b.convert_u_to_ptr(pty, None, dev))?;
+            let (ma, ops) = aligned(4);
+            let v = e(tr.b.load(u, None, p, ma, ops))?;
+            tr.set_sreg(d + j, v)?;
+        }
+        return Ok(());
+    }
     let (dev0, ok0) = pt_translate(tr, a, None)?;
     let (dev1, ok1) = if n > 1 {
         let last = tr.u64c(4 * (n as u64 - 1));
@@ -762,6 +861,287 @@ fn smem_dwords(name: &str) -> u32 {
     1
 }
 
+/// A scalar buffer load's `n` dwords one by one, from byte `addr` of its binding (`off` into its
+/// records): each read through `load_dword` (in address mode with its own check of the binding's
+/// range) and, unless unchecked (`size` none), read as 0 from `off + 4j` past the records. With
+/// `dst` each is written to its SGPR as it is read (the translation as before `smem_wide`, so
+/// pipelines made from it stay as they were), else they are returned.
+fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n: u32, dst: Option<u32>) -> R<Vec<Word>> {
+    let u = tr.t.u32;
+    let two = tr.u(2);
+    let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
+    let mut out = Vec::new();
+    for j in 0..n {
+        let kj = tr.u(j);
+        let idx = e(tr.b.i_add(u, None, idx0, kj))?;
+        let v = load_dword(tr, var, idx)?;
+        let v = match size {
+            Some(size) => {
+                let kb = tr.u(4 * j);
+                let o = e(tr.b.i_add(u, None, off, kb))?;
+                let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
+                let z = tr.u(0);
+                e(tr.b.select(u, None, inr, v, z))?
+            }
+            None => v,
+        };
+        match dst {
+            Some(d) => tr.set_sreg(d + j, v)?,
+            None => out.push(v),
+        }
+    }
+    Ok(out)
+}
+
+/// The scalar buffer load `ins` and the ones after it in its block that read the same resource
+/// through the same base and offset registers, translated together (`Spec::smem_groups`): their
+/// offset register read once, one check that the group's extent lies inside the records and the
+/// binding's range and that its address is aligned to the widest read, then each load read
+/// unchecked (16-byte reads where a load's immediate allows, else 8 or 4); otherwise each as
+/// `smem_each` reads it alone, so every dword reads what it did. A load that writes the base or
+/// offset registers ends the group. False (nothing emitted) where `ins` has no group of two.
+fn smem_group(tr: &mut T, ins: &Inst) -> R<bool> {
+    let (u, b, u64t) = (tr.t.u32, tr.t.bool_, tr.t.u64);
+    // The group's resource, as `smem` takes it, where it reads through its binding's address.
+    let res_of = |tr: &T, i: &Inst| -> Option<usize> {
+        let name = i.name()?;
+        if !name.starts_with("s_buffer_load_dword") || tr.table_offsets.contains_key(&i.pc) {
+            return None;
+        }
+        let &(r, _) = tr.plan.inst_res.get(&i.pc)?;
+        let imm = i.smem_offset();
+        if imm < 0 || imm % 4 != 0 || gpu_resolved(tr, r) || (tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0) {
+            return None;
+        }
+        let var = *tr.buffers.get(&r)?;
+        (addressed(tr, var) == Some(r) && !tr.rt_vsharp.is_some_and(|v| v.r == r)).then_some(r)
+    };
+    let Some(r) = res_of(tr, ins) else { return Ok(false) };
+    let (sbase, soff) = (ins.smem_sbase() as u32, ins.smem_soffset() as u32);
+    let code: &[Inst] = tr.code;
+    let k0 = code.partition_point(|i| i.pc < ins.pc);
+    if code.get(k0).map(|i| i.pc) != Some(ins.pc) {
+        return Ok(false);
+    }
+    let mut members: Vec<&Inst> = Vec::new();
+    for (j, i) in code[k0..].iter().enumerate() {
+        if j > 0 && (tr.code_starts.contains(&i.pc) || res_of(tr, i) != Some(r) || i.smem_sbase() as u32 != sbase || i.smem_soffset() as u32 != soff) {
+            break;
+        }
+        members.push(i);
+        let (d, n) = (i.sdst() as u32, smem_dwords(i.name().unwrap_or("")));
+        let hits = |x: u32| (d..d + n).contains(&x);
+        if (sbase..sbase + 4).any(hits) || (soff != crate::OP_NULL as u32 && hits(soff)) {
+            break;
+        }
+    }
+    if members.len() < 2 {
+        return Ok(false);
+    }
+    // Each load's reads: (immediate, dwords, dwords a read).
+    let reads: Vec<(u32, u32, u32)> = members
+        .iter()
+        .map(|i| {
+            let (imm, n) = (i.smem_offset() as u32, smem_dwords(i.name().unwrap_or("")));
+            let w = if n >= 4 && imm % 16 == 0 {
+                4
+            } else if n >= 2 && imm % 8 == 0 {
+                2
+            } else {
+                1
+            };
+            (imm, n, w)
+        })
+        .collect();
+    let hi = reads.iter().map(|&(imm, n, _)| imm + 4 * n).max().unwrap_or(0);
+    let align = reads.iter().map(|&(_, _, w)| 4 * w).max().unwrap_or(4);
+    let var = tr.buffers[&r];
+    // The offset register's dword offset (each load's offset is its immediate plus it: the
+    // immediates are multiples of 4), the records' bias and size, the binding's base and range.
+    let s = if soff != crate::OP_NULL as u32 {
+        let so = tr.operand(ins, soff as u16)?;
+        let km = tr.u(!3);
+        e(tr.b.bitwise_and(u, None, so, km))?
+    } else {
+        tr.u(0)
+    };
+    let bias = tr.res_info(r, 0)?;
+    let size = tr.res_info(r, 2)?;
+    let (base, range) = addr_base_range(tr, r)?;
+    let a0 = e(tr.b.i_add(u, None, s, bias))?;
+    let nb = tr.u(hi);
+    let fits = e(tr.b.u_greater_than_equal(b, None, size, nb))?;
+    let lim = e(tr.b.i_sub(u, None, size, nb))?;
+    let le = e(tr.b.u_less_than_equal(b, None, s, lim))?;
+    let mut all = e(tr.b.logical_and(b, None, fits, le))?;
+    let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
+    let lim = e(tr.b.i_sub(u, None, range, nb))?;
+    let le = e(tr.b.u_less_than_equal(b, None, a0, lim))?;
+    let inb = e(tr.b.logical_and(b, None, fits, le))?;
+    all = e(tr.b.logical_and(b, None, all, inb))?;
+    let mask = tr.u(align - 1);
+    let low = e(tr.b.bitwise_and(u, None, a0, mask))?;
+    let z = tr.u(0);
+    let al = e(tr.b.i_equal(b, None, low, z))?;
+    all = e(tr.b.logical_and(b, None, all, al))?;
+    let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(all, then_b, else_b, []))?;
+    e(tr.b.begin_block(Some(then_b)))?;
+    let a0w = e(tr.b.u_convert(u64t, None, a0))?;
+    let at = e(tr.b.i_add(u64t, None, base, a0w))?;
+    let mut fast: Vec<Vec<Word>> = Vec::new();
+    for &(imm, n, w) in &reads {
+        let (vt, ty) = match w {
+            4 => (Some(tr.t.v4u), tr.t.v4u),
+            2 => (Some(tr.t.v2u), tr.t.v2u),
+            _ => (None, u),
+        };
+        let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
+        let mut vals = Vec::new();
+        for k in 0..n / w {
+            let o = tr.u64c((imm + 4 * w * k) as u64);
+            let a = e(tr.b.i_add(u64t, None, at, o))?;
+            let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+            let (ma, ops) = aligned(4 * w);
+            let v = e(tr.b.load(ty, None, p, ma, ops))?;
+            match vt {
+                Some(_) => {
+                    for c in 0..w {
+                        vals.push(e(tr.b.composite_extract(u, None, v, [c]))?);
+                    }
+                }
+                None => vals.push(v),
+            }
+        }
+        fast.push(vals);
+    }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(else_b)))?;
+    // (Each load as it reads alone, its own check and whole reads: the fallback's dwords stay in
+    // small blocks of their own as without groups. In one block the driver interleaved every
+    // load's dword addresses, the lighting program's registers 96 -> 128 a lane.)
+    let mut slow: Vec<Vec<Word>> = Vec::new();
+    for &(imm, n, _) in &reads {
+        let ki = tr.u(imm);
+        let off = e(tr.b.i_add(u, None, s, ki))?;
+        let addr = e(tr.b.i_add(u, None, off, bias))?;
+        slow.push(if n >= 2 { smem_wide(tr, var, off, addr, size, n)? } else { smem_each(tr, var, off, addr, Some(size), n, None)? });
+    }
+    // (The phis name the block the dword-by-dword path ends in, as `smem_wide`'s do.)
+    let else_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let mut outs: Vec<Vec<Word>> = Vec::new();
+    for (f, sl) in fast.iter().zip(&slow) {
+        let mut o = Vec::new();
+        for (&x, &y) in f.iter().zip(sl) {
+            o.push(e(tr.b.phi(u, None, [(x, then_b), (y, else_end)]))?);
+        }
+        outs.push(o);
+    }
+    for (i, vals) in members.iter().zip(outs) {
+        let d = i.sdst() as u32;
+        for (j, v) in vals.into_iter().enumerate() {
+            tr.set_sreg(d + j as u32, v)?;
+        }
+        tr.smem_grouped.insert(i.pc);
+    }
+    Ok(true)
+}
+
+/// A scalar buffer load of `n` >= 2 dwords read whole (`Spec::smem_wide`): where all of it lies
+/// inside the records (`off + 4n <= size`) and, in address mode, the binding's range, and its
+/// address is aligned to the vector (8 bytes for two dwords, else 16), one 8/16-byte read for
+/// every two or four dwords and no check of each; otherwise `smem_each`, so every dword reads
+/// what it did. The condition is the wave's scalar registers' (uniform: no lane diverges).
+fn smem_wide(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32) -> R<Vec<Word>> {
+    let (u, b, u64t) = (tr.t.u32, tr.t.bool_, tr.t.u64);
+    let w = if n >= 4 { 4 } else { 2 };
+    let vt = if w == 4 { tr.t.v4u } else { tr.t.v2u };
+    // How the vectors are read: (address mode) from the binding's device address, its range
+    // checked here, or through a vector view of the binding.
+    let mut base_range = None;
+    let mut view = None;
+    match addressed(tr, var) {
+        Some(r) if tr.rt_vsharp.is_some_and(|v| v.r == r) => return smem_each(tr, var, off, addr, Some(size), n, None),
+        Some(r) => base_range = Some(addr_base_range(tr, r)?),
+        None => match tr.vec_view(var, w) {
+            Some(v) => view = Some(v),
+            None => return smem_each(tr, var, off, addr, Some(size), n, None),
+        },
+    }
+    // off + 4n <= size without wrapping: size >= 4n and off <= size - 4n (each dword's own
+    // check, off + 4j < size, holds then).
+    let nb = tr.u(4 * n);
+    let fits = e(tr.b.u_greater_than_equal(b, None, size, nb))?;
+    let lim = e(tr.b.i_sub(u, None, size, nb))?;
+    let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
+    let mut whole = e(tr.b.logical_and(b, None, fits, le))?;
+    let mask = tr.u(4 * w - 1);
+    let low = e(tr.b.bitwise_and(u, None, addr, mask))?;
+    let z = tr.u(0);
+    let al = e(tr.b.i_equal(b, None, low, z))?;
+    whole = e(tr.b.logical_and(b, None, whole, al))?;
+    if let Some((_, range)) = base_range {
+        // addr + 4n <= range likewise (the binding's check of each dword, `addr_ref`).
+        let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
+        let lim = e(tr.b.i_sub(u, None, range, nb))?;
+        let le = e(tr.b.u_less_than_equal(b, None, addr, lim))?;
+        let inb = e(tr.b.logical_and(b, None, fits, le))?;
+        whole = e(tr.b.logical_and(b, None, whole, inb))?;
+    }
+    let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(whole, then_b, else_b, []))?;
+    e(tr.b.begin_block(Some(then_b)))?;
+    let mut va = Vec::new();
+    let i0 = match view {
+        Some(_) => {
+            let sh = tr.u(if w == 2 { 3 } else { 4 });
+            Some(e(tr.b.shift_right_logical(u, None, addr, sh))?)
+        }
+        None => None,
+    };
+    for k in 0..n / w {
+        let vv = match (base_range, view, i0) {
+            (Some((base, _)), _, _) => {
+                let kb = tr.u(4 * w * k);
+                let o = e(tr.b.i_add(u, None, addr, kb))?;
+                let o = e(tr.b.u_convert(u64t, None, o))?;
+                let a = e(tr.b.i_add(u64t, None, base, o))?;
+                let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, vt);
+                let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+                let (ma, ops) = aligned(4 * w);
+                e(tr.b.load(vt, None, p, ma, ops))?
+            }
+            (None, Some(view), Some(i0)) => {
+                let kk = tr.u(k);
+                let i = e(tr.b.i_add(u, None, i0, kk))?;
+                let pt = tr.b.type_pointer(None, StorageClass::StorageBuffer, vt);
+                let p = e(tr.b.access_chain(pt, None, view, [z, i]))?;
+                e(tr.b.load(vt, None, p, None, []))?
+            }
+            _ => return Err("smem_wide: no access".into()),
+        };
+        for c in 0..w {
+            va.push(e(tr.b.composite_extract(u, None, vv, [c]))?);
+        }
+    }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(else_b)))?;
+    let vs = smem_each(tr, var, off, addr, Some(size), n, None)?;
+    // (The phi names the block the dword-by-dword path ends in, as `load_dwords`'s does.)
+    let else_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let mut out = Vec::new();
+    for j in 0..n as usize {
+        out.push(e(tr.b.phi(u, None, [(va[j], then_b), (vs[j], else_end)]))?);
+    }
+    Ok(out)
+}
+
 pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
@@ -790,6 +1170,13 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         return Ok(());
     }
     if name.starts_with("s_buffer_load_dword") || dynamic_load {
+        // (`Spec::smem_groups`: a load a group's first one read, or the first one of a group.)
+        if tr.smem_grouped.contains(&ins.pc) {
+            return Ok(());
+        }
+        if !dynamic_load && tr.spec.smem_groups && tr.smem_whole() && smem_group(tr, ins)? {
+            return Ok(());
+        }
         let n = smem_dwords(name);
         let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
         let var = tr.buffers[&r];
@@ -842,23 +1229,17 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         }
         let size = if unchecked { None } else { Some(tr.res_info(r, 2)?) };
         let addr = e(tr.b.i_add(u, None, off, bias))?;
-        let two = tr.u(2);
-        let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
-        for j in 0..n {
-            let kj = tr.u(j);
-            let idx = e(tr.b.i_add(u, None, idx0, kj))?;
-            let v = load_dword(tr, var, idx)?;
-            let v = match size {
-                Some(size) => {
-                    let kb = tr.u(4 * j);
-                    let o = e(tr.b.i_add(u, None, off, kb))?;
-                    let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
-                    let z = tr.u(0);
-                    e(tr.b.select(u, None, inr, v, z))?
+        match size {
+            Some(size) if tr.smem_whole() && n >= 2 => {
+                // (Every dword read before any is written: the operands were read first.)
+                let vals = smem_wide(tr, var, off, addr, size, n)?;
+                for (j, v) in (0..n).zip(vals) {
+                    tr.set_sreg(d + j, v)?;
                 }
-                None => v,
-            };
-            tr.set_sreg(d + j, v)?;
+            }
+            _ => {
+                smem_each(tr, var, off, addr, size, n, Some(d))?;
+            }
         }
         return Ok(());
     }
@@ -1651,6 +2032,21 @@ fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
     let le = e(tr.b.u_less_than_equal(b, None, d0, lim))?;
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
     let cond = e(tr.b.logical_and(b, None, marked, inr))?;
+    if tr.spec.marks_call && tr.spec.marks_part && !tr.spec.part_twice {
+        // (`Spec::marks_call`: the marks in one function of the module, called here.)
+        let f = match tr.mark_fn {
+            Some(f) => f,
+            None => {
+                let f = tr.b.id();
+                tr.mark_fn = Some(f);
+                f
+            }
+        };
+        let void = tr.b.type_void();
+        let nn = tr.u(n);
+        e(tr.b.function_call(void, None, f, [cond, base, d0, nn]))?;
+        return Ok(());
+    }
     tr.guarded(cond, &mut |tr| {
         let (five, k31, k32) = (tr.u(5), tr.u(31), tr.u(32));
         let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
@@ -1829,6 +2225,50 @@ fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Word> {
     let hb = e(tr.b.bitwise_and(u, None, hb, one))?;
     let held = e(tr.b.i_not_equal(b, None, hb, z))?;
     e(tr.b.select(u, None, held, z, bits))
+}
+
+/// `Spec::marks_call`: the marks' function, `mark_dwords_once`'s partitioned form once a module,
+/// called at every store with its test (marked and inside its binding), its map base, its first
+/// dword and its count (the spill into the next word always there). The driver makes it once
+/// instead of at every store, as long as it keeps it a function (DontInline is a hint).
+pub(super) fn emit_mark_fn(tr: &mut T, f: Word) -> R<()> {
+    let Some(marks) = tr.marks else { return Ok(()) };
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let void = tr.b.type_void();
+    let fn_ty = tr.b.type_function(void, [b, u, u, u]);
+    e(tr.b.begin_function(void, Some(f), spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let cond = e(tr.b.function_parameter(b))?;
+    let base = e(tr.b.function_parameter(u))?;
+    let d0 = e(tr.b.function_parameter(u))?;
+    let n = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
+    tr.guarded(cond, &mut |tr| {
+        let (u, b) = (tr.t.u32, tr.t.bool_);
+        let (five, k31, k32, one, z) = (tr.u(5), tr.u(31), tr.u(32), tr.u(1), tr.u(0));
+        let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
+        let w = e(tr.b.i_add(u, None, base, w))?;
+        let lo = e(tr.b.bitwise_and(u, None, d0, k31))?;
+        let bits = e(tr.b.shift_left_logical(u, None, one, n))?;
+        let bits = e(tr.b.i_sub(u, None, bits, one))?;
+        // The bits in its word, and those past the word's end in the next.
+        let m0 = e(tr.b.shift_left_logical(u, None, bits, lo))?;
+        let end = e(tr.b.i_add(u, None, lo, n))?;
+        let spill = e(tr.b.u_greater_than(b, None, end, k32))?;
+        let sh = e(tr.b.i_sub(u, None, k32, lo))?;
+        let hi = e(tr.b.shift_right_logical(u, None, bits, sh))?;
+        let m1 = e(tr.b.select(u, None, spill, hi, z))?;
+        // (C5, `Spec::marks_held`: no bits for words in held pages.)
+        let (m0, m1) = if tr.spec.marks_held {
+            let m0 = held_cleared(tr, marks, w, m0)?;
+            let w1 = e(tr.b.i_add(u, None, w, one))?;
+            (m0, held_cleared(tr, marks, w1, m1)?)
+        } else {
+            (m0, m1)
+        };
+        mark_partitioned(tr, marks, w, m0, m1, 2)
+    })?;
+    ok(tr.b.ret())?;
+    ok(tr.b.end_function())
 }
 
 /// `Spec::marks_part`: the active lanes marking map word `w` (bits `m0`,
@@ -2255,7 +2695,7 @@ fn coord_count(dim: ImageDim) -> u32 {
     match dim {
         ImageDim::D1 => 1,
         ImageDim::D2 | ImageDim::D1Array => 2,
-        ImageDim::D3 | ImageDim::D3OrD2 | ImageDim::Cube | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::CubeArray => 3,
+        ImageDim::D3 | ImageDim::D3OrD2 | ImageDim::Cube | ImageDim::CubeOr2D | ImageDim::D2Array | ImageDim::D2Msaa | ImageDim::CubeArray => 3,
         ImageDim::D2MsaaArray => 4,
     }
 }
@@ -2440,31 +2880,74 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
-    // (word 3 bits 28-31) is 3D (10), else its 2D one.
+    // (word 3 bits 28-31) is 3D (10), else its 2D one; `ImageDim::CubeOr2D`: the
+    // cube variable when it is a cube (11).
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
-        if let Some(alt) = tr.image_alts.get(&ri).copied() {
-            let main = tr.images[&ri];
-            let (u, bt) = (tr.t.u32, tr.t.bool_);
-            let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
-            let k28 = tr.u(28);
-            let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
-            let k10 = tr.u(10);
-            let is3d = e(tr.b.i_equal(bt, None, ty, k10))?;
-            let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+        // (`Spec::dyn_classes`: the variable of the class its view's heap index names, the
+        // float one, else the signed or the unsigned one.)
+        if let Some(v) = tr.image_dyn.get(&ri).copied() {
+            // (A 3D-or-2D image's: each class's own pair, the 3D-or-2D choice within.)
+            let alts = tr.image_dyn_alt.get(&ri).copied();
+            let (int, uns) = super::native::dyn_class(tr, v[0].var, v[0].storage)?;
+            let (merge, fb, ib) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-            ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
-            e(tr.b.begin_block(Some(then_b)))?;
-            image_with(tr, ins)?;
+            ok(tr.b.branch_conditional(int, ib, fb, []))?;
+            e(tr.b.begin_block(Some(fb)))?;
+            image_alt(tr, ins, ri)?;
             ok(tr.b.branch(merge))?;
-            e(tr.b.begin_block(Some(else_b)))?;
-            tr.images.insert(ri, alt);
-            let r = image_with(tr, ins);
-            tr.images.insert(ri, main);
-            r?;
+            e(tr.b.begin_block(Some(ib)))?;
+            let (m2, sb, ub) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(m2, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(uns, ub, sb, []))?;
+            for (blk, k) in [(sb, 1), (ub, 2)] {
+                e(tr.b.begin_block(Some(blk)))?;
+                tr.images.insert(ri, v[k]);
+                if let Some(a) = alts {
+                    tr.image_alts.insert(ri, a[k]);
+                }
+                let r = image_alt(tr, ins, ri);
+                tr.images.insert(ri, v[0]);
+                if let Some(a) = alts {
+                    tr.image_alts.insert(ri, a[0]);
+                }
+                r?;
+                ok(tr.b.branch(m2))?;
+            }
+            e(tr.b.begin_block(Some(m2)))?;
             ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(merge)))?;
             return Ok(());
         }
+        return image_alt(tr, ins, ri);
+    }
+    image_with(tr, ins)
+}
+
+/// `image`'s choice for a 3D-or-2D image (`T::image_alts`) by its T#'s type, else the variable
+/// `tr.images` holds.
+fn image_alt(tr: &mut T, ins: &Inst, ri: usize) -> R<()> {
+    if let Some(alt) = tr.image_alts.get(&ri).copied() {
+        let main = tr.images[&ri];
+        let (u, bt) = (tr.t.u32, tr.t.bool_);
+        let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
+        let k28 = tr.u(28);
+        let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
+        let kt = tr.u(if matches!(main.dim, ImageDim::Cube | ImageDim::CubeArray) { 11 } else { 10 });
+        let is3d = e(tr.b.i_equal(bt, None, ty, kt))?;
+        let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.branch_conditional(is3d, then_b, else_b, []))?;
+        e(tr.b.begin_block(Some(then_b)))?;
+        image_with(tr, ins)?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(else_b)))?;
+        tr.images.insert(ri, alt);
+        let r = image_with(tr, ins);
+        tr.images.insert(ri, main);
+        r?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
     }
     image_with(tr, ins)
 }
@@ -2531,6 +3014,14 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     };
     let table = tr.image_tables.get(&ri).copied();
     let image = match table {
+        // The native binding model: the view the command's handle names.
+        _ if tr.native.is_some() => {
+            let entry = match table {
+                Some(pc) => Some(table_index(tr, ins, pc)?),
+                None => None,
+            };
+            super::native::load_image(tr, var, img_ty, entry)?
+        }
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
@@ -2736,6 +3227,9 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
 /// View `lod` (clamped to the views bound) of a storage image bound as one
 /// view per mip level (`BindingKind::StorageImageMips`), per invocation.
 fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word) -> R<Word> {
+    if tr.native.is_some() {
+        return super::native::mip_view(tr, var, img_ty, lod);
+    }
     let u = tr.t.u32;
     let max = tr.u(super::MIP_VIEWS - 1);
     let idx = tr.glsl2(u, GLOp::UMin, lod, max)?;
@@ -2770,7 +3264,8 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let idx = e(tr.b.shift_right_logical(u, None, off, k5))?;
-    let max = tr.u(super::IMAGE_TABLE_LEN - 1);
+    let len = if tr.native.is_some() { super::native::NATIVE_TABLE_LEN } else { super::IMAGE_TABLE_LEN };
+    let max = tr.u(len - 1);
     let idx = tr.glsl2(u, GLOp::UMin, idx, max)?;
     tr.b.decorate(idx, Decoration::NonUniform, []);
     Ok(idx)
@@ -2837,13 +3332,16 @@ fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -
 /// relative to the texture's mip 0, floored, 0..14) and their number. The
 /// lanes of a subgroup sampling one bank add one atomic pair.
 #[allow(clippy::too_many_arguments)]
-fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
-    let Some(stats) = tr.lod_stats_var else { return Ok(()) };
+fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler): (Word, Word), coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
+    let stats = tr.lod_stats_var;
+    if stats.is_none() && !tr.lod_stats_native {
+        return Ok(());
+    }
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
-    let f = tr.t.f32;
     let bt = tr.t.bool_;
-    let info = match tr.image_tables.get(&r).copied() {
+    let table = tr.image_tables.get(&r).copied();
+    let info = match table {
         Some(pc) => {
             let idx = table_index(tr, ins, pc)?;
             let base = tr.u(super::lod_info_offset(&tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(&tr.plan, r));
@@ -2853,6 +3351,34 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         }
         None => tr.res_info(r, 0)?,
     };
+    // (Outside a table the view's info word is uniform, read from the SGPR data's resource block:
+    // the LOD query and the count are guarded by its enabled bit, in uniform control flow, so a
+    // command whose texture counts nothing makes no query. It is the general module's form of the
+    // `LOD_OFF` variants, NATIVE-DESIGN.md 9 step 2. A table's entry, read at an index the code
+    // computes, keeps its query ahead of the guard.)
+    if table.is_none() {
+        let ken = tr.u(super::LOD_INFO_ENABLED);
+        let enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
+        let mut how = Some(how);
+        return tr.guarded(enabled, &mut |tr| {
+            let how = how.take().ok_or_else(|| "record_lod: the guarded count made twice".to_string())?;
+            // (Its own sampled image in the guard's block: a sampled image is used only in the
+            // block that makes it. The one made before the guard was invalid SPIR-V in 423 of the
+            // library's programs, the Khronos validator's only fault there (native-compile,
+            // 2026-12-06); the RTX 4090's driver took it.)
+            let own = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
+            lod_count(tr, image, own, coord, rdim, how, info, stats)
+        });
+    }
+    lod_count(tr, image, simg, coord, rdim, how, info, stats)
+}
+
+/// `record_lod`'s query and count of one sampling instruction (`info`: its view's info word).
+#[allow(clippy::too_many_arguments)]
+fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow, info: Word, stats: Option<Word>) -> R<()> {
+    let u = tr.t.u32;
+    let f = tr.t.f32;
+    let bt = tr.t.bool_;
     // In uniform control flow (implicit derivatives).
     let rel = match how {
         LodHow::Implicit(bias) => {
@@ -2903,7 +3429,8 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         cond = e(tr.b.logical_and(bt, None, cond, nh))?;
     }
     // `Spec::lod_lean`: this invocation's count slot, by its position.
-    let slot = if tr.spec.lod_lean { Some(lod_count_slot(tr)?) } else { None };
+    // (Not under the native binding model: its load of a bank's mip would need an alignment.)
+    let slot = if tr.spec.lod_lean && stats.is_some() { Some(lod_count_slot(tr)?) } else { None };
     tr.guarded(cond, &mut |tr| {
         tr.b.capability(spirv::Capability::GroupNonUniform);
         tr.b.capability(spirv::Capability::GroupNonUniformBallot);
@@ -2911,7 +3438,6 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         let sg = tr.u(spirv::Scope::Subgroup as u32);
         let scope = tr.u(spirv::Scope::Device as u32);
         let sem = tr.u(0);
-        let zero = tr.u(0);
         let k256 = tr.u(256);
         let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, bank))?;
         let same = e(tr.b.i_equal(bt, None, bank, first))?;
@@ -2945,9 +3471,9 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
             let n = e(tr.b.group_non_uniform_i_add(u, None, sg, spirv::GroupOperation::Reduce, one, None))?;
             let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
             tr.guarded(el, &mut |tr| {
-                let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, bank]))?;
+                let p = lod_stats_ptr(tr, stats, bank)?;
                 store_min(tr, p, mm)?;
-                let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, count_at]))?;
+                let p = lod_stats_ptr(tr, stats, count_at)?;
                 e(tr.b.atomic_i_add(u, None, p, scope, sem, n))?;
                 Ok(())
             })
@@ -2955,13 +3481,133 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         let other = e(tr.b.logical_not(bt, None, same))?;
         tr.guarded(other, &mut |tr| {
             let one = tr.u(1);
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, bank]))?;
+            let p = lod_stats_ptr(tr, stats, bank)?;
             store_min(tr, p, mip)?;
-            let p = e(tr.b.access_chain(tr.t.sb_u32, None, stats, [zero, count_at]))?;
+            let p = lod_stats_ptr(tr, stats, count_at)?;
             e(tr.b.atomic_i_add(u, None, p, scope, sem, one))?;
             Ok(())
         })
     })
+}
+
+/// A pointer to dword `idx` (u32) of the LOD statistics: into their binding (`stats`), or under
+/// the native binding model a device pointer `native::NATIVE_LOD_STATS_AT` bytes past the zero
+/// page (`Spec::lod_stats`).
+fn lod_stats_ptr(tr: &mut T, stats: Option<Word>, idx: Word) -> R<Word> {
+    let u = tr.t.u32;
+    if let Some(v) = stats {
+        let zero = tr.u(0);
+        return e(tr.b.access_chain(tr.t.sb_u32, None, v, [zero, idx]));
+    }
+    let u64t = tr.t.u64;
+    let k2 = tr.u(2);
+    let at = tr.u(super::native::NATIVE_LOD_STATS_AT);
+    let off = e(tr.b.shift_left_logical(u, None, idx, k2))?;
+    let off = e(tr.b.i_add(u, None, off, at))?;
+    let off = e(tr.b.u_convert(u64t, None, off))?;
+    let z = zero_page(tr)?;
+    let a = e(tr.b.i_add(u64t, None, z, off))?;
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    e(tr.b.convert_u_to_ptr(pt, None, a))
+}
+
+/// `Spec::exec_counts` (diagnosis): every block of function `f` (the entry point's) counts the
+/// subgroup's executions of it and their lanes, 64-bit sums in four dwords a slot by the block's
+/// place in the function, in the spec's region past the LOD statistics
+/// (`native::NATIVE_COUNTS_AT`, `native::count_region`): after the block's
+/// phis the subgroup's elected invocation adds them in a selection of its own, the block's other
+/// instructions in a block after it (its successors' phis renamed to that one). A loop header
+/// (its merge instruction must stay with its back edge's target) adds them without a selection,
+/// every invocation adding zero but the elected one, and without the high dwords' carry.
+pub(super) fn count_blocks(tr: &mut T, f: usize) -> R<()> {
+    use rspirv::dr::{Block, Instruction};
+    use spirv::Op;
+    let z = tr.zero_addr.ok_or("the block counts without the zero page's address")?;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    tr.b.capability(spirv::Capability::GroupNonUniform);
+    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let dev = tr.u(spirv::Scope::Device as u32);
+    let (one, zero, sem) = (tr.u(1), tr.u(0), tr.u(0));
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let n = (tr.b.module_ref().functions[f].blocks.len() as u32).min(super::native::REGION_SLOTS) as usize;
+    let at = super::native::NATIVE_COUNTS_AT as u64 + 16 * (super::native::count_region(tr.spec) * super::native::REGION_SLOTS) as u64;
+    let offs: Vec<Vec<Word>> = (0..n).map(|k| (0..4).map(|j| tr.u64c(at + 16 * k as u64 + 4 * j)).collect()).collect();
+    let id = |tr: &mut T| tr.b.id();
+    let ins = |op: Op, ty: Option<Word>, r: Option<Word>, ops: Vec<Operand>| Instruction::new(op, ty, r, ops);
+    let blocks = std::mem::take(&mut tr.b.module_mut().functions[f].blocks);
+    let mut out: Vec<Block> = Vec::with_capacity(blocks.len() * 3);
+    let mut moved: crate::HashMap<Word, Word> = crate::HashMap::default();
+    for (k, mut blk) in blocks.into_iter().enumerate() {
+        if k >= n {
+            out.push(blk);
+            continue;
+        }
+        // (The entry block counts after the zero page's address is loaded.)
+        let at = match blk.instructions.iter().position(|i| i.result_id == Some(z)) {
+            Some(p) => p + 1,
+            None => blk.instructions.iter().position(|i| !matches!(i.class.opcode, Op::Phi | Op::Variable)).unwrap_or(blk.instructions.len()),
+        };
+        let (lanes, el) = (id(tr), id(tr));
+        let mut head = vec![
+            ins(Op::GroupNonUniformIAdd, Some(u), Some(lanes), vec![Operand::IdScope(sg), Operand::GroupOperation(spirv::GroupOperation::Reduce), Operand::IdRef(one)]),
+            ins(Op::GroupNonUniformElect, Some(bt), Some(el), vec![Operand::IdScope(sg)]),
+        ];
+        // The adds: (dword, value, the dword its carry goes to).
+        let adds = |tr: &mut T, v: &mut Vec<Instruction>, carry: bool, vals: [Word; 2]| {
+            for (j, val) in vals.into_iter().enumerate() {
+                let (a, p, o) = (id(tr), id(tr), id(tr));
+                v.push(ins(Op::IAdd, Some(u64t), Some(a), vec![Operand::IdRef(z), Operand::IdRef(offs[k][2 * j])]));
+                v.push(ins(Op::ConvertUToPtr, Some(pt), Some(p), vec![Operand::IdRef(a)]));
+                v.push(ins(Op::AtomicIAdd, Some(u), Some(o), vec![Operand::IdRef(p), Operand::IdScope(dev), Operand::IdMemorySemantics(sem), Operand::IdRef(val)]));
+                if carry {
+                    let (s, c, w, a2, p2, o2) = (id(tr), id(tr), id(tr), id(tr), id(tr), id(tr));
+                    v.push(ins(Op::IAdd, Some(u), Some(s), vec![Operand::IdRef(o), Operand::IdRef(val)]));
+                    v.push(ins(Op::ULessThan, Some(bt), Some(c), vec![Operand::IdRef(s), Operand::IdRef(o)]));
+                    v.push(ins(Op::Select, Some(u), Some(w), vec![Operand::IdRef(c), Operand::IdRef(one), Operand::IdRef(zero)]));
+                    v.push(ins(Op::IAdd, Some(u64t), Some(a2), vec![Operand::IdRef(z), Operand::IdRef(offs[k][2 * j + 1])]));
+                    v.push(ins(Op::ConvertUToPtr, Some(pt), Some(p2), vec![Operand::IdRef(a2)]));
+                    v.push(ins(Op::AtomicIAdd, Some(u), Some(o2), vec![Operand::IdRef(p2), Operand::IdScope(dev), Operand::IdMemorySemantics(sem), Operand::IdRef(w)]));
+                }
+            }
+        };
+        let rest: Vec<Instruction> = blk.instructions.split_off(at);
+        if rest.iter().any(|i| i.class.opcode == Op::LoopMerge) {
+            let (a, b) = (id(tr), id(tr));
+            head.push(ins(Op::Select, Some(u), Some(a), vec![Operand::IdRef(el), Operand::IdRef(one), Operand::IdRef(zero)]));
+            head.push(ins(Op::Select, Some(u), Some(b), vec![Operand::IdRef(el), Operand::IdRef(lanes), Operand::IdRef(zero)]));
+            adds(tr, &mut head, false, [a, b]);
+            blk.instructions.extend(head);
+            blk.instructions.extend(rest);
+            out.push(blk);
+            continue;
+        }
+        let (d, c) = (id(tr), id(tr));
+        let label = blk.label.as_ref().and_then(|l| l.result_id).ok_or("a block without its label")?;
+        moved.insert(label, c);
+        head.push(ins(Op::SelectionMerge, None, None, vec![Operand::IdRef(c), Operand::SelectionControl(spirv::SelectionControl::NONE)]));
+        head.push(ins(Op::BranchConditional, None, None, vec![Operand::IdRef(el), Operand::IdRef(d), Operand::IdRef(c)]));
+        blk.instructions.extend(head);
+        let mut body = Vec::new();
+        adds(tr, &mut body, true, [one, lanes]);
+        body.push(ins(Op::Branch, None, None, vec![Operand::IdRef(c)]));
+        out.push(blk);
+        out.push(Block { label: Some(ins(Op::Label, None, Some(d), vec![])), instructions: body });
+        out.push(Block { label: Some(ins(Op::Label, None, Some(c), vec![])), instructions: rest });
+    }
+    for blk in out.iter_mut() {
+        for i in blk.instructions.iter_mut().filter(|i| i.class.opcode == Op::Phi) {
+            for o in i.operands.iter_mut().skip(1).step_by(2) {
+                if let Operand::IdRef(p) = o {
+                    if let Some(&c) = moved.get(p) {
+                        *p = c;
+                    }
+                }
+            }
+        }
+    }
+    tr.b.module_mut().functions[f].blocks = out;
+    Ok(())
 }
 
 /// The LOD-statistics count slot of this invocation (`Spec::lod_lean`):
@@ -3029,8 +3675,11 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let svar = tr.sampler_var(sidx, has_c && !manual_cmp && !get_lod)?;
-    let sampler = e(tr.b.load(tr.sampler_ty, None, svar, None, []))?;
+    // (An explicit-level sample's sampler without the upscalers' texture bias, the level the
+    // program chose: `native::Handle::unbiased`.)
+    let compare = has_c && !manual_cmp && !get_lod;
+    let svar = if tr.native.is_some() && !compare && super::native::lod_split() && super::native::explicit_lod(name) { super::native::sampler_placeholder_unbiased(tr, sidx)? } else { tr.sampler_var(sidx, compare)? };
+    let sampler = if tr.native.is_some() { super::native::load_sampler(tr, svar)? } else { e(tr.b.load(tr.sampler_ty, None, svar, None, []))? };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
     if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {
@@ -3290,14 +3939,14 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     };
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
-    if tr.lod_stats_var.is_some() && !gather && !has_c {
+    if (tr.lod_stats_var.is_some() || tr.lod_stats_native) && !gather && !has_c {
         let how = match (&derivs, cube) {
             (Some((dx, dy)), false) => LodHow::Grad(dx.clone(), dy.clone()),
             _ if has_l => LodHow::Explicit(lod_or_clamp.unwrap()),
             _ if explicit => LodHow::Base,
             _ => LodHow::Implicit(bias),
         };
-        record_lod(tr, ins, image, simg, coord, rdim, how)?;
+        record_lod(tr, ins, image, simg, (si_ty, sampler), coord, rdim, how)?;
     }
     write_result(tr, res)
 }
@@ -3331,21 +3980,27 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
     let zero = tr.f(0.0);
     let t_true = tr.b.constant_true(bt);
     let t_false = tr.b.constant_false(bt);
+    // The function's codes are masks of the outcomes they pass (1 less, 2 equal, 4 greater:
+    // LESS 1, EQUAL 2, LEQUAL 3, GREATER 4, NOTEQUAL 5, GEQUAL 6, ALWAYS 7), NOTEQUAL and ALWAYS
+    // passing unordered operands too (8): each texel's outcome tested against the mask once.
+    let _ = (t_true, t_false);
+    let (k1, k2, k4, k8, k5, k0) = (tr.u(1), tr.u(2), tr.u(4), tr.u(8), tr.u(5), tr.u(0));
+    let is5 = e(tr.b.i_equal(bt, None, func, k5))?;
+    let is7 = e(tr.b.i_equal(bt, None, func, k7))?;
+    let un = e(tr.b.logical_or(bt, None, is5, is7))?;
+    let add = e(tr.b.select(u, None, un, k8, k0))?;
+    let mask = e(tr.b.bitwise_or(u, None, func, add))?;
     let mut c = [0; 4];
     for (k, ck) in c.iter_mut().enumerate() {
         let t = e(tr.b.composite_extract(f, None, g, [k as u32]))?;
         let lt = e(tr.b.f_ord_less_than(bt, None, zref, t))?;
         let eq = e(tr.b.f_ord_equal(bt, None, zref, t))?;
         let gt = e(tr.b.f_ord_greater_than(bt, None, zref, t))?;
-        let le = e(tr.b.logical_or(bt, None, lt, eq))?;
-        let ge = e(tr.b.logical_or(bt, None, gt, eq))?;
-        let ne = e(tr.b.f_unord_not_equal(bt, None, zref, t))?;
-        let mut r = t_false;
-        for (v, cond) in [(1u32, lt), (2, eq), (3, le), (4, gt), (5, ne), (6, ge), (7, t_true)] {
-            let kv = tr.u(v);
-            let is = e(tr.b.i_equal(bt, None, func, kv))?;
-            r = e(tr.b.select(bt, None, is, cond, r))?;
-        }
+        let o = e(tr.b.select(u, None, gt, k4, k8))?;
+        let o = e(tr.b.select(u, None, eq, k2, o))?;
+        let o = e(tr.b.select(u, None, lt, k1, o))?;
+        let hit = e(tr.b.bitwise_and(u, None, mask, o))?;
+        let r = e(tr.b.i_not_equal(bt, None, hit, k0))?;
         *ck = e(tr.b.select(f, None, r, one, zero))?;
     }
     if gather {
@@ -3782,6 +4437,40 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         let a = e(tr.b.i_add(u, None, a, k))?;
         let two = tr.u(2);
         let l = e(tr.b.shift_right_logical(u, None, a, two))?;
+        if tr.w2 && tr.spec.wave64 {
+            // The wave as one subgroup: lane l of the wave (either half), 0 where EXEC has
+            // that lane off.
+            if name == "ds_permute_b32" {
+                tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));
+            }
+            let bt = tr.t.bool_;
+            tr.b.capability(rspirv::spirv::Capability::GroupNonUniformShuffle);
+            let sg = tr.u(rspirv::spirv::Scope::Subgroup as u32);
+            let k31 = tr.u(31);
+            let src = e(tr.b.bitwise_and(u, None, l, k31))?;
+            let k32 = tr.u(32);
+            let hb = e(tr.b.bitwise_and(u, None, l, k32))?;
+            let z = tr.u(0);
+            let hi = e(tr.b.i_not_equal(bt, None, hb, z))?;
+            let v0 = tr.vreg_of(d0, 0)?;
+            let x0 = e(tr.b.group_non_uniform_shuffle(u, None, sg, v0, src))?;
+            let x = if tr.halves == 2 {
+                let v1 = tr.vreg_of(d0, 1)?;
+                let x1 = e(tr.b.group_non_uniform_shuffle(u, None, sg, v1, src))?;
+                e(tr.b.select(u, None, hi, x1, x0))?
+            } else {
+                e(tr.b.select(u, None, hi, z, x0))?
+            };
+            let lo_w = tr.sreg(crate::OP_EXEC_LO as u32)?;
+            let hi_w = tr.sreg(crate::OP_EXEC_HI as u32)?;
+            let w = e(tr.b.select(u, None, hi, hi_w, lo_w))?;
+            let bit = e(tr.b.shift_right_logical(u, None, w, src))?;
+            let one = tr.u(1);
+            let bit = e(tr.b.bitwise_and(u, None, bit, one))?;
+            let on = e(tr.b.i_not_equal(bt, None, bit, z))?;
+            let x = e(tr.b.select(u, None, on, x, z))?;
+            return tr.set_vreg(vd, x);
+        }
         let k31 = tr.u(31);
         let l = e(tr.b.bitwise_and(u, None, l, k31))?;
         let v = tr.vreg(d0)?;

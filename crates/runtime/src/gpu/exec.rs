@@ -690,6 +690,12 @@ pub fn enabled() -> bool {
         if !wanted_on() {
             return false;
         }
+        // (Native running on its own: main's device, caches and threads are not made,
+        // NATIVE-DESIGN.md 7o.)
+        if crate::native_rt::own() {
+            crate::info!("gpu: native runs on its own: main's renderer is not started (DS_NATIVE_MAIN_TEX=1 starts it)");
+            return false;
+        }
         match super::vk::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");
@@ -924,6 +930,10 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
 /// memory manager's lock only try them: `import_span` holds them while it
 /// takes that lock).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
+    // (The native renderer's imports too, its alone mode's, `native_rt::imports::may_cover`.)
+    if crate::native_rt::imports::may_cover(base, len) {
+        return true;
+    }
     let end = base.saturating_add(len);
     // (Imports in progress too: the driver pins their pages before they are
     // listed.)
@@ -1004,6 +1014,13 @@ fn reaper_thread() {
     }
 }
 
+/// The native line's alone mode (main's queues get nothing, so no batch completes): the reaper
+/// woken by the native executor a few times a second (eviction, dead images and imports freed,
+/// deferred decommits), the native's images over main's memory pinned (`images::native_pin`).
+pub fn alone_reap_tick() {
+    after_completion();
+}
+
 /// After a batch's completion: the reaper runs `reap_spans`.
 fn after_completion() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1025,6 +1042,11 @@ struct DeadImage {
 
 static IMAGE_GRAVE: Mutex<Vec<DeadImage>> = Mutex::new(Vec::new());
 static IMAGE_GRAVE_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Dead images not yet freed (`reap_dead_images`; the native line's memory line).
+pub(crate) fn grave_len() -> u64 {
+    IMAGE_GRAVE_LEN.load(Ordering::Relaxed)
+}
 
 /// Images the cache dropped, to destroy once no batch can name them (a
 /// batch can only name images it looked up while it recorded).
@@ -1058,7 +1080,7 @@ fn reap_dead_images() {
             if d.seq.is_none() && oldest_open >= d.generation {
                 d.seq = Some(next - 1);
             }
-            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES {
+            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES && !super::images::native_pinned_at(&d.img.mem, "freed") {
                 let d = g.swap_remove(i);
                 bytes += d.img.mem.bytes();
                 out.push(d.img);
@@ -1069,6 +1091,14 @@ fn reap_dead_images() {
         IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
         out
     };
+    // (The native line's alone mode: no batches run, so a dead image's batch sequence is passed at
+    // once while the cache's batched uploads into it may still be recorded or in flight (they are
+    // flushed ahead of batches otherwise); they are submitted and waited for first. Main's device
+    // was lost three times ~4 s into 1-1's level load by an upload's write in none of its ranges,
+    // NATIVE-FINDINGS.md 2026-12-01.)
+    if !ready.is_empty() && crate::native_rt::exec::alone() {
+        super::images::flush_uploads_wait();
+    }
     for img in ready {
         unsafe {
             for &v in &img.views {
@@ -1863,7 +1893,7 @@ fn mapping(addr: u64) -> Option<(u64, u64)> {
 /// clipped to [lo, hi): the title maps buffers in pieces (e.g.
 /// sceKernelBatchMap in 64 KiB steps), and a buffer may span several.
 /// Returns [start, end) and the number of mappings.
-fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
+pub(crate) fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
     use crate::mem::VmaKind;
     // (The mixed range's view windows and private memory apart.)
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
@@ -9534,7 +9564,7 @@ fn pending_for(keys: &[super::images::ImageKey]) -> bool {
 /// Clear color of a DCC fast-clear code (gfx10: 00 -> 0000, 40 -> 0001,
 /// 80 -> 1110, C0 -> 1111, RGBA; 20 -> the CLEAR_WORD registers; FF:
 /// uncompressed, nothing to clear). Codes from Mesa radeonsi si_clear.c.
-fn dcc_clear_color(code: u32, format: vk::Format, words: [u32; 2]) -> Result<Option<vk::ClearColorValue>, String> {
+pub(crate) fn dcc_clear_color(code: u32, format: vk::Format, words: [u32; 2]) -> Result<Option<vk::ClearColorValue>, String> {
     let f = |v: [f32; 4]| Some(vk::ClearColorValue { float32: v });
     match code {
         0x00 => Ok(f([0.0, 0.0, 0.0, 0.0])),

@@ -1381,6 +1381,10 @@ pub struct Image {
     writer: u64,
     /// Its tracked region's generation (`track::gen_of`; with `source`).
     source_gen: Option<&'static std::sync::atomic::AtomicU32>,
+    /// New (`next_content_seq`) whenever its texels are written from guest memory (made,
+    /// uploaded again, overwritten through a buffer): the native line's executor fills its own
+    /// copy again when this moves (`content_seq_for`).
+    pub content_seq: u64,
     /// Its device memory and bytes, and the frame of its last use.
     mem: super::slab::Mem,
     bytes: u64,
@@ -2326,6 +2330,18 @@ pub fn flush_uploads() {
     let Some(b) = g.as_mut() else { return };
     b.submit_open();
     b.reap(u64::MAX);
+}
+
+/// The native line's alone mode: the shared uploads submitted and waited for, so that a texture
+/// its executor asked the cache for is whole before the executor's device reads it.
+pub fn flush_uploads_wait() {
+    if BATCHED_LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut g = BATCHED.lock();
+    let Some(b) = g.as_mut() else { return };
+    b.submit_open();
+    b.reap(0);
 }
 
 /// Pages of a texture are checked for CPU writes in SLICES interleaved
@@ -3923,6 +3939,104 @@ impl CacheTiming {
     }
 }
 
+/// The native line's executor (alone mode) makes images over main's texture memory
+/// (`share_source`): those regions pinned, by (memory, offset) with a count, so that this cache's
+/// eviction, its moves back to video memory and the freeing of its dead images never give them to
+/// another image while the native one stands. Main's reaper runs in alone mode only since
+/// 2026-11-30 (`exec::alone_reap_tick`): before, nothing was ever evicted or freed there.
+/// (Per region: the pins, and how many of them images the executor retired hold
+/// (`native_pin_retired`).)
+static NATIVE_PINS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), [u32; 2]>>> = parking_lot::Mutex::new(None);
+
+pub fn native_pin(memory: u64, offset: u64) {
+    NATIVE_PINS.lock().get_or_insert_with(std::collections::HashMap::new).entry((memory, offset)).or_insert([0, 0])[0] += 1;
+}
+
+/// One of the region's pins now held by an image the executor retired: the GPU may still read it
+/// until the executor destroys it (`native_pinned_at` counts this cache's uses held back by those).
+pub fn native_pin_retired(memory: u64, offset: u64) {
+    if let Some(n) = NATIVE_PINS.lock().as_mut().and_then(|m| m.get_mut(&(memory, offset))) {
+        n[1] = (n[1] + 1).min(n[0]);
+    }
+}
+
+/// (`retired`: the pin was a retired image's, `native_pin_retired`.)
+pub fn native_unpin(memory: u64, offset: u64, retired: bool) {
+    let mut g = NATIVE_PINS.lock();
+    if let Some(m) = g.as_mut() {
+        if let Some(n) = m.get_mut(&(memory, offset)) {
+            n[0] = n[0].saturating_sub(1);
+            if retired {
+                n[1] = n[1].saturating_sub(1);
+            }
+            n[1] = n[1].min(n[0]);
+            if *n == [0, 0] {
+                m.remove(&(memory, offset));
+            }
+        }
+    }
+}
+
+/// Whether a native image stands on `m`'s region (`NATIVE_PINS`).
+pub fn native_pinned(m: &super::slab::Mem) -> bool {
+    let g = NATIVE_PINS.lock();
+    let Some(p) = g.as_ref().filter(|p| !p.is_empty()) else { return false };
+    super::slab::block_of(m).is_some_and(|(mem, _, _)| p.get(&(vk::Handle::as_raw(mem), m.offset)).is_some_and(|n| n[0] > 0))
+}
+
+/// `native_pinned` where this cache would free or move the region (`site`): a region held only by
+/// images the executor retired, which its work in flight may still read, counted and logged once
+/// a region and site. Before 2026-12-04 evening those regions were given back at the images'
+/// retirement: these are the moments that could have struck (not the rainbow fault's cause,
+/// NATIVE-FINDINGS.md 2026-12-04 evening).
+pub fn native_pinned_at(m: &super::slab::Mem, site: &'static str) -> bool {
+    let g = NATIVE_PINS.lock();
+    let Some(p) = g.as_ref().filter(|p| !p.is_empty()) else { return false };
+    let Some((mem, _, _)) = super::slab::block_of(m) else { return false };
+    let key = (vk::Handle::as_raw(mem), m.offset);
+    let Some(n) = p.get(&key).copied() else { return false };
+    drop(g);
+    let pinned = n[0] > 0;
+    if pinned && n[1] >= n[0] {
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64, &'static str)>>> = parking_lot::Mutex::new(None);
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let new = SEEN.lock().get_or_insert_with(std::collections::HashSet::new).insert((key.0, key.1, site));
+        if new {
+            let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if c <= 40 || c.is_power_of_two() {
+                crate::info!("gpu: main's region {:#x}+{:#x} ({} KiB) not {site}: held only by {} retired native image(s), its GPU work may be in flight ({c} regions so far)", key.0, key.1, m.bytes() >> 10, n[0]);
+            }
+        }
+    }
+    pinned
+}
+
+/// The native line's memory line (alone mode, where main's cache is the native renderer's texture
+/// source): main's images in video memory (GPU-written, textures), in system memory, their count,
+/// and the slabs' video memory held and idle, in MiB. None while the cache is busy.
+pub fn native_census() -> Option<String> {
+    let g = IMAGES.try_lock()?;
+    let im = g.as_ref()?;
+    let (gw, tex, _) = im.video_census(0);
+    let sys: u64 = im.map.values().filter(|i| i.mem.in_system()).map(|i| i.bytes).sum();
+    let held = super::slab::held_bytes().map_or("?".to_string(), |b| (b >> 20).to_string());
+    let mirror = super::resident::mirror_bytes().map_or("?".to_string(), |b| (b >> 20).to_string());
+    // (Pinned: a native image stands on it; the rest, by the frames since main last used it.)
+    let frame = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut pinned, mut young, mut old) = (0u64, 0u64, 0u64);
+    for i in im.map.values() {
+        if native_pinned(&i.mem) {
+            pinned += i.bytes;
+        } else if frame.saturating_sub(i.used.get()) >= EVICT_AGE {
+            old += i.bytes;
+        } else {
+            young += i.bytes;
+        }
+    }
+    let ev = [EVICTED[0].load(std::sync::atomic::Ordering::Relaxed), EVICTED[1].load(std::sync::atomic::Ordering::Relaxed) >> 20];
+    Some(format!("main's images {} ({} MiB GPU-written and {} MiB textures in video memory, {} MiB in system memory; {} MiB under native images, {} MiB unused {EVICT_AGE} flips or more, {} MiB used lately; {} evicted so far, {} MiB), its slabs holding {held} MiB ({} MiB idle), {} dead images not yet freed, its mirror {mirror} MiB", im.map.len(), gw >> 20, tex >> 20, sys >> 20, pinned >> 20, old >> 20, young >> 20, ev[0], ev[1], super::slab::idle_bytes() >> 20, super::exec::grave_len()))
+}
+
 #[track_caller]
 pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
     static SCRUBBER: std::sync::Once = std::sync::Once::new();
@@ -4136,7 +4250,7 @@ impl Images {
             }
             let big = at >= if super::vk::card_room() < TINY_CARD { BIG_IMAGE_TINY } else { BIG_IMAGE };
             let mreq = vk::MemoryRequirements { size: at, alignment: block, memory_type_bits: req.memory_type_bits };
-            let mem = match super::slab::alloc(mreq, true, true, pressure || big) {
+            let mem = match super::slab::alloc(mreq, true, true, pressure || big, false) {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
@@ -4217,28 +4331,7 @@ impl Images {
 
     fn create_inner(&mut self, key: ImageKey, system_first: bool) -> Result<(vk::Image, super::slab::Mem, u64), String> {
         let c = ctx();
-        let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, key.format) };
-        let f = props.optimal_tiling_features;
-        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-            usage |= vk::ImageUsageFlags::SAMPLED;
-        }
-        if !is_depth(key.format) {
-            let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, storage_format(key.format)) };
-            if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-                usage |= vk::ImageUsageFlags::STORAGE;
-            }
-        }
-        if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        if f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
-            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        }
-        let mut flags = if is_depth(key.format) { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
-        if key.cube && key.layers % 6 == 0 {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
+        let (flags, usage) = create_params(&key);
         let (ty, extent, layers) = if key.ty3d {
             (vk::ImageType::TYPE_3D, vk::Extent3D { width: key.width, height: key.height, depth: key.layers }, 1)
         } else {
@@ -4260,6 +4353,11 @@ impl Images {
         // layout as the main queue's do).
         let fams = [c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)];
         let ci = if c.compute.is_some() { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&fams) } else { ci };
+        // (The native line's executor shares main's textures, `slab::exporting`: images made so
+        // that its device can make the same image over their memory, where the driver allows.)
+        let shareable = super::slab::exporting() && external_ok(&key, flags, usage);
+        let mut ext_ci = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+        let ci = if shareable { ci.push_next(&mut ext_ci) } else { ci };
         // (Inside the refusal window after a failed allocation, `vk::gate_refuses`, an image whose
         // smallest possible size (half a byte a texel, one level) would be refused is not made:
         // while memory was out every draw sampling a texture not made yet tried again.)
@@ -4283,7 +4381,7 @@ impl Images {
             // (The image destroyed when its memory fails: until 2026-11-21 night each failure left
             // its VkImage behind, and while memory was out every draw sampling a texture not made
             // yet failed again.)
-            let mem = match super::slab::alloc(req, requires, prefers, system_first) {
+            let mem = match super::slab::alloc(req, requires, prefers, system_first, shareable) {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
@@ -4493,7 +4591,9 @@ impl Images {
             let bc1 = matches!(k.format, vk::Format::BC1_RGBA_SRGB_BLOCK | vk::Format::BC1_RGBA_UNORM_BLOCK);
             let unorm8 = matches!(k.format, vk::Format::R8_UNORM | vk::Format::R8G8_UNORM | vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM);
             let unorm16 = matches!(k.format, vk::Format::R16_UNORM | vk::Format::R16G16_UNORM | vk::Format::R16G16B16A16_UNORM);
-            if bpp == 0 || !(half || full || bc1 || unorm8 || unorm16) {
+            let dump = std::env::var("DS_IMGSTAT_DUMP").ok().as_deref() == Some("1");
+            let stats = half || full || bc1 || unorm8 || unorm16;
+            if bpp == 0 || !(stats || dump) {
                 out.push(format!("{base:#x} {}x{}x{} {:?}: not a float format", k.width, k.height, k.layers, k.format));
                 continue;
             }
@@ -4508,18 +4608,32 @@ impl Images {
             self.one_shot(|cmd| unsafe {
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
                 c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                // (A depth image's depth plane, 4 bytes a texel: dumps of shadow maps.)
+                let aspect = if is_depth(k.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
                 let region = vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: layers })
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: layers })
                     .image_extent(vk::Extent3D { width: k.width, height: k.height, depth });
                 c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
                 let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
             });
             let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+            if dump {
+                // The texels as read (layers or slices in order), for comparison with the
+                // native renderer's dumps of the same image.
+                if let Some(d) = crate::run_dir() {
+                    let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(d.join(format!("imgstat-{base:x}-{:?}-{}x{}x{}-f{flip}.bin", k.format, k.width, k.height, k.layers)), &raw);
+                }
+            }
             unsafe {
                 c.device.destroy_buffer(buf, None);
                 c.device.unmap_memory(mem);
                 c.device.free_tracked(mem, None);
+            }
+            if !stats {
+                out.push(format!("{base:#x} {}x{}x{} {:?}: dumped", k.width, k.height, k.layers, k.format));
+                continue;
             }
             if bc1 {
                 let rgb = |c: u16| [((c >> 11) & 31) as f32 / 31.0, ((c >> 5) & 63) as f32 / 63.0, (c & 31) as f32 / 31.0];
@@ -4745,6 +4859,15 @@ impl Images {
 
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
+    /// The guest addresses of the cached images of these dimensions (`clearimg` and `imgstat`
+    /// by `<w>x<h>x<layers>`: an image whose address changes from run to run).
+    pub fn bases_with_dims(&self, w: u32, h: u32, layers: u32) -> Vec<u64> {
+        let mut v: Vec<u64> = self.map.values().filter(|i| i.key.width == w && i.key.height == h && i.key.layers == layers).map(|i| i.key.base).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     pub fn clear_at(&mut self, base: u64) -> usize {
         let images: Vec<(vk::Image, vk::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
         for &(image, format) in &images {
@@ -4907,7 +5030,7 @@ impl Images {
         let (lw, lh) = (lay.block_w.trailing_zeros(), lay.block_h.trailing_zeros());
         let mut dispatches: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(parts.len());
         let mut detiled = 0u64;
-        for (i, &(mip, _, _, len)) in parts.iter().enumerate() {
+        for (i, &(mip, layer, _, len)) in parts.iter().enumerate() {
             let m = &lay.mips[mip];
             let (tx, ty) = m.tail.unwrap_or((0, 0));
             let count = (len as u64).div_ceil(4);
@@ -4926,6 +5049,8 @@ impl Images {
             pc[8] = count as u32;
             pc[9] = (gx * DETILE_LOCAL_SIZE as u64) as u32;
             pc[10] = t_total as u32;
+            // (The array slice's part of the in-block offsets: the XOR swizzles' slice bits.)
+            pc[11] = lay.slice_xor(layer);
             pc[12..28].copy_from_slice(&masks);
             dispatches.push((pc.iter().flat_map(|w| w.to_le_bytes()).collect(), gx as u32, gy as u32));
             detiled += len as u64;
@@ -5666,7 +5791,7 @@ impl Images {
         let (vt, layers, ty3d) = match dim {
             D::D1 | D::D2 | D::D2Msaa => (vk::ImageViewType::TYPE_2D, 1, false),
             D::D1Array | D::D2Array | D::D2MsaaArray => (vk::ImageViewType::TYPE_2D_ARRAY, 1, false),
-            D::Cube => (vk::ImageViewType::CUBE, 6, false),
+            D::Cube | D::CubeOr2D => (vk::ImageViewType::CUBE, 6, false),
             D::CubeArray => (vk::ImageViewType::CUBE_ARRAY, 6, false),
             D::D3 | D::D3OrD2 => (vk::ImageViewType::TYPE_3D, 1, true),
         };
@@ -5695,9 +5820,27 @@ impl Images {
         // m..m+3 of its 4-level resource). Keyed by their range, each such
         // writer got an image of its own that the atlas's readers never
         // saw: smoke lit from those levels came out black (4-2's fog).
-        // A zero MAX_MIP with a longer view keeps the view's count (no such
-        // descriptor seen: possibly a MAX_MIP not filled in).
-        let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+        // A zero MAX_MIP is a resource of one level, whatever its view names, as
+        // the hardware lays it out (MAX_MIP describes the resource, BASE_LEVEL and
+        // LAST_LEVEL the view; Mesa's RADV fills MAX_MIP with the image's level
+        // count less one). Keyed by the view's count before 2026-12-12, a guess
+        // that read such a texture as a chain of that many, its level 0 past the
+        // place the title wrote it. Such T#s of guest memory are logged, the
+        // first 24 kinds.
+        if t.max_mip == 0 && t.last_level > 0 {
+            static KINDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if KINDS.load(std::sync::atomic::Ordering::Relaxed) < 24 && t.width <= 16384 && t.height <= 16384 && crate::gpu::cp::guest_readable(t.base, 4) {
+                static SEEN: parking_lot::Mutex<Vec<(u16, u32, u32, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
+                let k = (t.format, t.width, t.height, t.last_level, t.ty);
+                let mut seen = SEEN.lock();
+                if seen.len() < 24 && !seen.contains(&k) {
+                    seen.push(k);
+                    KINDS.store(seen.len() as u32, std::sync::atomic::Ordering::Relaxed);
+                    crate::info!("images: a T# of {:#x} {}x{} type {} format {} names levels {}..{} of a resource of one (MAX_MIP 0): keyed as one level ({} such kinds)", t.base, t.width, t.height, t.ty, t.format, t.base_level, t.last_level, seen.len());
+                }
+            }
+        }
+        let levels = t.max_mip + 1;
         let (ty3d, cube) = (t.ty == 10, t.ty == 11);
         let layers = match t.ty {
             10 | 11 | 12 | 13 | 15 => t.depth.max(1),
@@ -5754,7 +5897,7 @@ impl Images {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, content_seq: next_content_seq_for(new_key.base), hashes: Some([0; SLICES]), checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -6496,7 +6639,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), content_seq: next_content_seq_for(key.base), hashes: Some([0; SLICES]), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -6548,7 +6691,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), content_seq: next_content_seq_for(key.base), hashes: Some(hashes), checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -6793,7 +6936,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey, u64)> = self
             .map
             .iter()
-            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k))
+            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k) && !native_pinned_at(&i.mem, "moved to video memory"))
             .map(|(k, i)| (i.used.get(), *k, i.bytes))
             .collect();
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
@@ -6819,7 +6962,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE })
+            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE } && !native_pinned_at(&i.mem, "evicted"))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);
@@ -6989,6 +7132,9 @@ impl Images {
                     d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[a], &[], &[]);
                 });
                 self.overwrite_clears += 1;
+                if let Some(i) = self.map.get_mut(k) {
+                    i.content_seq = next_content_seq_for(k.base);
+                }
                 "cleared (zeros)"
             } else if let (Some(t), false) = (layout, is_depth(k.format)) {
                 if let Err(e) = self.upload(image, *k, &t) {
@@ -6996,6 +7142,9 @@ impl Images {
                     continue;
                 }
                 self.overwrite_uploads += 1;
+                if let Some(i) = self.map.get_mut(k) {
+                    i.content_seq = next_content_seq_for(k.base);
+                }
                 "uploaded"
             } else {
                 self.report(format!("image {:#x} ({:?}) overwritten through a buffer with non-zero data: not applied", k.base, k.format));
@@ -7048,7 +7197,7 @@ impl Images {
                 let r = self.upload_parts(image, key, t, None, false);
                 REUPLOAD_CAUSE.with(|c| c.set(0));
                 r?;
-                self.map.get_mut(&key).unwrap().hashes = Some(h);
+                { let i = self.map.get_mut(&key).unwrap(); i.hashes = Some(h); i.content_seq = next_content_seq_for(key.base); }
             }
         }
         if !super::track::protected() && !scrubbing() && self.map[&key].checked_frame != frame {
@@ -7065,7 +7214,7 @@ impl Images {
                 let r = self.upload_parts(image, key, t, if baseline.is_some() { Some(&[]) } else { None }, false);
                 REUPLOAD_CAUSE.with(|c| c.set(0));
                 r?;
-                self.map.get_mut(&key).unwrap().hashes = Some(all_hashes(b, n));
+                { let i = self.map.get_mut(&key).unwrap(); i.hashes = Some(all_hashes(b, n)); i.content_seq = next_content_seq_for(key.base); }
             }
         }
         if let Some((why, parts)) = super::track::take_dirty(region) {
@@ -7140,7 +7289,7 @@ impl Images {
                 }
                 s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
             }
-            self.map.get_mut(&key).unwrap().hashes = Some(h);
+            { let i = self.map.get_mut(&key).unwrap(); i.hashes = Some(h); i.content_seq = next_content_seq_for(key.base); }
         }
         Ok(())
     }
@@ -7211,7 +7360,7 @@ impl Images {
             }
             s[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         }
-        self.map.get_mut(&job.key).unwrap().hashes = hashes;
+        { let i = self.map.get_mut(&job.key).unwrap(); i.hashes = hashes; i.content_seq = next_content_seq_for(job.key.base); }
         Ok(())
     }
 
@@ -7300,6 +7449,10 @@ impl Images {
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
         let img = self.map.remove(key)?;
+        // (The native line's executor: images over its memory there checked again, `share_source`.)
+        if super::slab::exporting() {
+            note_content_change(key.base);
+        }
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         IMAGE_BYTES.fetch_sub(img.bytes, std::sync::atomic::Ordering::Relaxed);
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -7346,7 +7499,7 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             self.to_general(image, key.format);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, content_seq: next_content_seq_for(key.base), hashes: Some([0; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
@@ -7434,6 +7587,18 @@ impl Images {
             }
         };
         Ok(Target { key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
+    }
+
+    /// The keys of the images cached at `base` (the native executor sizes
+    /// its image of that memory by them).
+    pub fn keys_at(&self, base: u64) -> Vec<ImageKey> {
+        self.by_base.get(&base).cloned().unwrap_or_default()
+    }
+
+    /// The guest bytes main's image of `key` spans (its tiled layout), when
+    /// main holds it (the native executor's zero fills, `zero_filled`'s rule).
+    pub fn span_of(&self, key: &ImageKey) -> Option<u64> {
+        self.map.get(key).map(|i| i.span)
     }
 
     /// Every image at `base` (diagnosis of the image a display buffer
@@ -7824,6 +7989,119 @@ impl Images {
         if w as u64 * h as u64 * depth as u64 * layers as u64 * texel_bytes(key.format) as u64 > 64 << 20 { return Err("diagnostic image exceeds 64 MiB limit".into()); }
         let raw = self.read_back_slice(self.map[&key].image, key.format, aspect, w, h, level, if key.ty3d { 0 } else { slice }, depth, layers)?;
         Ok((key, raw))
+    }
+
+    /// The native line's image sync (`native_rt::exec`): one level of the
+    /// cached image `key` resolves to (itself or the image it aliases),
+    /// layers [layer, layer + count) of a 2D image or a 3D image's level
+    /// whole, tightly packed (texels, blocks of compressed formats, the depth
+    /// aspect of depth formats), and the key of the image read.
+    pub fn read_level_for(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey), String> {
+        let LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size, .. } = self.level_source(key, level, layer, count)?;
+        let c = ctx();
+        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.one_shot(|cmd| unsafe {
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: base, layer_count: n })
+                .image_extent(vk::Extent3D { width: w, height: h, depth });
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
+            let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
+        });
+        let out = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.device.unmap_memory(mem);
+            c.device.free_memory(mem, None);
+        }
+        Ok((out, k))
+    }
+
+    /// The cached image `level_source` and `read_level_for` read for `key`: itself, the image it
+    /// aliases, or an image at the same base of the same size and a texel of the same size.
+    fn resolve_for_read(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<ImageKey, String> {
+        // (Else an image at the same base of the same size and a texel of the same size, or both
+        // depth: a render target's registers key it otherwise than this cache's surfaces.)
+        let near = |m: &Self| -> Option<ImageKey> {
+            m.by_base.get(&key.base)?.iter().copied().find(|k| {
+                k.width == key.width
+                    && k.height == key.height
+                    && k.ty3d == key.ty3d
+                    && k.levels > level
+                    && (k.ty3d || k.layers >= layer + count.max(1))
+                    && ((is_depth(k.format) && is_depth(key.format)) || (!is_depth(k.format) && !is_depth(key.format) && texel_bytes(k.format) == texel_bytes(key.format) && is_compressed(k.format) == is_compressed(key.format)) || (is_depth(k.format) && texel_bytes(key.format) == 4))
+            })
+        };
+        let k = match self.lookup(key, false) {
+            Some((k, _)) => k,
+            None => match self.alias(key, false) {
+                Some(k) => k,
+                None => near(self).ok_or("not cached")?,
+            },
+        };
+        Ok(k)
+    }
+
+    /// Main's content sequence of the image `key` resolves to and whether GPU work wrote it
+    /// (`Image::content_seq`), None when it holds none.
+    pub fn content_seq_for(&mut self, key: &ImageKey) -> Option<(u64, bool)> {
+        let k = self.resolve_for_read(key, 0, 0, 1).ok()?;
+        self.map.get(&k).map(|i| (i.content_seq, i.gpu_written))
+    }
+
+    /// What `read_level_for` reads, the uploads batched before it submitted and the image
+    /// marked used (not evicted meanwhile): for a reader that copies it with this cache's lock
+    /// released (the native line's fills of new images between its holds, which must not hold
+    /// the cache and main's queue through the copy's wait).
+    /// Main's image of exactly `key` for the native line's executor to make over main's memory
+    /// (`slab::exporting`): why not unless it came from guest memory (not one the GPU writes,
+    /// which the executor draws its own of) and its memory is exported.
+    pub fn share_source(&mut self, key: &ImageKey) -> Result<ShareSource, &'static str> {
+        if !super::slab::exporting() {
+            return Err("main exports none");
+        }
+        let img = self.map.get(key).ok_or("main has no image of that key")?;
+        if img.gpu_written || self.gpu_bases.contains(&key.base) {
+            return Err("main's GPU writes it");
+        }
+        let (memory, block_size, mem_type) = super::slab::block_of(&img.mem).ok_or("its memory is not exported")?;
+        let c = ctx();
+        let (flags, usage) = create_params(key);
+        if !external_ok(key, flags, usage) {
+            return Err("its kind cannot be exported");
+        }
+        let families = if c.compute.is_some() { vec![c.queue_family, c.compute.as_ref().map_or(c.queue_family, |q| q.family)] } else { Vec::new() };
+        img.used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(ShareSource { memory, block_size, mem_type, offset: img.mem.offset, size: img.bytes, flags, usage, families, content_seq: img.content_seq })
+    }
+
+    pub fn level_source(&mut self, key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<LevelSource, String> {
+        let k = self.resolve_for_read(key, level, layer, count)?;
+        let content_seq = self.map[&k].content_seq;
+        if level >= k.levels {
+            return Err(format!("level {level} of {} levels", k.levels));
+        }
+        let image = self.map[&k].image;
+        self.map[&k].used.stamp(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
+        let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
+        let (depth, base, n) = if k.ty3d { ((k.layers >> level).max(1), 0, 1) } else { (1, layer, count.max(1)) };
+        let (aspect, unit) = if key.format == vk::Format::R8_UINT && has_stencil(k.format) {
+            // (A stencil plane read as a texture: the stencil aspect, a byte a texel.)
+            (vk::ImageAspectFlags::STENCIL, 1u64)
+        } else if is_depth(k.format) {
+            (vk::ImageAspectFlags::DEPTH, if matches!(k.format, vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT) { 2u64 } else { 4 })
+        } else {
+            (vk::ImageAspectFlags::COLOR, texel_bytes(k.format) as u64)
+        };
+        if unit == 0 {
+            return Err(format!("{:?}: no texel size", k.format));
+        }
+        let texels = if is_compressed(k.format) { (w as u64).div_ceil(4) * (h as u64).div_ceil(4) } else { w as u64 * h as u64 };
+        let size = unit * texels * depth as u64 * n as u64;
+        flush_uploads();
+        Ok(LevelSource { image, key: k, aspect, width: w, height: h, depth, layer: base, layers: n, size, content_seq })
     }
 
     /// Share of zero bytes in the cached image a T# resolves to, at the T#'s
@@ -8799,7 +9077,7 @@ mod refresh_completion_tests {
         im.refreshing.insert(key, wait.clone());
         im.map.insert(key, Image {
             key, image, views: Default::default(), gpu_written: false, source: Some(region),
-            hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
+            content_seq: 0, hashes: Some([42; SLICES]), checked_frame: 0, write_gen: 0, block_gen: 0,
             gpu_parts: vec![], mip_gens: vec![], span: 4096, layout: Some(t), overwritten: false,
             writer: 0, source_gen: None, mem: super::super::slab::Mem::test_empty(), bytes: 0, used: UseStamp::new(0),
         });
@@ -8859,4 +9137,156 @@ mod refresh_completion_tests {
 fn upload_diag_ms(default: f64) -> f64 {
     static V: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("DS_UPLOAD_DIAG_MS").ok().and_then(|v| v.parse().ok())).unwrap_or(default)
+}
+
+/// Where a level readback of the cache reads (`Images::level_source`): the image (GENERAL),
+/// the cache's key of it, the aspect, the level's extent, the layers and the bytes.
+pub struct LevelSource {
+    pub image: vk::Image,
+    pub key: ImageKey,
+    pub aspect: vk::ImageAspectFlags,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub size: u64,
+    /// The image's content sequence then (`Image::content_seq`).
+    pub content_seq: u64,
+}
+
+/// The source of `Image::content_seq`.
+static CONTENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Every frame drawn by the native executor: the bases of images whose texels main changed
+/// since its last take (`take_content_changes`), and whether some were not kept (it then
+/// checks all); off unless it runs (`content_changes_on`). Its check of every image's sequence
+/// at each flip took ~120 ms a flip at the gate's load, holding this cache's lock.
+static CHANGES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHANGES: parking_lot::Mutex<(Vec<u64>, bool)> = parking_lot::Mutex::new((Vec::new(), false));
+
+pub fn content_changes_on() {
+    CHANGES_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bases whose content changed since the last take, and whether some were lost (all to be
+/// checked then).
+pub fn take_content_changes() -> (Vec<u64>, bool) {
+    let mut g = CHANGES.lock();
+    (std::mem::take(&mut g.0), std::mem::replace(&mut g.1, false))
+}
+
+/// A change at `base` logged for the native executor (`take_content_changes`).
+fn note_content_change(base: u64) {
+    if CHANGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut g = CHANGES.lock();
+        if g.0.len() < 1 << 16 {
+            g.0.push(base);
+        } else {
+            g.1 = true;
+        }
+    }
+}
+
+/// What the native line's executor needs to make main's image of a texture over main's memory
+/// (`Images::share_source`).
+#[derive(Clone, Debug)]
+pub struct ShareSource {
+    /// Main's allocation the image is in (exported), its size and memory type, and the image's
+    /// offset there and size.
+    pub memory: vk::DeviceMemory,
+    pub block_size: u64,
+    pub mem_type: u32,
+    pub offset: u64,
+    pub size: u64,
+    /// As main made the image.
+    pub flags: vk::ImageCreateFlags,
+    pub usage: vk::ImageUsageFlags,
+    pub families: Vec<u32>,
+    pub content_seq: u64,
+}
+
+/// Whether an image of `key` made with `flags` and `usage` can be exported to another device on
+/// this GPU (a Windows handle, not only as an allocation of its own): the driver's answer, kept by
+/// kind.
+fn external_ok(key: &ImageKey, flags: vk::ImageCreateFlags, usage: vk::ImageUsageFlags) -> bool {
+    static OK: parking_lot::Mutex<Option<HashMap<(i32, bool, u32, u32), bool>>> = parking_lot::Mutex::new(None);
+    let k = (key.format.as_raw(), key.ty3d, usage.as_raw(), flags.as_raw());
+    if let Some(&v) = OK.lock().as_ref().and_then(|m| m.get(&k)) {
+        return v;
+    }
+    let c = ctx();
+    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+    let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(key.format)
+        .ty(if key.ty3d { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .flags(flags)
+        .push_next(&mut ext_info);
+    let mut ext_props = vk::ExternalImageFormatProperties::default();
+    let ok = {
+        let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+        unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut props) }.is_ok()
+    };
+    let f = ext_props.external_memory_properties.external_memory_features;
+    let v = ok && f.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE | vk::ExternalMemoryFeatureFlags::IMPORTABLE) && !f.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
+    OK.lock().get_or_insert_with(HashMap::default).insert(k, v);
+    v
+}
+
+/// A Windows handle of exported image memory `memory` (`slab::exporting`) for the native line's
+/// executor's device to import (the caller closes it).
+pub fn export_handle(memory: vk::DeviceMemory) -> Result<isize, String> {
+    static EXT: std::sync::OnceLock<ash::khr::external_memory_win32::Device> = std::sync::OnceLock::new();
+    let c = ctx();
+    let ext = EXT.get_or_init(|| ash::khr::external_memory_win32::Device::new(&c.instance, &c.device));
+    let info = vk::MemoryGetWin32HandleInfoKHR::default().memory(memory).handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
+    unsafe { ext.get_memory_win32_handle(&info) }.map(|h| h as isize).map_err(|e| format!("exporting image memory: {e}"))
+}
+
+/// The flags and usage main makes an image of `key` with (`Images::create_inner`; the native
+/// line's executor makes its image over main's memory the same, `share_source`).
+pub fn create_params(key: &ImageKey) -> (vk::ImageCreateFlags, vk::ImageUsageFlags) {
+    let c = ctx();
+    let props = unsafe { c.instance.get_physical_device_format_properties(c.pdev, key.format) };
+    let f = props.optimal_tiling_features;
+    let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+    if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if !is_depth(key.format) {
+        let sprops = unsafe { c.instance.get_physical_device_format_properties(c.pdev, storage_format(key.format)) };
+        if sprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+    }
+    if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+        usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    let mut flags = if is_depth(key.format) { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
+    if key.cube && key.layers % 6 == 0 {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    (flags, usage)
+}
+
+/// `next_content_seq` for an image at `base`, its change logged for the native executor.
+fn next_content_seq_for(base: u64) -> u64 {
+    if CHANGES_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut g = CHANGES.lock();
+        if g.0.len() < 1 << 16 {
+            g.0.push(base);
+        } else {
+            g.1 = true;
+        }
+    }
+    next_content_seq()
+}
+
+fn next_content_seq() -> u64 {
+    CONTENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

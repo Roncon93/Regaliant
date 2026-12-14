@@ -229,6 +229,14 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("As Original"), s("8x Anisotropic"), s("16x Anisotropic")], 0),
         },
         Item {
+            id: s("TextureDetail"),
+            label: s("Texture Detail"),
+            // (A card's video memory: `::native::exec::tex_less`; Automatic is Reduced where the
+            // card's budget at the start is under 6 GB, 2026-12-12.)
+            tooltip: s("Reduced saves video memory for cards of 6 GB. Automatic picks it on such cards."),
+            kind: ItemKind::Choice(vec![s("Automatic"), s("Full"), s("Reduced")], 0),
+        },
+        Item {
             id: s("Sharpness"),
             label: s("Sharpening"),
             tooltip: s("Sharpens the image. Off is the original."),
@@ -238,7 +246,7 @@ pub fn graphics_items() -> Vec<Item> {
         Item {
             id: s("FrameGeneration"),
             label: s("Frame Generation"),
-            tooltip: s("Shows generated frames between the game's on RTX 40 and 50 cards. 3x and 4x need an RTX 50."),
+            tooltip: s("Shows generated frames between the game's. 3x and 4x need an RTX 50 and give 2x on other cards."),
             kind: ItemKind::Choice(vec![s("Off"), s("2x"), s("3x"), s("4x")], 0),
         },
         Item {
@@ -291,12 +299,11 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Off"), s("Frame Rate"), s("Full")], 0),
         },
     ];
-    // (Frame Generation only where the game has it: `framegen::enabled`, not in 0.1.10.)
-    // (Linux keeps its own FSR3 row, `crate::gpu::framegen`; the filter is for the Streamline one.)
-    #[cfg(windows)]
-    return items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::gpu::upscale::framegen::enabled()).collect();
-    #[cfg(not(windows))]
-    items
+    // (Frame Generation only where the game has it: the native renderer's DLSS-G where its
+    // files are there and the card has not been found without it, or FSR's where its library is
+    // there and the device has its queues, `native_rt::framegen::may_offer`; main's renderer's
+    // only with its switch, `framegen::enabled`, not in 0.1.10.)
+    items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect()
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -383,6 +390,20 @@ pub fn apply() {
         _ => 0,
     };
     crate::gpu::images::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
+    // Texture Detail: 0 Automatic, 1 Full, 2 Reduced (`::native::exec::tex_less`). A change of
+    // what it gives makes every texture again under it at the executor's next round
+    // (`native_rt::exec::request_tex_remake`): the setting takes effect at once.
+    static TEX_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    let td = get("TextureDetail").unwrap_or(0).min(2);
+    let was = TEX_DETAIL.swap(td, std::sync::atomic::Ordering::Relaxed);
+    if was != td {
+        if ::native::exec::set_tex_detail(td as u8) {
+            crate::native_rt::exec::request_tex_remake();
+        }
+        if was != u32::MAX {
+            crate::info!("pc settings: Texture Detail {} (textures held without their top level: {})", ["Automatic", "Full", "Reduced"][td as usize], ::native::exec::tex_less());
+        }
+    }
     // Sharpening: the presenter's pass (amount x2: 1.00 moves a pixel twice its difference
     // from its neighbours' mean, within their range).
     let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);
@@ -463,10 +484,15 @@ pub fn apply() {
     // Until 2026-11-26 evening only Render Scale set it, by default the title's 1440 lines: at a
     // 1440p or 1080p screen the upscalers only anti-aliased, at a cost (players' "DLSS gives no
     // frames").
-    let factor = UPSCALE_FACTORS.get(get("UpscaleMode").unwrap_or(1) as usize).copied().unwrap_or(150);
+    let mode = get("UpscaleMode").unwrap_or(1).min(UPSCALE_FACTORS.len() as u32 - 1);
+    let factor = UPSCALE_FACTORS[mode as usize];
     crate::dispmode::UPSCALE_FACTOR.store(factor, std::sync::atomic::Ordering::Relaxed);
-    // Frame Generation (`upscale::framegen`): Off or the multiplier (the card's largest at most).
-    if crate::gpu::upscale::framegen::enabled() {
+    crate::dispmode::UPSCALE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    // Frame Generation: Off or the multiplier (the card's largest at most), the native
+    // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
+    if crate::native_rt::own() {
+        crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
+    } else if crate::gpu::upscale::framegen::enabled() {
         crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
     }
     // The window: applied when it changes (the window opens with it, `window_mode`).
@@ -622,6 +648,7 @@ pub fn state_report() {
         format!("GeometryDetail {}", v("GeometryDetail")),
         format!("ShadowDistance {} (cap {:?})", v("ShadowDistance"), SHADOW_REACH.get(store::value("Setting_PC_ShadowDistance").unwrap_or(0) as usize).copied().flatten()),
         format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::gpu::images::ANISO.load(Relaxed)),
+        format!("TextureDetail {} (top levels left out {})", v("TextureDetail"), ::native::exec::tex_less()),
         format!("AntiAliasing {:?} (upscaler {up:?})", store::raw_value("Setting_PC_AntiAliasing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
         format!("FrameRateLimit {} (frame cap {}, uncapped {})", v("FrameRateLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),
@@ -1577,6 +1604,7 @@ fn text(orig: &[u8]) -> Vec<u8> {
     lines.push(("PC_TROPHIES_OPEN_TIP".into(), "Every trophy and what it asks for.".into()));
     lines.push(("PC_TROPHIES_HEADING".into(), "TROPHIES".into()));
     lines.push((popup::TITLE_KEY.into(), "TROPHY UNLOCKED".into()));
+    lines.extend(popup::NOTE_TEXTS.iter().map(|(k, t)| (k.to_string(), t.to_string())));
     for (t, _) in crate::achievements::list() {
         lines.push((popup::name_key(t.id), t.name.clone()));
     }
@@ -1605,11 +1633,11 @@ mod frame_generation_tests {
         assert!(rows[0].label.contains("Experimental"));
     }
     /// Frame generation is left out of 0.1.10: no row for it unless `DS_FRAMEGEN` puts it in the
-    /// game (`framegen::enabled`).
+    /// game (`framegen::enabled`) or the native renderer offers its own.
     #[test]
     #[cfg(windows)]
     fn frame_generation_row_only_with_the_switch() {
-        if std::env::var_os("DS_FRAMEGEN").is_none() {
+        if std::env::var_os("DS_FRAMEGEN").is_none() && !crate::native_rt::framegen::may_offer() {
             assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
         }
     }

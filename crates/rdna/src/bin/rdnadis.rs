@@ -53,6 +53,54 @@ fn main() {
         }
         return;
     }
+    // --record-size <file>...: the native preparation's kept programs (`native-prep/programs`):
+    // each one's record (SGPR data) dwords, those of its scalar loads, and of its data-only loads
+    // (read on the GPU with `Spec::gpu_loads`, their record slots then unused): what shrinking the
+    // records to the loads the CPU fills would save.
+    if files.first().is_some_and(|f| f == "--record-size") {
+        let (mut n, mut total, mut loads, mut data) = (0u64, 0u64, 0u64, 0u64);
+        for f in &files[1..] {
+            let bytes = std::fs::read(f).expect("read shader");
+            let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            if w.first() != Some(&u32::from_le_bytes(*b"NPR1")) || w.len() < 4 {
+                continue;
+            }
+            let (kind, users) = (w[1], w[2] as u16);
+            let Ok(insts) = rdna::decode_program(&w[4..]) else { continue };
+            let base = if kind >= 2 { 8 } else { 0 };
+            let plan = rdna::analysis::analyze(&insts, users, base);
+            n += 1;
+            total += rdna::translate::sgpr_data_dwords(&plan) as u64;
+            loads += plan.loads.iter().map(|l| l.dwords as u64).sum::<u64>();
+            data += plan.loads.iter().zip(&plan.load_data).filter(|&(_, &d)| d).map(|(l, _)| l.dwords as u64).sum::<u64>();
+        }
+        let avg = |x: u64| x as f64 / n.max(1) as f64;
+        println!("{n} programs: a record {:.0} dwords on average, its scalar loads {:.0}, the data-only loads {:.0} ({:.0}% of the record)", avg(total), avg(loads), avg(data), 100.0 * data as f64 / total.max(1) as f64);
+        return;
+    }
+    // --tfe <file>...: per program, its image instructions that ask for the texture's residency
+    // (TFE, the first word's bit 16, or LWE, bit 17): partially resident textures' fallbacks, which
+    // the translation does not give. Files of the native preparation's store (`native-prep/programs`,
+    // a 4-word header) or raw code.
+    if files.first().is_some_and(|f| f == "--tfe") {
+        let (mut progs, mut with) = (0u32, 0u32);
+        for f in &files[1..] {
+            let bytes = std::fs::read(f).expect("read shader");
+            let mut code: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            if code.first() == Some(&u32::from_le_bytes(*b"NPR1")) && code.len() >= 4 {
+                code.drain(..4);
+            }
+            let Ok(insts) = rdna::decode_program(&code) else { continue };
+            progs += 1;
+            let hits: Vec<String> = insts.iter().filter(|i| i.enc == rdna::Enc::Mimg && (i.w0 >> 16) & 3 != 0).map(|i| format!("{:#x} {} tfe {} lwe {}", i.pc, i.name().unwrap_or("?"), (i.w0 >> 16) & 1, (i.w0 >> 17) & 1)).collect();
+            if !hits.is_empty() {
+                with += 1;
+                println!("{f}: {}", hits.join("; "));
+            }
+        }
+        println!("{with} of {progs} programs with TFE or LWE image instructions");
+        return;
+    }
     // --masks <file.bin>...: per program, whether it uses LDS and whether a
     // compare mask is read as a value (wave64 / wave32), i.e. whether a
     // single-wave compute dispatch of it runs in wave-mask mode.

@@ -62,8 +62,10 @@ pub fn report_and_reset() -> String {
     let mut worst = iv.clone();
     worst.sort_by(|a, b| b.0.cmp(&a.0));
     let worst: Vec<String> = worst.iter().take(5).map(|&(d, f)| format!("{:.0} ms (flip {f})", d as f64 / 1000.0)).collect();
+    // (Long frames by size, whatever the median: the hitch census's classes, NATIVE-DESIGN.md 9.)
+    let over: Vec<String> = [25.0, 50.0, 100.0, 250.0, 1000.0].iter().map(|&t| format!("{t:.0} {}", ms.iter().filter(|&&x| x > t).count())).collect();
     format!(
-        "{n} intervals, {:.2} flips/s; ms mean {:.1}, p50 {:.1}, p90 {:.1}, p99 {:.1}, max {:.1}; by vblanks {}; stalls (>2x median) {} ({:.0} ms); worst {}; {hitches}{gpu}{cpu}{host}",
+        "{n} intervals, {:.2} flips/s; ms mean {:.1}, p50 {:.1}, p90 {:.1}, p99 {:.1}, max {:.1}; by vblanks {}; stalls (>2x median) {} ({:.0} ms); worst {}; over ms: {}; {hitches}{gpu}{cpu}{host}",
         n as f64 * 1000.0 / total,
         total / n as f64,
         median,
@@ -73,7 +75,8 @@ pub fn report_and_reset() -> String {
         by.join(" "),
         stalls.len(),
         stalls.iter().sum::<f64>(),
-        worst.join(", ")
+        worst.join(", "),
+        over.join(", ")
     )
 }
 

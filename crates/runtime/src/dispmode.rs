@@ -67,6 +67,20 @@ pub static SCALE_PCT: AtomicU32 = AtomicU32::new(0);
 /// (`upscale::active`): the screen's size over the render size per side, x100
 /// (`pcsettings::UPSCALE_FACTORS`; 150 Quality).
 pub static UPSCALE_FACTOR: AtomicU32 = AtomicU32::new(150);
+/// The Upscaling mode itself (0 Native AA to 4 Ultra Performance), for the upscalers whose own
+/// ratios differ from the shared table's (`upscale_factor`).
+pub static UPSCALE_MODE: AtomicU32 = AtomicU32::new(1);
+
+/// The Upscaling mode's factor for the upscaler that runs: while native runs XeSS its library's
+/// own ratio for the mode (`native_rt::upscale::own_factor`: Quality 1.7x in XeSS 1.3 and
+/// later), else the shared table's (`UPSCALE_FACTOR`).
+pub fn upscale_factor() -> u32 {
+    let shared = UPSCALE_FACTOR.load(Ordering::Relaxed);
+    if crate::native_rt::own() {
+        return crate::native_rt::upscale::own_factor(UPSCALE_MODE.load(Ordering::Relaxed)).unwrap_or(shared);
+    }
+    shared
+}
 /// The upscaler's output size while an upscaler runs (width << 32 | height; 0: none): the screen's
 /// size at the output's shape, at most the title's output. Above the render size the title's
 /// composite is drawn again at that size from it (`gpu::upcomp`); at the render size (Native AA)
@@ -96,8 +110,8 @@ pub fn upscale_output() -> Option<(u32, u32)> {
     (v != 0).then_some(((v >> 32) as u32, v as u32))
 }
 
-/// Tests: `DS_UPSCALE_SCREEN=<w>x<h>` stands for the screen in a run without a window (the
-/// upscalers' render and output sizes as at that screen).
+/// Tests: `DS_UPSCALE_SCREEN=<w>x<h>` stands for the screen, a window's area too (the upscalers'
+/// render and output sizes as at that screen).
 fn test_screen() -> Option<(u32, u32)> {
     static V: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -126,10 +140,14 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
         Some((w, h)) => scaled_for(w, h, 100, ow, oh),
         None => (ow, oh),
     };
-    let f = UPSCALE_FACTOR.load(Ordering::Relaxed).clamp(100, 400) as u64;
+    let f = upscale_factor().clamp(100, 400) as u64;
     let lines = (uh as u64 * 100).div_ceil(f).div_ceil(4) * 4;
     let rh = lines.clamp(360, uh.max(360) as u64) as u32;
     let rw = ((rh as u64 * ow as u64 / oh as u64 + 2) / 4 * 4).min(7680) as u32;
+    // (Inside DLSS's or XeSS's range for the mode, which may be one size of an odd width or
+    // start past the rounding: Ultra Performance's 853x480 for DLSS and 854x480 for XeSS at
+    // 2560x1440, `native_rt::upscale::upscaler_fit`.)
+    let (rw, rh) = if crate::native_rt::own() { crate::native_rt::upscale::upscaler_fit((rw, rh), (uw.min(ow), uh.min(oh))) } else { (rw, rh) };
     ((rw, rh), (uw, uh))
 }
 
@@ -425,7 +443,9 @@ pub fn tick() {
         crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
-    let area = crate::gpu::vk::present::area().or_else(test_screen);
+    // (`DS_UPSCALE_SCREEN` before the window's area: the upscalers' sizes as at that screen in a
+    // test's small window.)
+    let area = test_screen().or_else(crate::gpu::vk::present::area);
     let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
     // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
     // at the screen's (`rsize` decides in a run without a window, for comparisons).
@@ -445,7 +465,7 @@ pub fn tick() {
             }
             if cur == 0 || OUT_TICKS.fetch_add(1, Ordering::Relaxed) >= 20 {
                 UPSCALE_OUT.store(out, Ordering::Relaxed);
-                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} (Upscaling at {:.2}x)", UPSCALE_FACTOR.load(Ordering::Relaxed) as f32 / 100.0);
+                crate::info!("upscaler: output {uw}x{uh} for the screen, render {rw}x{rh} (Upscaling at {:.2}x)", upscale_factor() as f32 / 100.0);
             }
         }
         // (The title's own size needs no pulse while the port holds none.)

@@ -358,6 +358,17 @@ pub fn arm_lock() -> parking_lot::ReentrantMutexGuard<'static, ()> {
     ARM_LOCK.lock()
 }
 
+/// Guest [lo, hi) the native executor's import worker is importing (`native_rt::imports`): no
+/// arming or holding there until the import is made, since the driver pins its pages for the GPU's
+/// writes as they are protected then. Set under `arm_lock` with the disarming before the import.
+static IMPORTING: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `IMPORTING` set to [lo, hi) (0, 0: none), under `arm_lock` when set.
+pub fn importing(lo: u64, hi: u64) {
+    IMPORTING[0].store(lo, Ordering::Release);
+    IMPORTING[1].store(hi, Ordering::Release);
+}
+
 /// `arm_lock` within `d`, else None.
 pub fn try_arm_lock_for(d: std::time::Duration) -> Option<parking_lot::ReentrantMutexGuard<'static, ()>> {
     ARM_LOCK.try_lock_for(d)
@@ -379,6 +390,10 @@ fn arm_as(base: u64, len: u64, prot: u32, hold: bool) -> Result<(), String> {
     let s = shared().ok_or("not hosted")?;
     let _lock = arm_lock();
     let (lo, hi) = (base & !(PAGE - 1), (base + len).next_multiple_of(PAGE));
+    let (i0, i1) = (IMPORTING[0].load(Ordering::Acquire), IMPORTING[1].load(Ordering::Acquire));
+    if i0 < hi && lo < i1 {
+        return Err(format!("{lo:#x}..{hi:#x}: an import of {i0:#x}..{i1:#x} is being made"));
+    }
     // (Arming never touches a held page: its newest words are elsewhere,
     // and a read-only one would let its stale words be read. The runs
     // between held pages are armed.)
@@ -572,11 +587,28 @@ pub fn armed_word(a: u64) -> u64 {
 }
 
 /// Whether every page of guest [base, base+len) is armed (no fault on any
-/// of them since it was armed, no disarm, no mapping change).
+/// of them since it was armed, no disarm, no mapping change). A word of the
+/// map (64 pages, never across a leaf) at a time: page by page it was 3.5% of
+/// the native executor's thread in the turn (the takes' armed windows, run
+/// -040710).
 pub fn all_armed(base: u64, len: u64) -> bool {
     let Some(s) = shared() else { return false };
     let (lo, hi) = (base & !(PAGE - 1), (base + len.max(1)).next_multiple_of(PAGE));
-    (lo..hi).step_by(PAGE as usize).all(|a| bit(s, a, false).is_some_and(|(w, m)| w.load(Ordering::Acquire) & m != 0))
+    if lo < crate::mem::GUEST_BASE || hi > crate::mem::GUEST_END {
+        return false;
+    }
+    let mut a = lo;
+    while a < hi {
+        let at = ((a - crate::mem::GUEST_BASE) / PAGE) % 64;
+        let n = ((hi - a) / PAGE).min(64 - at);
+        let Some((w, _)) = bit(s, a, false) else { return false };
+        let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << at };
+        if w.load(Ordering::Acquire) & m != m {
+            return false;
+        }
+        a += n * PAGE;
+    }
+    true
 }
 
 /// Disarms guest [base, base+len) if a page of it is armed (imports need
@@ -594,6 +626,12 @@ pub fn disarm_if_armed(base: u64, len: u64) {
         }
         a = end;
     }
+}
+
+/// The write faults on armed pages the host answered so far (each one stops the whole process while
+/// the host handles it).
+pub fn armed_faults() -> u64 {
+    shared().map_or(0, |s| s.faults.load(Ordering::Relaxed))
 }
 
 /// Whether guest page `a` is armed now (its bit set).
@@ -849,6 +887,19 @@ pub fn drain_faults(out: &mut Vec<(u64, bool, u64)>) -> bool {
     !lost && s.overflow.load(Ordering::Acquire) == 0
 }
 
+/// The pages of the latest `max` faults the host answered, newest first, read without taking
+/// them from the ring (`drain_faults` takes them): where an arming brake's storm is
+/// (`native_rt::exec`, `disarm_storm`). Entries the host overwrites meanwhile may come out mixed.
+pub fn recent_fault_pages(max: usize, out: &mut Vec<u64>) {
+    let Some(s) = shared() else { return };
+    let head = s.head.load(Ordering::Acquire);
+    let n = (max as u64).min(RING as u64).min(head);
+    for k in 0..n {
+        let e = &s.ring[((head - 1 - k) % RING as u64) as usize];
+        out.push(e[0].load(Ordering::Acquire) & !(PAGE - 1));
+    }
+}
+
 /// The pages the host made accessible since the last call (`drain_faults`).
 pub fn drain(out: &mut Vec<u64>) -> bool {
     let mut v = Vec::new();
@@ -976,6 +1027,17 @@ pub fn run_host() -> ! {
     if ok == 0 {
         eprintln!("dsport --host: CreateProcess: error {}", unsafe { GetLastError() });
         std::process::exit(2);
+    }
+    // (The loop's 1 ms waits between debug events serve dsport's hold
+    // requests, `serve_holds`: at the system's 15.6 ms tick a request waited
+    // up to that, a round of the native holds 20-40 ms on the executor's
+    // thread, run -111216. A 1 ms resolution for this process, kept when
+    // power throttling would drop it.)
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE};
+        let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, StateMask: 0 };
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        windows_sys::Win32::Media::timeBeginPeriod(1);
     }
     // Threads that fault on a held page without being suspended: (thread,
     // page) posted once until the page is no longer held.
@@ -1220,19 +1282,29 @@ unsafe fn describe_fatal(process: HANDLE, tid: u32, rec: &EXCEPTION_RECORD, modu
             let mut c: Aligned = std::mem::zeroed();
             c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
             if GetThreadContext(th, &mut c.0) != 0 {
-                let mut words = [0u64; 256];
-                let mut got = 0usize;
-                if ReadProcessMemory(process, c.0.Rsp as _, words.as_mut_ptr() as _, std::mem::size_of_val(&words), &mut got) != 0 || got > 0 {
+                // (8 KiB of the stack, 2 KiB at a time so that its end stops the reading, not the
+                // read: 2 KiB and 12 addresses filled up inside a driver's frames, 2026-12-11.)
+                let mut at = c.0.Rsp;
+                'chunks: for _ in 0..4 {
+                    let mut words = [0u64; 256];
+                    let mut got = 0usize;
+                    if ReadProcessMemory(process, at as _, words.as_mut_ptr() as _, std::mem::size_of_val(&words), &mut got) == 0 && got == 0 {
+                        break;
+                    }
                     for &w in words.iter().take(got / 8) {
                         if let Some(m) = module_at(modules, w)
                             && !calls.contains(&m)
                         {
                             calls.push(m);
-                            if calls.len() == 12 {
-                                break;
+                            if calls.len() == 32 {
+                                break 'chunks;
                             }
                         }
                     }
+                    if got < std::mem::size_of_val(&words) {
+                        break;
+                    }
+                    at += got as u64;
                 }
             }
             CloseHandle(th);

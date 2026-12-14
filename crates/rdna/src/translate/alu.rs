@@ -200,6 +200,8 @@ fn unsupported(tr: &mut T, ins: &Inst) {
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
+        // (The wave as one subgroup: one wave's barrier orders its own lanes only.)
+        "s_barrier" if tr.w2 && tr.w2_waves == 1 => tr.subgroup_barrier()?,
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
                 let wg = tr.u(spirv::Scope::Workgroup as u32);
@@ -678,8 +680,16 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     // 64-bit bitwise ops.
     if let Some(stem) = name.strip_prefix("s_").and_then(|n| n.strip_suffix("_b64")) {
         if matches!(stem, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor") {
-            let (alo, ahi) = s64(tr, ins, ins.ssrc0())?;
-            let (blo, bhi) = s64(tr, ins, ins.ssrc1())?;
+            let (mut alo, mut ahi) = s64(tr, ins, ins.ssrc0())?;
+            let (mut blo, mut bhi) = s64(tr, ins, ins.ssrc1())?;
+            // (Per lane, a constant lane mask: this lane's bit of it, `native::mask_constant_slices`.)
+            let [ca, cb] = super::native::mask_constant_slices(tr, ins)?;
+            if let Some((l, h)) = ca {
+                (alo, ahi) = (l, h);
+            }
+            if let Some((l, h)) = cb {
+                (blo, bhi) = (l, h);
+            }
             let rl = bitop(tr, stem, alo, blo)?.unwrap();
             let rh = bitop(tr, stem, ahi, bhi)?.unwrap();
             let nz = nonzero64(tr, rl, rh)?;
@@ -748,8 +758,16 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         }
         _ => {}
     }
-    let a = tr.operand(ins, ins.ssrc0())?;
-    let b = tr.operand(ins, ins.ssrc1())?;
+    let mut a = tr.operand(ins, ins.ssrc0())?;
+    let mut b = tr.operand(ins, ins.ssrc1())?;
+    // (Wave32 per lane, a constant lane mask: this lane's bit of it, `native::mask_constant_slices`.)
+    let [ca, cb] = super::native::mask_constant_slices(tr, ins)?;
+    if let Some((l, _)) = ca {
+        a = l;
+    }
+    if let Some((l, _)) = cb {
+        b = l;
+    }
     let k31 = tr.u(31);
     let r: Word = match name {
         "s_add_u32" => {
@@ -1330,11 +1348,7 @@ fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
 /// pair (VCC or an explicit destination; one SGPR in wave32).
 fn write_mask(tr: &mut T, ins: &Inst, sdst: u16, c: Word) -> R<()> {
     let (lo, hi) = tr.lane_mask(ins.pc, c)?;
-    tr.set_sreg(sdst as u32, lo)?;
-    if tr.spec.wave64 {
-        tr.set_sreg(sdst as u32 + 1, hi)?;
-    }
-    Ok(())
+    tr.set_mask(sdst as u32, lo, hi, false)
 }
 
 /// Lane bit of a mask operand (VCC or an SGPR pair).
@@ -1514,6 +1528,33 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
     tr.glsl1(tr.t.u32, GLOp::PackHalf2x16, vv)
 }
 
+/// v_cvt_pkrtz_f16_f32's rounding toward zero on `r`, the halves of `a` and `b` as GLSL's
+/// PackHalf2x16 rounds them (to nearest): each half larger in magnitude than its input is made one
+/// step smaller. So a finite value above 65504 packs as 65504, as the hardware's, not as an
+/// infinity (bright sky, light shafts and fire cores in the f16 colour targets the pixel programs
+/// export to: an infinity there spread into one-frame coloured glows, 2026-12-12), and a value
+/// rounded up to a power of two keeps the smaller half. A NaN, an infinity and a half that came
+/// out exact are left as they are; the step never borrows across the halves (a half larger in
+/// magnitude than its input is not zero).
+fn pack_rtz(tr: &mut T, r: Word, a: Word, b: Word) -> R<Word> {
+    let f = tr.t.f32;
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let back = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, r)?;
+    let zero = tr.u(0);
+    let mut out = r;
+    for (k, x) in [(0u32, a), (1, b)] {
+        let h = e(tr.b.composite_extract(f, None, back, [k]))?;
+        let ah = tr.glsl1(f, GLOp::FAbs, h)?;
+        let ax = tr.glsl1(f, GLOp::FAbs, x)?;
+        let away = e(tr.b.f_ord_greater_than(bt, None, ah, ax))?;
+        let step = tr.u(1 << (16 * k));
+        let d = e(tr.b.select(u, None, away, step, zero))?;
+        out = e(tr.b.i_sub(u, None, out, d))?;
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Vector
 
@@ -1577,8 +1618,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         if is_x {
             // gfx10: v_cmpx writes EXEC only.
             let (lo, hi) = tr.lane_mask(ins.pc, c)?;
-            tr.set_sreg(OP_EXEC_LO as u32, lo)?;
-            tr.set_sreg(OP_EXEC_HI as u32, hi)?;
+            tr.set_mask(OP_EXEC_LO as u32, lo, hi, true)?;
         } else {
             write_mask(tr, ins, v.sdst, c)?;
         }
@@ -1614,6 +1654,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let base = tr.u((sv - 256) as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
                     let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                    let hb = tr.vgpr_base();
+                    let idx = if hb != 0 {
+                        let kb = tr.u(hb);
+                        e(tr.b.i_add(u, None, idx, kb))?
+                    } else {
+                        idx
+                    };
                     let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
                     e(tr.b.load(u, None, p, None, []))?
                 }
@@ -1624,6 +1671,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let base = tr.u(v.dst as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
                     let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                    let hb = tr.vgpr_base();
+                    let idx = if hb != 0 {
+                        let kb = tr.u(hb);
+                        e(tr.b.i_add(u, None, idx, kb))?
+                    } else {
+                        idx
+                    };
                     let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
                     let act = tr.active()?;
                     let old = e(tr.b.load(u, None, p, None, []))?;
@@ -1651,7 +1705,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // `atomic_result_reads`).
             // An append's result done per subgroup: its leader's.
             let a = usrc(tr, ins, &v, 0)?;
-            let r = if tr.sg.results.contains(&ins.pc) {
+            let r = if tr.w2 && matches!(v.sdwa, None) && v.dpp.is_none() {
+                tr.wave_read_first_w2(ins, v.src[0])?
+            } else if tr.sg.results.contains(&ins.pc) {
                 tr.leader_read(a)?
             } else if tr.uniformity.is_uniform(ins.pc) && !tr.own_lane_reads.contains(&ins.pc) {
                 tr.wave_read_first(ins, a)?
@@ -1674,6 +1730,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.leader_read(x)?
                 }
                 None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
+                None if tr.w2 => {
+                    let l = tr.operand(ins, v.src[1])?;
+                    tr.wave_read_w2(ins, v.src[0], l)?
+                }
                 None => {
                     let x = tr.operand(ins, v.src[0])?;
                     let l = tr.operand(ins, v.src[1])?;
@@ -2052,6 +2112,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 _ => GLOp::PackHalf2x16,
             };
             let r = tr.glsl1(u, op, vv)?;
+            let r = if name == "v_cvt_pkrtz_f16_f32" { pack_rtz(tr, r, a, b)? } else { r };
             uout(tr, &v, r)?;
         }
         "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {

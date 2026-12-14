@@ -95,7 +95,7 @@ pub fn frame_label(addr: u64) -> String {
 
 /// The module containing `addr` and the offset into it (another module's
 /// address in a fatal report: a driver's own frames).
-fn module_offset(addr: u64) -> Option<(String, u64)> {
+pub(crate) fn module_offset(addr: u64) -> Option<(String, u64)> {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW};
     unsafe {
         let mut m = std::ptr::null_mut();
@@ -1284,7 +1284,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 // the process ended with nothing in its log and nothing on the crash list, so
                 // the launcher's step met it again in every attempt.)
                 if matches!(code, 0xC0000005 | 0xC0000094 | 0xC000001D | 0x80000003) {
-                    if let Some(what) = crate::gpu::pcache::crumb_report() {
+                    // (Main's renderer's compile, else the native renderer's: its own crash
+                    // lists, `native::store`; NATIVE-HARDWARE.md 8.)
+                    let native = crate::gpu::pcache::crumb_report().is_none();
+                    if let Some(what) = crate::gpu::pcache::crumb_report().or_else(::native::store::crumb) {
                         let module = module_offset(rip).map_or_else(|| format!("{rip:#x}"), |(m, o)| format!("{m}+{o:#x}"));
                         // (Under the port's host the game has a debugger attached, so code that
                         // breaks only for a debugger breaks here, and the host passes every such
@@ -1298,7 +1301,8 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         if code == 0x80000003 && crate::hosted::on() {
                             let at = rip as *const u8;
                             let padding = rip & 0xFFF != 0xFFF && *at.add(1) == 0xCC;
-                            if *at == 0xCC && !padding && crate::gpu::pcache::note_stepped_break() {
+                            let first = if native { ::native::store::note_stepped_break() } else { crate::gpu::pcache::note_stepped_break() };
+                            if *at == 0xCC && !padding && first {
                                 (*(*info).ContextRecord).Rip += 1;
                                 crate::warn!("driver debug break at {module} while compiling {what}: stepped over, as a game without a debugger goes on (the port's host is one)");
                                 crate::log::try_flush();
@@ -1309,7 +1313,11 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         crate::log::try_flush();
                         // (A suspect: the driver's own handlers may still take it. The fatal
                         // report confirms it, `pcache::note_crash_suspect`.)
-                        crate::gpu::pcache::note_crash_suspect();
+                        if native {
+                            ::native::store::note_crash_suspect();
+                        } else {
+                            crate::gpu::pcache::note_crash_suspect();
+                        }
                     }
                 }
                 // (An access violation deep inside NVIDIA's driver, left to its handlers: under
@@ -1387,6 +1395,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         // had ended the process before any FATAL line; the review of 2026-11-21 night.)
         if compile_crash {
             crate::gpu::pcache::note_crash();
+            ::native::store::note_crash();
         }
         if in_guest(rip) && *(rip as *const u8) == 0xCD && *((rip + 1) as *const u8) == 0x45 {
             // PS5 libc's fatal-error trap: `mov dword ptr fs:[28h], code; int 45h`
@@ -1472,6 +1481,56 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a) && readable(a) {
                     let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
                     let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
+                }
+            }
+            // The objects the base registers point to, further (0x200 bytes), and what their
+            // pointers point to (64 bytes each, at most 40), each with the engine allocator that
+            // owns its MiB and when the native renderer's GPU results last landed in it: a
+            // pointer read from memory a late write-back changed shows there (the game's fault at
+            // eboot+0x981a06, run 20261212-044621: a pointer three loads deep read as 0x2ce00).
+            {
+                let note = |a: u64| -> String {
+                    let mut t = match crate::engine::owner_known(a) {
+                        Some(o) => format!("engine allocator {o}"),
+                        None => "engine allocator not known".to_string(),
+                    };
+                    if let Some(n) = crate::native_rt::exec::wb_landed_note(a) {
+                        t.push_str("; ");
+                        t.push_str(&n);
+                    }
+                    t
+                };
+                let guest = |a: u64| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a);
+                let mut seen: Vec<u64> = Vec::new();
+                let mut next: Vec<(String, u64)> = Vec::new();
+                for (name, v) in [("rbx", ctx.Rbx), ("rsi", ctx.Rsi), ("rdi", ctx.Rdi), ("r12", ctx.R12), ("r13", ctx.R13), ("r14", ctx.R14), ("r15", ctx.R15)] {
+                    let a = v & !7;
+                    if !guest(a) || seen.contains(&a) {
+                        continue;
+                    }
+                    seen.push(a);
+                    let _ = writeln!(r, "  [{name}] {a:#x} ({})", note(a));
+                    for row in 0..8u64 {
+                        let ra = a + row * 64;
+                        if !readable(ra) {
+                            break;
+                        }
+                        let q: Vec<u64> = (0..8).map(|i| *((ra + i * 8) as *const u64)).collect();
+                        let t: Vec<String> = q.iter().map(|x| format!("{x:016x}")).collect();
+                        let _ = writeln!(r, "    +{:#05x}: {}", row * 64, t.join(" "));
+                        for (i, &x) in q.iter().enumerate() {
+                            if x & 7 == 0 && guest(x) && next.len() < 40 && !next.iter().any(|n| n.1 == x) {
+                                next.push((format!("[{name}+{:#x}]", row * 64 + i as u64 * 8), x));
+                            }
+                        }
+                    }
+                }
+                for (what, x) in next {
+                    if !readable(x) {
+                        continue;
+                    }
+                    let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((x + i * 8) as *const u64))).collect();
+                    let _ = writeln!(r, "  {what} -> {x:#x} ({}): {}", note(x), q.join(" "));
                 }
             }
             // Unmaps of the memory registers point into: a pointer read from

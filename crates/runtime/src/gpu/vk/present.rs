@@ -405,6 +405,11 @@ pub enum Source {
     Image { image: vk::Image, format: vk::Format, layout: vk::ImageLayout, width: u32, height: u32, hdr: bool, buffer: u64 },
     /// Linear BGRA8 pixels.
     Pixels { data: Vec<u8>, width: u32, height: u32 },
+    /// An image another device on this GPU wrote (the native renderer's picture, its memory
+    /// imported, `native_rt::present`): owned by the external queue family in GENERAL, it is
+    /// acquired, blitted and released again, and the submission signals `done` (a timeline
+    /// semaphore and its value) once the blit has read it.
+    Shared { image: vk::Image, format: vk::Format, width: u32, height: u32, hdr: bool, done: (vk::Semaphore, u64) },
 }
 
 /// Exclusive fullscreen given up for the session: its recoveries did not bring the frames back
@@ -666,6 +671,11 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             crate::info!("Linux swapchain modes {modes:?}; requested {:?}, selected {mode:?}; title pacing uses its own timer (no compositor vblank clock)", requested.as_deref().unwrap_or("fifo"));
             mode
         };
+        // (`DS_PRESENT_MODE`, a diagnosis: the mode above unless the surface offers the one asked
+        // for.)
+        let mode = present_mode_diag()
+            .filter(|m| c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).unwrap_or_default().contains(m))
+            .unwrap_or(present_mode);
         let mut sci = vk::SwapchainCreateInfoKHR::default()
             .surface(p.surface)
             .min_image_count(count)
@@ -677,7 +687,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(present_mode)
+            .present_mode(mode)
             .clipped(true)
             .old_swapchain(old);
         if c.fse.is_some() {
@@ -802,6 +812,24 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `DS_PRESENT_MODE=mailbox|immediate` (a diagnosis for measurements): the window's swapchain
+/// presented without waiting for the display's refresh, where the surface offers the mode. With
+/// the screen off, the window's FIFO presents blocked, the vblank thread fell behind them and the
+/// flips waited at the native executor (~3.7-5.7 ms a flip of its turn, 2026-12-04 early): the
+/// frame rates measured then were the present's, not the work's.
+fn present_mode_diag() -> Option<vk::PresentModeKHR> {
+    static M: std::sync::OnceLock<Option<vk::PresentModeKHR>> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let m = match std::env::var("DS_PRESENT_MODE").ok()?.trim() {
+            "mailbox" => vk::PresentModeKHR::MAILBOX,
+            "immediate" => vk::PresentModeKHR::IMMEDIATE,
+            _ => return None,
+        };
+        crate::info!("present: the window's swapchain asks for {m:?} (DS_PRESENT_MODE, a diagnosis)");
+        Some(m)
+    })
 }
 
 /// Destroys swapchain `sc` with the functions it was made with (Streamline's proxies or Vulkan's).
@@ -1117,6 +1145,15 @@ pub fn init(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The window alone, without main's device (native running on its own, NATIVE-DESIGN.md 7o: its
+/// own presenter shows the frames, `native_rt::present`). The window's area counts as shown
+/// (`active`, `area`) as with `init`.
+pub fn init_window_only(title: &str) -> Result<(), String> {
+    window::create(title, 1280, 720)?;
+    ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
     let b = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -1153,7 +1190,7 @@ pub fn present(src: Source) -> bool {
     };
     unsafe {
         // HDR frames from SDR ones or back (the title's display buffers' format): a new swapchain.
-        if let Source::Image { hdr, .. } = &src {
+        if let Source::Image { hdr, .. } | Source::Shared { hdr, .. } = &src {
             if *hdr != p.want_hdr {
                 p.want_hdr = *hdr;
                 crate::info!("present: the title's frames are {}", if *hdr { "HDR10" } else { "SDR" });
@@ -1231,7 +1268,22 @@ pub fn present(src: Source) -> bool {
         c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         let dst = p.images[idx as usize];
         barrier(c, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let mut shared_done: Option<(vk::Semaphore, u64)> = None;
         let (src_img, src_format, src_layout, sw, sh) = match src {
+            Source::Shared { image, format, width, height, done, .. } => {
+                // (From the external family: the other device released it after writing it.)
+                shared_done = Some(done);
+                let acquire = vk::ImageMemoryBarrier::default()
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 })
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .dst_queue_family_index(c.queue_family)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
+                (image, format, vk::ImageLayout::GENERAL, width, height)
+            }
             Source::Image { image, format, layout, width, height, .. } => {
                 // GENERAL images are blitted in place (after a barrier that
                 // makes earlier GPU writes visible).
@@ -1240,7 +1292,7 @@ pub fn present(src: Source) -> bool {
                 (image, format, layout, width, height)
             }
             Source::Pixels { data, width, height } => match upload_pixels(p, cmd, &data, width, height) {
-                Ok(img) => (img, vk::Format::B8G8R8A8_SRGB, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
+                Ok(img) => (img, vk::Format::B8G8R8A8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, width, height),
                 Err(e) => {
                     crate::error!("present upload: {e}");
                     c.device.end_command_buffer(cmd).ok();
@@ -1344,6 +1396,18 @@ pub fn present(src: Source) -> bool {
         if src_layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL && src_layout != vk::ImageLayout::GENERAL && src_img != vk::Image::null() {
             barrier(c, cmd, src_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, src_layout);
         }
+        if shared_done.is_some() {
+            // (Back to the external family for the other device's next write.)
+            let release = vk::ImageMemoryBarrier::default()
+                .image(src_img)
+                .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 })
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(c.queue_family)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[release]);
+        }
         // Window shot: copy the swapchain image to a host buffer.
         let shot = if window_shot(p.frame) {
             let (w, h) = (p.extent.width, p.extent.height);
@@ -1369,12 +1433,12 @@ pub fn present(src: Source) -> bool {
         };
         c.device.end_command_buffer(cmd).ok();
         let done = p.done[idx as usize];
-        // The acquire orders the first layout transition as well as the blit.
-        #[cfg(target_os = "linux")]
-        let acquire_stage = vk::PipelineStageFlags::ALL_COMMANDS;
-        #[cfg(windows)]
-        let acquire_stage = vk::PipelineStageFlags::TRANSFER;
-        if let Err(e) = c.submit(cmd, &[(p.acquire[f], acquire_stage)], &[done], p.fences[f]) {
+        let submitted = match shared_done {
+            // (The shared picture's reads done: its timeline value, which the other device reads.)
+            Some((sem, v)) => c.submit_timeline(false, &[cmd], &[(p.acquire[f], 0, if cfg!(target_os = "linux") { vk::PipelineStageFlags2::ALL_COMMANDS } else { vk::PipelineStageFlags2::TRANSFER })], &[(done, 0), (sem, v)], p.fences[f]),
+            None => c.submit(cmd, &[(p.acquire[f], if cfg!(target_os = "linux") { vk::PipelineStageFlags::ALL_COMMANDS } else { vk::PipelineStageFlags::TRANSFER })], &[done], p.fences[f]),
+        };
+        if let Err(e) = submitted {
             crate::error!("{e}");
             return false;
         }
@@ -1620,7 +1684,9 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
         if p.upload.as_ref().is_none_or(|u| u.2 != w || u.3 != h) {
             let ici = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::B8G8R8A8_SRGB)
+                // (UNORM: display-encoded bytes shown as they are, as display buffers are, an sRGB
+                // image's blit decoding them darker; until 2026-11-28 only black frames came here.)
+                .format(vk::Format::B8G8R8A8_UNORM)
                 .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                 .mip_levels(1)
                 .array_layers(1)

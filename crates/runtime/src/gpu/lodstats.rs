@@ -274,6 +274,11 @@ pub fn take_slot() -> usize {
     s
 }
 
+/// Readback slot `slot` given back without a report (`take_slot`).
+pub fn release_slot(slot: usize) {
+    SLOT_BUSY[slot % RING].store(false, Ordering::Release);
+}
+
 /// Writes measured statistics (`words`: mip per bank, then count per bank)
 /// into the title's buffer, with the rotation's carried banks (`carry`),
 /// and frees readback slot `slot`. Returns the banks reported as sampled

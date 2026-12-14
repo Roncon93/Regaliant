@@ -202,6 +202,10 @@ fn arm_as(base: u64, len: u64, prot: i32) -> Result<(), String> {
     if lo < crate::mem::GUEST_BASE || hi > crate::mem::GUEST_END || hi <= lo {
         return Err(format!("{lo:#x}..{hi:#x}: outside the guest range"));
     }
+    let (i0, i1) = (IMPORTING[0].load(Ordering::Acquire), IMPORTING[1].load(Ordering::Acquire));
+    if i0 < hi && lo < i1 {
+        return Err(format!("{lo:#x}..{hi:#x}: an import of {i0:#x}..{i1:#x} is being made"));
+    }
     let mut newly = Vec::new();
     for a in (lo..hi).step_by(PAGE as usize) {
         let (w, m) = bit(a, true).expect("inside the guest range");
@@ -512,4 +516,33 @@ pub fn status() -> String {
         REFUSED_WAIT[1].load(Ordering::Relaxed) as f64 / 1e6, REFUSED_WAIT[2].load(Ordering::Relaxed) as f64 / 1e6,
         crate::gpu::resident::REMAP_OUTSIDE.load(Ordering::Relaxed), s(S_OVERFLOW)
     )
+}
+
+/// Guest [lo, hi) the native executor's import worker is importing (`native_rt::imports`): no
+/// arming there until the import is made, since the driver pins its pages for the GPU's writes as
+/// they are protected then. Set under `arm_lock` with the disarming before the import.
+static IMPORTING: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `IMPORTING` set to [lo, hi) (0, 0: none), under `arm_lock` when set.
+pub fn importing(lo: u64, hi: u64) {
+    IMPORTING[0].store(lo, Ordering::Release);
+    IMPORTING[1].store(hi, Ordering::Release);
+}
+
+/// The write faults on armed pages answered so far.
+pub fn armed_faults() -> u64 {
+    STATS[F_SIGNAL].load(Ordering::Relaxed) + STATS[F_SERVICE].load(Ordering::Relaxed)
+}
+
+/// The pages of the latest `max` faults, newest first, read without taking them from the ring
+/// (entries `drain_faults` took already read as 0 and are skipped).
+pub fn recent_fault_pages(max: usize, out: &mut Vec<u64>) {
+    let head = HEAD.load(Ordering::Acquire);
+    let n = (max as u64).min(RING as u64).min(head);
+    for k in 0..n {
+        let e = RING_PAGES[((head - 1 - k) % RING as u64) as usize].load(Ordering::Acquire);
+        if e != 0 {
+            out.push(e & !(PAGE - 1));
+        }
+    }
 }

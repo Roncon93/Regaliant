@@ -24,6 +24,7 @@ pub fn set_mode(mode: u8) {
 }
 
 pub fn note_flip(_us: u64) {}
+pub fn note_shown(_us: u64) {}
 
 pub fn picture(_frame_h: u32, _hdr: bool) -> Option<Arc<Picture>> {
     None

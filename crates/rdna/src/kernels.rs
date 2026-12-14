@@ -256,6 +256,11 @@ pub const MARK_WORDS: u32 = (MARK_SPAN_BYTES / 128) as u32;
 pub const MARK_PAGE_BITS_AT: u32 = MARK_WORDS;
 pub const MARK_LIST_AT: u32 = MARK_PAGE_BITS_AT + (MARK_SPAN_BYTES / 4096 / 32) as u32;
 pub const MARK_LIST_CAP: u32 = 1 << 20;
+/// The list header's fourth dword (the indirect dispatch reads three): `native_wb_gather`'s count
+/// of the pages it stored straight into guest memory, counting up, the landed list's head. It
+/// lives here in video memory, its adds at the device's speed, and is copied into the gather's
+/// header dwords 5 and 7 after each gather (`Exec::wb_gather`).
+pub const MARK_LANDED_AT: u32 = MARK_LIST_AT + 3;
 /// Then one bit per page: the counting write-back's buckets
 /// (`mirror_scatter_counting`: WB_BUCKETS dword counts, then WB_BUCKETS
 /// page counts), else unused.
@@ -267,7 +272,14 @@ pub const MARK_AUX_WORDS: u32 = (MARK_SPAN_BYTES / 4096 / 32) as u32;
 /// page and cleared before a batch that may write it again is pushed).
 pub const MARK_HELD_AT: u32 = MARK_AUX_AT + MARK_AUX_WORDS;
 pub const MARK_HELD_WORDS: u32 = (MARK_SPAN_BYTES / 4096 / 32) as u32;
-pub const MARK_TOTAL_WORDS: u32 = MARK_HELD_AT + MARK_HELD_WORDS;
+/// Then `native_wb_gather`'s counters in video memory, copied into its header after each gather
+/// (`Exec::wb_gather`): [0] the pages it skipped (not wanted), counting up (header dword 4);
+/// [1] the ring's head, its records taken, counting up (dword 0 and the gather's heads); [2]
+/// the ring's peak occupancy (dword 6). Kept in the header in host memory, every page's adds and
+/// compare and swaps went over the bus to the host (2026-12-06).
+pub const MARK_COUNTS_AT: u32 = MARK_HELD_AT + MARK_HELD_WORDS;
+pub const MARK_COUNTS_WORDS: u32 = 4;
+pub const MARK_TOTAL_WORDS: u32 = MARK_COUNTS_AT + MARK_COUNTS_WORDS;
 /// `mirror_scatter_counting`'s buckets: 2^WB_BUCKET_SHIFT pages (1 MiB).
 pub const WB_BUCKET_SHIFT: u32 = 8;
 pub const WB_BUCKETS: u32 = (MARK_SPAN_BYTES / 4096 >> WB_BUCKET_SHIFT) as u32;
@@ -457,6 +469,416 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.atomic_and(u32t, None, pm2, scope_dev, sem_none, inv)?;
     b.branch(l_rd)?;
     b.begin_block(Some(l_rd))?;
+    b.branch(l_recd)?;
+    b.begin_block(Some(l_recd))?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [GATHER_LOCAL_SIZE, 1, 1]);
+    Ok(b.module().assemble())
+}
+
+/// Dwords per record of `native_wb_gather`: the page's index, its 32 mask words and its 1,024
+/// dwords.
+pub const WB_GATHER_RECORD_DWORDS: u32 = 1 + 32 + 1024;
+/// Dwords before `native_wb_gather`'s ring of records: the records taken so far (the ring's head,
+/// counting up), the records the host consumed (it writes it), the pages dropped (the ring full),
+/// the touched-page list's count at the last gather, the pages skipped (not wanted), the pages
+/// stored straight into guest memory, the ring's peak occupancy (records taken and not consumed,
+/// at most), the pages stored straight into guest memory listed so far (the landed list's head,
+/// counting up, `WB_LANDED_N`).
+pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
+/// Entries of `native_wb_gather`'s landed list, after its ring of records (from dword
+/// WB_GATHER_HEADER_DWORDS + (mask + 1) * WB_GATHER_RECORD_DWORDS): the index of each page whose
+/// marked dwords it stored straight into guest memory, at its head (header dword 7) & (N - 1). The
+/// host's landed stamps read them (2026-12-04): those pages take no record.
+pub const WB_LANDED_N: u32 = 1 << 21;
+
+/// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
+/// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
+/// MARK_LIST_CAP it does nothing; workgroup 0 copies the count to output dword 3). A page with
+/// marked dwords takes the ring's next record (its head in video memory, MARK_COUNTS_AT + 1,
+/// counting up; record slot & `mask`) while the ring holds fewer than its `mask` + 1 records
+/// unconsumed by the host (output dword 1; the slot taken by compare and swap against the head
+/// read with the room, so the whole ring is usable and every slot taken is written; the peak
+/// occupancy kept in MARK_COUNTS_AT + 2): its index, its 32 mask words and its marked lines'
+/// dwords read from the mirror at `mirror` + page * 4096 (the device address of the map window's
+/// first byte in the mirror; a line's 32 dwords at the record's dword 33 + 32 * line, lines
+/// without marks left unwritten); else it is counted dropped (output dword 2). Its mask words and
+/// touched bit are cleared either way. Workgroups of GATHER_LOCAL_SIZE: invocation t takes mask
+/// word t, and dword t of each marked line. Only the pages whose bit is
+/// set in binding 2 (a bit a page of the window, the host's: the small results the CPU reads) take
+/// records; the others' marks are cleared and they are counted skipped (MARK_COUNTS_AT): every
+/// store of the window written back through the host was ~1.4 G dwords at the boot. Binding 0 the
+/// written-bit map, binding 1 the host output (records from dword WB_GATHER_HEADER_DWORDS).
+/// Binding 3 a u64 (two u32) a 16 KiB block of the window: the device address of the block's
+/// guest memory imported (0 none, NATIVE-DESIGN.md 7k's fast form): a page with marked dwords
+/// whose block has one, wanted or not, has them stored straight into guest memory, in the GPU's
+/// order, and takes no record (counted in output dword 5, its index listed after the ring,
+/// `WB_LANDED_N`, output dword 7 the list's head).
+/// Push constants `{mask, mirror (low, high), unused}`.
+pub fn native_wb_gather() -> Vec<u32> {
+    build_wb_gather().expect("native write-back gather kernel")
+}
+
+fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformVote);
+    b.capability(Capability::GroupNonUniformBallot);
+    b.extension("SPV_KHR_storage_buffer_storage_class");
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let rta = b.type_runtime_array(u32t);
+    b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [lit(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u = b.type_pointer(None, StorageClass::StorageBuffer, u32t);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let pc = b.type_struct([u32t, u32t, u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    for (k, off) in [0u32, 4, 8, 12].into_iter().enumerate() {
+        b.member_decorate(pc, k as u32, Decoration::Offset, [lit(off)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let lid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+    let wid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+    let mut bufs = [0; 4];
+    for (i, v) in bufs.iter_mut().enumerate() {
+        *v = global(&mut b, p_st, StorageClass::StorageBuffer);
+        b.decorate(*v, Decoration::DescriptorSet, [lit(0)]);
+        b.decorate(*v, Decoration::Binding, [lit(i as u32)]);
+    }
+    let (marks, out, wanted, table) = (bufs[0], bufs[1], bufs[2], bufs[3]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c = |b: &mut Builder, v: u32| b.constant_bit32(u32t, v);
+    let (c0, c1, c2, c3, c5, c31, c32, c33) = (c(&mut b, 0), c(&mut b, 1), c(&mut b, 2), c(&mut b, 3), c(&mut b, 5), c(&mut b, 31), c(&mut b, 32), c(&mut b, 33));
+    let c32_64 = b.constant_bit64(u64t, 32);
+    let c4096_64 = b.constant_bit64(u64t, 4096);
+    let c128_64 = b.constant_bit64(u64t, 128);
+    let list_at = c(&mut b, MARK_LIST_AT);
+    let list_first = c(&mut b, MARK_LIST_AT + 4);
+    let list_cap = c(&mut b, MARK_LIST_CAP);
+    let bits_at = c(&mut b, MARK_PAGE_BITS_AT);
+    let rec_dw = c(&mut b, WB_GATHER_RECORD_DWORDS);
+    let hdr = c(&mut b, WB_GATHER_HEADER_DWORDS);
+    let scope_sg = c(&mut b, 3);
+    let scope_dev = c(&mut b, 1);
+    let sem_none = c0;
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let l = b.load(v3, None, lid_v, None, [])?;
+    let lid = b.composite_extract(u32t, None, l, [0])?;
+    let w = b.load(v3, None, wid_v, None, [])?;
+    let g = b.composite_extract(u32t, None, w, [0])?;
+    let pc_at = |b: &mut Builder, k: Word| -> Result<Word, rspirv::dr::Error> {
+        let p = b.access_chain(p_pcu, None, pcv, [k])?;
+        b.load(u32t, None, p, None, [])
+    };
+    let mask = pc_at(&mut b, c0)?;
+    let mlo = pc_at(&mut b, c1)?;
+    let mhi = pc_at(&mut b, c2)?;
+    let lo64 = b.u_convert(u64t, None, mlo)?;
+    let hi64 = b.u_convert(u64t, None, mhi)?;
+    let hi64 = b.shift_left_logical(u64t, None, hi64, c32_64)?;
+    let mirror = b.bitwise_or(u64t, None, lo64, hi64)?;
+    let is0 = b.i_equal(bool_, None, lid, c0)?;
+    let pcount = b.access_chain(p_u, None, marks, [c0, list_at])?;
+    let lcount = b.load(u32t, None, pcount, None, [])?;
+    // Workgroup 0 copies the list's count out.
+    let g0 = b.i_equal(bool_, None, g, c0)?;
+    let copy_count = b.logical_and(bool_, None, g0, is0)?;
+    let (l_cc, l_ccd) = (b.id(), b.id());
+    b.selection_merge(l_ccd, SelectionControl::NONE)?;
+    b.branch_conditional(copy_count, l_cc, l_ccd, [])?;
+    b.begin_block(Some(l_cc))?;
+    let po3 = b.access_chain(p_u, None, out, [c0, c3])?;
+    b.store(po3, lcount, None, [])?;
+    b.branch(l_ccd)?;
+    b.begin_block(Some(l_ccd))?;
+    let under = b.u_less_than(bool_, None, lcount, list_cap)?;
+    let limit = b.select(u32t, None, under, lcount, list_cap)?;
+    let inside = b.u_less_than(bool_, None, g, limit)?;
+    let (l_in, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_in, l_end, [])?;
+    b.begin_block(Some(l_in))?;
+    let li = b.i_add(u32t, None, list_first, g)?;
+    let pli = b.access_chain(p_u, None, marks, [c0, li])?;
+    let page = b.load(u32t, None, pli, None, [])?;
+    let p32 = b.i_mul(u32t, None, page, c32)?;
+    let wi = b.i_add(u32t, None, p32, lid)?;
+    let pm = b.access_chain(p_u, None, marks, [c0, wi])?;
+    let mw = b.load(u32t, None, pm, None, [])?;
+    let nz = b.i_not_equal(bool_, None, mw, c0)?;
+    let any = b.group_non_uniform_any(bool_, None, scope_sg, nz)?;
+    // The page's touched bit, cleared (it is listed again at its next store).
+    let (l_pb, l_pbd) = (b.id(), b.id());
+    b.selection_merge(l_pbd, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_pb, l_pbd, [])?;
+    b.begin_block(Some(l_pb))?;
+    let pw = b.shift_right_logical(u32t, None, page, c5)?;
+    let pwi = b.i_add(u32t, None, bits_at, pw)?;
+    let pbit = b.bitwise_and(u32t, None, page, c31)?;
+    let pmask = b.shift_left_logical(u32t, None, c1, pbit)?;
+    let pinv = b.not(u32t, None, pmask)?;
+    let ppb = b.access_chain(p_u, None, marks, [c0, pwi])?;
+    b.atomic_and(u32t, None, ppb, scope_dev, sem_none, pinv)?;
+    b.branch(l_pbd)?;
+    b.begin_block(Some(l_pbd))?;
+    let (l_rec, l_recd) = (b.id(), b.id());
+    b.selection_merge(l_recd, SelectionControl::NONE)?;
+    b.branch_conditional(any, l_rec, l_recd, [])?;
+    b.begin_block(Some(l_rec))?;
+    // (Its block imported: the marked dwords straight into guest memory, no record.)
+    let blk = b.shift_right_logical(u32t, None, page, c2)?;
+    let tlo_i = b.i_mul(u32t, None, blk, c2)?;
+    let thi_i = b.i_add(u32t, None, tlo_i, c1)?;
+    let ptlo = b.access_chain(p_u, None, table, [c0, tlo_i])?;
+    let pthi = b.access_chain(p_u, None, table, [c0, thi_i])?;
+    let tlo = b.load(u32t, None, ptlo, None, [])?;
+    let thi = b.load(u32t, None, pthi, None, [])?;
+    let tlo64 = b.u_convert(u64t, None, tlo)?;
+    let thi64 = b.u_convert(u64t, None, thi)?;
+    let thi64 = b.shift_left_logical(u64t, None, thi64, c32_64)?;
+    let ent = b.bitwise_or(u64t, None, tlo64, thi64)?;
+    let c0_64 = b.constant_bit64(u64t, 0);
+    let has = b.i_not_equal(bool_, None, ent, c0_64)?;
+    let (l_dir, l_ring, l_rd) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_rd, SelectionControl::NONE)?;
+    b.branch_conditional(has, l_dir, l_ring, [])?;
+    b.begin_block(Some(l_dir))?;
+    {
+        let page64 = b.u_convert(u64t, None, page)?;
+        let pofs = b.i_mul(u64t, None, page64, c4096_64)?;
+        // (Line by line, the wave together: at step s lane l copies dword l of the page's line s,
+        // its bit taken from line s's mark word (lane s's), so that a line's stores are one run of
+        // 128 bytes. Each lane copying its own line dword by dword made 32 stores 128 bytes apart
+        // at each step, none of them joined: ~600 MiB a gameplay flip went to guest memory as
+        // single dwords, 2026-11-29.)
+        let lid64 = b.u_convert(u64t, None, lid)?;
+        let c4_64 = b.constant_bit64(u64t, 4);
+        let lofs = b.i_mul(u64t, None, lid64, c4_64)?;
+        let _ = c128_64;
+        let sbase = b.i_add(u64t, None, mirror, pofs)?;
+        let sbase = b.i_add(u64t, None, sbase, lofs)?;
+        let c3_32 = c(&mut b, 3);
+        let pin = b.bitwise_and(u32t, None, page, c3_32)?;
+        let pin64 = b.u_convert(u64t, None, pin)?;
+        let dofs = b.i_mul(u64t, None, pin64, c4096_64)?;
+        let dbase = b.i_add(u64t, None, ent, dofs)?;
+        let dbase = b.i_add(u64t, None, dbase, lofs)?;
+        for j in 0..32u32 {
+            let kj = c(&mut b, j);
+            let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
+            let sh = b.shift_right_logical(u32t, None, wj, lid)?;
+            let bit = b.bitwise_and(u32t, None, sh, c1)?;
+            let set = b.i_not_equal(bool_, None, bit, c0)?;
+            let (l_s, l_sd) = (b.id(), b.id());
+            b.selection_merge(l_sd, SelectionControl::NONE)?;
+            b.branch_conditional(set, l_s, l_sd, [])?;
+            b.begin_block(Some(l_s))?;
+            let off = b.constant_bit64(u64t, 128 * j as u64);
+            let sa = b.i_add(u64t, None, sbase, off)?;
+            let sp = b.convert_u_to_ptr(p_dev, None, sa)?;
+            let v = b.load(u32t, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            let da = b.i_add(u64t, None, dbase, off)?;
+            let dp = b.convert_u_to_ptr(p_dev, None, da)?;
+            b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.branch(l_sd)?;
+            b.begin_block(Some(l_sd))?;
+        }
+        let (l_dc, l_dcd) = (b.id(), b.id());
+        b.selection_merge(l_dcd, SelectionControl::NONE)?;
+        b.branch_conditional(is0, l_dc, l_dcd, [])?;
+        b.begin_block(Some(l_dc))?;
+        // (The page listed after the ring for the host's landed stamps, `WB_LANDED_N`, its slot
+        // from the landed count in video memory (`MARK_LANDED_AT`, copied into the header's dwords
+        // 5 and 7 after the gather). Two adds a page on the header in host memory, every
+        // workgroup's on the same two dwords, 2026-12-05 before.)
+        let land_at = c(&mut b, MARK_LANDED_AT);
+        let pland = b.access_chain(p_u, None, marks, [c0, land_at])?;
+        let ln = b.atomic_i_add(u32t, None, pland, scope_dev, sem_none, c1)?;
+        let lmask = c(&mut b, WB_LANDED_N - 1);
+        let lslot = b.bitwise_and(u32t, None, ln, lmask)?;
+        let rn = b.i_add(u32t, None, mask, c1)?;
+        let rdw = b.i_mul(u32t, None, rn, rec_dw)?;
+        let lbase = b.i_add(u32t, None, hdr, rdw)?;
+        let lat = b.i_add(u32t, None, lbase, lslot)?;
+        let ple = b.access_chain(p_u, None, out, [c0, lat])?;
+        b.store(ple, page, None, [])?;
+        b.branch(l_dcd)?;
+        b.begin_block(Some(l_dcd))?;
+    }
+    b.branch(l_rd)?;
+    b.begin_block(Some(l_ring))?;
+    // (Whether the host wants the page: its bit in binding 2, host memory, read on this path only.)
+    let wpw = b.shift_right_logical(u32t, None, page, c5)?;
+    let pwant = b.access_chain(p_u, None, wanted, [c0, wpw])?;
+    let wword = b.load(u32t, None, pwant, None, [])?;
+    let wbit = b.bitwise_and(u32t, None, page, c31)?;
+    let wsh = b.shift_right_logical(u32t, None, wword, wbit)?;
+    let wone = b.bitwise_and(u32t, None, wsh, c1)?;
+    let want = b.i_not_equal(bool_, None, wone, c0)?;
+    let none = b.constant_bit32(u32t, u32::MAX);
+    // Lane 0 takes a record for a wanted page; the others learn its slot. (An unwanted page
+    // reads nothing more of the host's memory: no slot, `none`.)
+    let take = b.logical_and(bool_, None, is0, want)?;
+    let (l_t, l_td) = (b.id(), b.id());
+    b.selection_merge(l_td, SelectionControl::NONE)?;
+    b.branch_conditional(take, l_t, l_td, [])?;
+    b.begin_block(Some(l_t))?;
+    let head_at = c(&mut b, MARK_COUNTS_AT + 1);
+    let pcnt = b.access_chain(p_u, None, marks, [c0, head_at])?;
+    let pcons = b.access_chain(p_u, None, out, [c0, c1])?;
+    // (The slot taken by compare and swap while the ring has room: a slot is taken only where it
+    // lies within a ring's length of the consumed, so the whole ring is usable. An add after a
+    // check kept half the ring for the workgroups checking at once: 8,192 of 16,384 records, and
+    // the title's first gathers and the level's start dropped pages, the fault family's marker,
+    // NATIVE-FINDINGS.md 2026-12-04.)
+    let (l_head, l_body, l_cas, l_cont, l_taken) = (b.id(), b.id(), b.id(), b.id(), b.id());
+    b.branch(l_head)?;
+    b.begin_block(Some(l_head))?;
+    b.loop_merge(l_taken, l_cont, spirv::LoopControl::NONE, [])?;
+    b.branch(l_body)?;
+    b.begin_block(Some(l_body))?;
+    let head = b.atomic_load(u32t, None, pcnt, scope_dev, sem_none)?;
+    let consumed = b.atomic_load(u32t, None, pcons, scope_dev, sem_none)?;
+    let inflight = b.i_sub(u32t, None, head, consumed)?;
+    let ok = b.u_less_than_equal(bool_, None, inflight, mask)?;
+    let ok = b.logical_and(bool_, None, ok, want)?;
+    b.branch_conditional(ok, l_cas, l_taken, [])?;
+    b.begin_block(Some(l_cas))?;
+    let next = b.i_add(u32t, None, head, c1)?;
+    let old = b.atomic_compare_exchange(u32t, None, pcnt, scope_dev, sem_none, sem_none, next, head)?;
+    let got = b.i_equal(bool_, None, old, head)?;
+    b.branch_conditional(got, l_taken, l_cont, [])?;
+    b.begin_block(Some(l_cont))?;
+    b.branch(l_head)?;
+    b.begin_block(Some(l_taken))?;
+    let s_lane0 = b.phi(u32t, None, [(none, l_body), (head, l_cas)])?;
+    // (The peak occupancy: the records taken and not consumed with this one.)
+    let (l_pk, l_pkd) = (b.id(), b.id());
+    let took = b.i_not_equal(bool_, None, s_lane0, none)?;
+    b.selection_merge(l_pkd, SelectionControl::NONE)?;
+    b.branch_conditional(took, l_pk, l_pkd, [])?;
+    b.begin_block(Some(l_pk))?;
+    let occ = b.i_add(u32t, None, inflight, c1)?;
+    let peak_at = c(&mut b, MARK_COUNTS_AT + 2);
+    let ppeak = b.access_chain(p_u, None, marks, [c0, peak_at])?;
+    b.atomic_u_max(u32t, None, ppeak, scope_dev, sem_none, occ)?;
+    b.branch(l_pkd)?;
+    b.begin_block(Some(l_pkd))?;
+    b.branch(l_td)?;
+    b.begin_block(Some(l_td))?;
+    let s_phi = b.phi(u32t, None, [(s_lane0, l_pkd), (none, l_ring)])?;
+    let slot = b.group_non_uniform_broadcast_first(u32t, None, scope_sg, s_phi)?;
+    let room = b.i_not_equal(bool_, None, slot, none)?;
+    let (l_r, l_drop, l_rd2) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_rd2, SelectionControl::NONE)?;
+    b.branch_conditional(room, l_r, l_drop, [])?;
+    b.begin_block(Some(l_r))?;
+    let sm = b.bitwise_and(u32t, None, slot, mask)?;
+    let sr = b.i_mul(u32t, None, sm, rec_dw)?;
+    let rec = b.i_add(u32t, None, hdr, sr)?;
+    let (l_h, l_hd) = (b.id(), b.id());
+    b.selection_merge(l_hd, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_h, l_hd, [])?;
+    b.begin_block(Some(l_h))?;
+    let ph = b.access_chain(p_u, None, out, [c0, rec])?;
+    b.store(ph, page, None, [])?;
+    b.branch(l_hd)?;
+    b.begin_block(Some(l_hd))?;
+    let r1 = b.i_add(u32t, None, rec, c1)?;
+    let ri = b.i_add(u32t, None, r1, lid)?;
+    let pr = b.access_chain(p_u, None, out, [c0, ri])?;
+    b.store(pr, mw, None, [])?;
+    // Its marked lines from the mirror, line by line, the wave together like the direct stores: at
+    // step s lane l copies dword l of line s (mirror + page * 4096 + 128 s + 4 l) into the record's
+    // dword 33 + 32 s + l, a line without marks (line s's mark word, lane s's) left out: the host
+    // reads only marked dwords. (Each lane copying its own line dword by dword made 1,024 stores
+    // of 4 bytes a page into host memory, 128 bytes apart: ~48 us a page, one gather of 11,264
+    // records 0.42 s at an arrival, 2026-12-06.)
+    let page64 = b.u_convert(u64t, None, page)?;
+    let pofs = b.i_mul(u64t, None, page64, c4096_64)?;
+    let lid64 = b.u_convert(u64t, None, lid)?;
+    let c4_64r = b.constant_bit64(u64t, 4);
+    let lofs = b.i_mul(u64t, None, lid64, c4_64r)?;
+    let base = b.i_add(u64t, None, mirror, pofs)?;
+    let base = b.i_add(u64t, None, base, lofs)?;
+    let _ = c128_64;
+    let r33 = b.i_add(u32t, None, rec, c33)?;
+    let vbase = b.i_add(u32t, None, r33, lid)?;
+    for j in 0..32u32 {
+        let kj = c(&mut b, j);
+        let wj = b.group_non_uniform_broadcast(u32t, None, scope_sg, mw, kj)?;
+        let line_marked = b.i_not_equal(bool_, None, wj, c0)?;
+        let (l_s, l_sd) = (b.id(), b.id());
+        b.selection_merge(l_sd, SelectionControl::NONE)?;
+        b.branch_conditional(line_marked, l_s, l_sd, [])?;
+        b.begin_block(Some(l_s))?;
+        let off = b.constant_bit64(u64t, 128 * j as u64);
+        let a = b.i_add(u64t, None, base, off)?;
+        let ptr = b.convert_u_to_ptr(p_dev, None, a)?;
+        let v = b.load(u32t, None, ptr, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let kl = c(&mut b, 32 * j);
+        let oi = b.i_add(u32t, None, vbase, kl)?;
+        let po = b.access_chain(p_u, None, out, [c0, oi])?;
+        b.store(po, v, None, [])?;
+        b.branch(l_sd)?;
+        b.begin_block(Some(l_sd))?;
+    }
+    b.branch(l_rd2)?;
+    // Past the capacity: counted dropped (its dwords not written back).
+    b.begin_block(Some(l_drop))?;
+    let (l_dc, l_dcd) = (b.id(), b.id());
+    b.selection_merge(l_dcd, SelectionControl::NONE)?;
+    b.branch_conditional(is0, l_dc, l_dcd, [])?;
+    b.begin_block(Some(l_dc))?;
+    // (Dropped, the ring full: the header's dword 2. Skipped, not wanted: the count in video
+    // memory, `MARK_COUNTS_AT`.)
+    let (l_dw, l_ds, l_dd) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_dd, SelectionControl::NONE)?;
+    b.branch_conditional(want, l_dw, l_ds, [])?;
+    b.begin_block(Some(l_dw))?;
+    let pdrop = b.access_chain(p_u, None, out, [c0, c2])?;
+    b.atomic_i_add(u32t, None, pdrop, scope_dev, sem_none, c1)?;
+    b.branch(l_dd)?;
+    b.begin_block(Some(l_ds))?;
+    let counts_at = c(&mut b, MARK_COUNTS_AT);
+    let pskip = b.access_chain(p_u, None, marks, [c0, counts_at])?;
+    b.atomic_i_add(u32t, None, pskip, scope_dev, sem_none, c1)?;
+    b.branch(l_dd)?;
+    b.begin_block(Some(l_dd))?;
+    b.branch(l_dcd)?;
+    b.begin_block(Some(l_dcd))?;
+    b.branch(l_rd2)?;
+    b.begin_block(Some(l_rd2))?;
+    b.branch(l_rd)?;
+    b.begin_block(Some(l_rd))?;
+    // The mask word cleared (bits a store sets meanwhile stay).
+    let inv = b.not(u32t, None, mw)?;
+    let pm2 = b.access_chain(p_u, None, marks, [c0, wi])?;
+    b.atomic_and(u32t, None, pm2, scope_dev, sem_none, inv)?;
     b.branch(l_recd)?;
     b.begin_block(Some(l_recd))?;
     b.branch(l_end)?;
@@ -1733,6 +2155,16 @@ mod tests {
     }
 
     #[test]
+    fn wb_gather_kernel_assembles() {
+        let w = super::native_wb_gather();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("native_wb_gather.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
     fn gather_kernel_assembles() {
         let w = super::mirror_gather();
         assert_eq!(w[0], 0x0723_0203);
@@ -1913,8 +2345,9 @@ pub const DETILE_PC_WORDS: usize = 28;
 /// ty); bytes from `src_len` (a multiple of 4) on read as zero. Push constants: {src_off,
 /// dst_off, w, h, tx, ty, pitch_blocks, block_log2 | lw << 8 | lh << 16 |
 /// elem_log2 << 24, count, stride, src_len, a word XORed into every element's
-/// in-block offset (0 for a 2D part; a thick 3D slice's depth term, its slab's
-/// offset in `src_off`), then per address bit i < 16 x mask | y mask << 16}.
+/// in-block offset (a 2D part's array slice term, the XOR swizzles' slice bits;
+/// a thick 3D slice's depth term, its slab's offset in `src_off`), then per
+/// address bit i < 16 x mask | y mask << 16}.
 pub fn detile() -> Vec<u32> {
     build_detile().expect("detile kernel")
 }
@@ -2655,5 +3088,134 @@ fn build_fg_ui_alpha() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [FG_UI_ALPHA_LOCAL, FG_UI_ALPHA_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
+/// `native-gpu rop-test`'s vertex stage: one triangle over the whole target from the vertex
+/// index ((-1, -1), (3, -1), (-1, 3)).
+pub fn rop_test_vs() -> Vec<u32> {
+    build_rop_vs().expect("rop test vertex stage")
+}
+
+fn build_rop_vs() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let p_in = b.type_pointer(None, StorageClass::Input, i32t);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let vid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(vid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pos = global(&mut b, p_out, StorageClass::Output);
+    b.decorate(pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    let c1 = b.constant_bit32(i32t, 1);
+    let c2 = b.constant_bit32(i32t, 2);
+    let f0 = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let f1 = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let f2 = b.constant_bit32(f32t, 2.0f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let i = b.load(i32t, None, vid, None, [])?;
+    let s = b.shift_left_logical(i32t, None, i, c1)?;
+    let x = b.bitwise_and(i32t, None, s, c2)?;
+    let y = b.bitwise_and(i32t, None, i, c2)?;
+    let mut xy = Vec::new();
+    for v in [x, y] {
+        let vf = b.convert_s_to_f(f32t, None, v)?;
+        let m = b.f_mul(f32t, None, vf, f2)?;
+        xy.push(b.f_sub(f32t, None, m, f1)?);
+    }
+    let p = b.composite_construct(v4, None, [xy[0], xy[1], f0, f1])?;
+    b.store(pos, p, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Vertex, f, "main", [vid, pos]);
+    Ok(b.module().assemble())
+}
+
+/// `native-gpu rop-test`'s pixel stage: the push constants' four floats to target 0.
+pub fn rop_test_fs() -> Vec<u32> {
+    build_rop_fs().expect("rop test pixel stage")
+}
+
+fn build_rop_fs() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let pc = b.type_struct([v4]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcv = b.type_pointer(None, StorageClass::PushConstant, v4);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let out = global(&mut b, p_out, StorageClass::Output);
+    b.decorate(out, Decoration::Location, [Operand::LiteralBit32(0)]);
+    let c0 = b.constant_bit32(i32t, 0);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let p = b.access_chain(p_pcv, None, pcv, [c0])?;
+    let v = b.load(v4, None, p, None, [])?;
+    b.store(out, v, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Fragment, f, "main", [out]);
+    b.execution_mode(f, ExecutionMode::OriginUpperLeft, []);
+    Ok(b.module().assemble())
+}
+
+/// `native-gpu rop-test`'s store: the push constants' four floats stored to texel (0, 0) of the
+/// storage image at set 0 binding 0, of format `Rgba16f` (`half`) or `R11fG11fB10f`.
+pub fn rop_test_store(half: bool) -> Vec<u32> {
+    build_rop_store(half).expect("rop test store")
+}
+
+fn build_rop_store(half: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageExtendedFormats);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let v2i = b.type_vector(i32t, 2);
+    let fmt = if half { spirv::ImageFormat::Rgba16f } else { spirv::ImageFormat::R11fG11fB10f };
+    let img_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, fmt, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let img = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(img, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(img, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let pc = b.type_struct([v4]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcv = b.type_pointer(None, StorageClass::PushConstant, v4);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c0 = b.constant_bit32(i32t, 0);
+    let xy = b.constant_composite(v2i, [c0, c0]);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let p = b.access_chain(p_pcv, None, pcv, [c0])?;
+    let v = b.load(v4, None, p, None, [])?;
+    let im = b.load(img_t, None, img, None, [])?;
+    b.image_write(im, xy, v, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
     Ok(b.module().assemble())
 }

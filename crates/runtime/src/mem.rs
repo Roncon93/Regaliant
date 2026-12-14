@@ -2063,6 +2063,8 @@ pub fn write_watch_state() -> String {
 pub static WRITE_WATCH_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Takes that the probe query found clean (`tune ww_probe`).
 pub static PROBE_CLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resetting write-watch queries made, and those that filled their page list.
+static WW_RESET_CALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// `take_written` by caller (`WW_WHO_NAMES`) and by size (log2 of the 4 KiB
 /// pages, the last bucket 2^20 and more): [calls, ns, found clean by the
 /// probe] (profile windows).
@@ -2135,12 +2137,12 @@ pub fn ww_lines() -> String {
         .filter(|(_, t)| t[0].load(Relaxed) > 0)
         .map(|(n, t)| format!("{n} {} (5 ms or more {}; {} ms, longest {:.1} ms)", t[0].load(Relaxed), t[1].load(Relaxed), t[2].load(Relaxed) / 1_000_000, t[3].load(Relaxed) as f64 / 1e6))
         .collect();
-    format!("    write-watch queries by caller: {}\n    by pages: {}\n    by other queries in flight when one began: {}\n    of 1 ms or more by caller: {}\n", who.join(", "), size.join(", "), conc.join(", "), tail.join(", ")) + &ww_census_lines()
+    format!("    write-watch queries by caller: {}\n    by pages: {}\n    by other queries in flight when one began: {}\n    of 1 ms or more by caller: {}\n    resetting calls {} ({} of them filling their list of 256 pages)\n", who.join(", "), size.join(", "), conc.join(", "), tail.join(", "), WW_RESET_CALLS[0].load(Relaxed), WW_RESET_CALLS[1].load(Relaxed)) + &ww_census_lines()
 }
 
 pub fn ww_reset() {
     use std::sync::atomic::Ordering::Relaxed;
-    for c in WW_BY_WHO.iter().chain(WW_BY_SIZE.iter()).chain(WW_BY_CONC.iter()).flatten().chain(WW_TAIL.iter().flatten()) {
+    for c in WW_BY_WHO.iter().chain(WW_BY_SIZE.iter()).chain(WW_BY_CONC.iter()).flatten().chain(WW_TAIL.iter().flatten()).chain(WW_RESET_CALLS.iter()) {
         c.store(0, Relaxed);
     }
 }
@@ -2162,7 +2164,11 @@ pub fn written_since_take(page: u64) -> Option<bool> {
 
 pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
     let first = out.len();
+    // (The native renderer's walk reads the write watch too, resetting nothing: what a take
+    // resets is marked for it, `native_rt::ww`; off unless its every-frame executor runs.)
+    let ww = crate::native_rt::ww::take_begin(who);
     let r = take_written_census(base, size, out, who);
+    crate::native_rt::ww::take_end(ww, &out[first..]);
     if ww_census_on() && out.len() > first {
         ww_census(&out[first..]);
     }
@@ -2423,7 +2429,11 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
     let t = crate::gpu::record_opts::Timer::start();
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
     let mut at = lo;
-    if crate::gpu::tune::ww_probe() {
+    // (The native executor's looks, `who` 7, `native_rt::ww::take`: no probe. A look of the
+    // executor's mostly finds pages written, where the probe was a query more; on a clean range the
+    // resetting query costs what the probe does and resets nothing either. The queries were ~13%
+    // of the executor's thread in heavy views, run -045316.)
+    if crate::gpu::tune::ww_probe() && who != 7 {
         // Clean ranges (most takes) end with one query that resets nothing;
         // otherwise the resetting queries start at the first written page.
         let mut count: usize = 1;
@@ -2445,6 +2455,7 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         let mut count: usize = addrs.len();
         let mut gran = 0u32;
         let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, at as _, (hi - at) as usize, addrs.as_mut_ptr(), &mut count, &mut gran) };
+        WW_RESET_CALLS[0].fetch_add(1, Relaxed);
         if r != 0 {
             return None;
         }
@@ -2452,6 +2463,7 @@ fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
         if count < addrs.len() {
             break;
         }
+        WW_RESET_CALLS[1].fetch_add(1, Relaxed);
         // More than fit: continue after the last page reported.
         at = addrs[count - 1] as u64 + 4096;
     }
@@ -2598,7 +2610,7 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     let t0 = std::time::Instant::now();
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
     repaged(addr, size);
     if mixed() {
         mixed_make(addr, addr + size).map_err(MemError::HostFailure)?;
@@ -2645,6 +2657,15 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
         }
     }
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: VirtualAlloc"));
+    // (Fresh private pages are all zeros, the deferred decommits' left zeroed above: the native
+    // renderer's takes fill their mirror with zeros instead of reading each in at a fault,
+    // `native_rt::ww::committed`. Not view windows, whose views keep their contents, nor with
+    // `DS_PHYS_CARRY`, whose contents come back.)
+    if ok && !phys_carry() {
+        for (a, e) in host_pieces(addr, addr + size).filter(|&(a, _)| !view_window(a)) {
+            crate::native_rt::ww::committed(a, e - a);
+        }
+    }
     let t = std::time::Instant::now();
     crate::gpu::resident::settled(addr, size);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x}: its pages' states reset"));
@@ -2915,6 +2936,7 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
                 // released first.
                 crate::hostcensus::release(base, len);
                 crate::gpu::fe2::c4_release_sync(base, len, false);
+                crate::native_rt::hold::release_sync(base, len);
                 crate::hosted::disarm(base, len);
                 std::thread::sleep(std::time::Duration::from_millis(1 << tries.min(5)));
                 continue;
@@ -2998,7 +3020,7 @@ fn host_decommit(addr: u64, size: u64) {
     let t0 = std::time::Instant::now();
     // (Front end 4's held pages there: dropped, their pending words dead.)
     crate::gpu::fe2::c4_drop_sync(addr, size);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_DECOMMIT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_DECOMMIT);
     repaged(addr, size);
     // View windows go now (their guest views: imports are of their aliases),
     // the private parts as below.
@@ -3048,7 +3070,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // front end 4's held pages likewise (released first).
     crate::gpu::resident::release_range(addr, size);
     crate::gpu::fe2::c4_release_sync(addr, size, false);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_PROTECT);
     let mut old = 0u32;
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard_for(addr, size);
@@ -3085,6 +3107,26 @@ struct UnmapNote {
 /// fault reports read it while the memory map's lock may be held).
 static UNMAPS: Mutex<std::collections::VecDeque<UnmapNote>> = Mutex::new(std::collections::VecDeque::new());
 const UNMAP_NOTES: usize = 8192;
+/// The notes' clock (`UnmapNote::ms` counts from it).
+static UNMAP_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Whether a noted unmap or protection removal touched guest [lo, hi) within the last `ms`
+/// milliseconds (true while the notes are being written): the native executor's imports wait
+/// beside fresh unmaps (`native_rt::imports`).
+pub fn unmapped_lately(lo: u64, hi: u64, ms: u64) -> bool {
+    let Some(t0) = UNMAP_T0.get() else { return false };
+    let now = t0.elapsed().as_millis() as u64;
+    let Some(g) = UNMAPS.try_lock() else { return true };
+    for n in g.iter().rev() {
+        if now.saturating_sub(n.ms) > ms {
+            break;
+        }
+        if n.start < hi && lo < n.end {
+            return true;
+        }
+    }
+    false
+}
 
 /// `DS_UNMAP_FRAMES=0` (boot): unmap notes without the unmapping thread's
 /// guest frames.
@@ -3097,9 +3139,8 @@ fn unmap_frames() -> bool {
 /// (`unmaps_covering`): the title's level changes free memory that jobs
 /// still read in a share of loads (FINDINGS.md 2026-10-19).
 fn note_unmap(st: &MemState, op: &'static str, start: u64, end: u64) {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let t = std::time::Instant::now();
-    let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let ms = UNMAP_T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let n = UnmapNote {
         start,
         end,
@@ -3178,7 +3219,7 @@ static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
     let c0 = std::time::Instant::now();
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
     let c1 = std::time::Instant::now();
     repaged(addr, size);
     let c2 = std::time::Instant::now();
@@ -3236,7 +3277,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 /// Unmaps the views of mapping `v` (`sections`): its guest view now, its
 /// alias once nothing maps through it and no GPU import may use it.
 fn section_release(v: &Vma) {
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
+    crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_DECOMMIT);
     repaged(v.start, v.size);
     {
         let _readers_out = GUEST_READERS.write();
@@ -3413,7 +3454,7 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
 fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
+    crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
     sec::split_begin(v.start, v.end(), why);
@@ -3695,6 +3736,16 @@ impl MemState {
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
         trace_map("protect", start, end, format_args!("prot {prot:#x}"));
+        // (Over a GPU import, the native executor's or main's: logged. The native executor's
+        // device was lost three times on 2026-11-30 by a GPU write inside a live import (its
+        // gather's write-backs), runs -114237, -165302, -190722; a protection change applies at
+        // once, where a decommit under an import waits for it, `imports_may_cover`.)
+        if end > start && crate::gpu::imports_may_cover(start, end - start) {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                crate::info!("memory: the title protects [{start:#x}, {end:#x}) to {prot:#x} under a GPU import");
+            }
+        }
         if prot & 7 == 0 {
             note_unmap(self, "protect none", start, end);
         }

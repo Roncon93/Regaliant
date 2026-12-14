@@ -53,7 +53,17 @@ pub fn dynamic_range() -> u32 {
     if at == 0 || now.saturating_sub(at) >= 2000 {
         CHECKED_MS.store(now.max(1), Ordering::Relaxed);
         let monitor = crate::gpu::vk::window::current_monitor();
-        let hdr = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
+        let hdr_screen = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
+        // (The native renderer shows the title's pictures through a swapchain of its own, HDR10
+        // where the window's surface offers it: told HDR without it, the title would draw HDR10
+        // values the window shows as SDR ones, a wrong picture on an HDR desktop (players' HDR
+        // screens, issues #1, #4 and #6 with main; NATIVE-HARDWARE.md 6). SDR there.)
+        let native_sdr = hdr_screen && crate::native_rt::own() && !crate::native_rt::present::hdr10_offered();
+        if native_sdr {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::info!("videoout: the screen is in HDR, the output reported as SDR (the native renderer's window offers no HDR10 format)"));
+        }
+        let hdr = hdr_screen && !native_sdr;
         let v = if hdr { RANGE_HDR } else { RANGE_SDR };
         // The monitor's signal as Windows drives it, logged when it changes (a washed-out
         // picture can be a YCbCr or limited signal the driver chose for a mode).
@@ -104,6 +114,8 @@ struct Flip {
     ready: bool,
     /// Unique per reserved flip (0: submitted ready).
     ticket: u64,
+    /// The native line's tag of the flip packet (`native_rt::compare`; 0: none).
+    tag: u64,
 }
 
 pub struct Port {
@@ -332,6 +344,7 @@ fn vblank_thread() {
             }
         }
         let mut show: Option<DisplayBuffer> = None;
+        let mut show_tag = 0u64;
         let mut flipped = None;
         {
             let mut g = PORT.lock();
@@ -417,10 +430,12 @@ fn vblank_thread() {
                 }
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if p.count <= 3 || p.count % 600 == 0 {
-                    crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, f.index, f.arg);
+                    use std::sync::atomic::Ordering::Relaxed;
+                    crate::info!("flip #{} -> buffer {} (arg {:#x}); flips queued now {}, at most {} since the last line, the queue full {} times so far", p.count, f.index, f.arg, p.pending.len(), PENDING_MAX.swap(0, Relaxed), QUEUE_FULL.load(Relaxed));
                 }
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
+                    show_tag = f.tag;
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
@@ -452,7 +467,7 @@ fn vblank_thread() {
                 crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
             crate::displayclock::note_present();
-            present_buffer(&b);
+            present_buffer(&b, show_tag);
             crate::gpu::timeline::end("vblank", present_mark, || "present/readback/overlay".into());
         }
     }
@@ -473,17 +488,24 @@ fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
 /// the flip the work they record belongs to by it: the next one).
 pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The most flips queued at once since the last `flip #` line, and the times a flip found the
+/// queue full (diagnosis).
+static PENDING_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
-pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
+pub fn submit_flip(handle: i32, index: i32, arg: i64, tag: u64) -> i32 {
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
             return ERR_INVALID_INDEX;
         }
         if p.pending.len() >= 16 {
+            QUEUE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return ERR_FLIP_QUEUE_FULL;
         }
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0, tag });
+        PENDING_MAX.fetch_max(p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         FLIP_READY.wake();
         0
@@ -495,17 +517,19 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
 /// GPU queue's FLIP packet, `tune flip_async`: the GPU work before it is
 /// still running). It counts towards the queue's limit and keeps its buffer
 /// busy at once. Ok(ticket), or the error `submit_flip` would give.
-pub fn reserve_flip(handle: i32, index: i32, arg: i64) -> Result<u64, i32> {
+pub fn reserve_flip(handle: i32, index: i32, arg: i64, tag: u64) -> Result<u64, i32> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
             return Err(ERR_INVALID_INDEX);
         }
         if p.pending.len() >= 16 {
+            QUEUE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket, tag });
+        PENDING_MAX.fetch_max(p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(ticket)
     })
@@ -520,6 +544,25 @@ pub fn commit_flip(ticket: u64) {
             f.ready = true;
             FLIP_READY.wake();
         }
+    }
+}
+
+/// Waits until display buffer `index` is neither scanned out nor queued, woken by each flip, at
+/// most until `deadline` (the native line's alone mode, `WaitUntilSafeForRendering`): whether it
+/// is free.
+pub fn wait_buffer_free(handle: i32, index: i32, deadline: Instant) -> bool {
+    let mut g = PORT.lock();
+    loop {
+        let busy = handle == 1 && g.as_ref().is_some_and(|p| p.current == index || p.pending.iter().any(|f| f.index == index));
+        if !busy {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline || crate::gpu::shutting_down() {
+            return false;
+        }
+        // (Woken by the vblank thread's flips; at most 2 ms apart for the shutdown's look.)
+        FLIP_CV.wait_until(&mut g, deadline.min(now + Duration::from_millis(2)));
     }
 }
 
@@ -670,10 +713,21 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
-        submit_flip(h, index, arg)
+        submit_flip(h, index, arg, 0)
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
         let _c = crate::hle::waitcensus::scope(|| "flip pending poll".into(), 0);
+        // (The native line's alone mode, diagnosis: the queue a polling title sees, every 5000th.)
+        if crate::native_rt::exec::alone() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 5000 == 0 {
+                let _ = port(h, |p| {
+                    let q: Vec<String> = p.pending.iter().map(|f| format!("buffer {} ready {} tag {}", f.index, f.ready, f.tag)).collect();
+                    crate::info!("videoout: alone mode: the title polls IsFlipPending: {} pending ({}); {} flips shown", p.pending.len(), q.join("; "), p.count);
+                    0
+                });
+            }
+        }
         port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
     }
     fn sceVideoOutWaitVblank(h: i32) -> i32 {
@@ -734,9 +788,59 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// Presents a flipped display buffer: the GPU image the title rendered at
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
-fn present_buffer(b: &DisplayBuffer) {
+fn present_buffer(b: &DisplayBuffer, tag: u64) {
+    // (Native running on its own: its pictures only, through its own presenter; main's device is
+    // not made, NATIVE-DESIGN.md 7o. Before its first picture the window stays as it is.)
+    if crate::native_rt::own() {
+        if let Some(Some(p)) = crate::native_rt::present::take(b.addr) {
+            let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
+            if let Some(p) = crate::native_rt::present::show(p, hdr) {
+                crate::native_rt::present::requeue(p);
+            }
+        }
+        return;
+    }
     if crate::gpu::vk::try_ctx().is_none() {
         return;
+    }
+    // (The native renderer's picture instead, `DS_NATIVE_PRESENT=1`: native_rt::present.)
+    if crate::native_rt::present::on() {
+        // (`DS_NATIVE_COMPARE=1`: main's picture of every flip shown, and each native picture
+        // the window shows, copied for their comparison by flip: native_rt::compare.)
+        let cmp = crate::native_rt::compare::on();
+        if cmp && crate::gpu::exec::enabled() {
+            let size = registered_size(b);
+            if let Some((image, _, w, h)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
+                crate::native_rt::compare::main_frame(tag, image, w, h);
+            }
+        }
+        match crate::native_rt::present::take(b.addr) {
+            Some(Some(p)) => {
+                if cmp {
+                    let slot = match p.px {
+                        crate::native_rt::present::Pixels::Slot { slot, .. } => crate::native_rt::present::slot_image(slot),
+                        crate::native_rt::present::Pixels::Host(_) => None,
+                    };
+                    crate::native_rt::compare::native_shown(tag, p.tag, slot);
+                }
+                let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
+                if let Some(p) = crate::native_rt::present::show(p, hdr) {
+                    crate::native_rt::present::requeue(p);
+                }
+                return;
+            }
+            Some(None) => {
+                if cmp {
+                    crate::native_rt::compare::kept(tag);
+                }
+                return;
+            }
+            None => {
+                if cmp {
+                    crate::native_rt::compare::main_shown(tag);
+                }
+            }
+        }
     }
     if crate::gpu::exec::enabled() {
         let size = registered_size(b);
@@ -878,8 +982,9 @@ pub fn shots_idle() -> bool {
     SHOT_REQUEST.lock().is_none() && SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0
 }
 
-/// Waits (at most 10 s) for the screenshots still being written.
+/// Waits (at most 10 s) for the screenshots still being written, the native renderer's with them.
 pub fn wait_shots() {
+    crate::native_rt::present::wait_shots();
     let t = std::time::Instant::now();
     while SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) > 0 && t.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -996,6 +1101,20 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         Ok((raw, format, w, h, dir.join(name)))
     };
     let addr = b.addr;
+    // (The native picture shown too, beside this one: native_rt::present.)
+    if crate::native_rt::present::on() {
+        if let Some(dir) = crate::run_dir() {
+            let stem = match &requested {
+                Some(n) if !n.is_empty() => n.clone(),
+                _ => format!("screenshot-{flip}"),
+            };
+            crate::native_rt::present::request_shot(dir.join(format!("{stem}-native.png")), half);
+        }
+    }
+    // (Native running on its own: its picture is the only one, main's renderer not made.)
+    if crate::native_rt::own() {
+        return;
+    }
     match read() {
         Ok((raw, format, w, h, path)) => {
             let write = move || {

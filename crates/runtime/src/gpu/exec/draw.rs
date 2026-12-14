@@ -631,7 +631,7 @@ pub static SKIP_RW_RANGE: parking_lot::Mutex<(u64, u64)> = parking_lot::Mutex::n
 static SKIP_RW_ORD: parking_lot::Mutex<(u64, u64)> = parking_lot::Mutex::new((0, 0));
 static SKIP_RW_SEEN: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64)>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
-/// Draws whose vertex shader is on this list are skipped (`skipvs` control
+/// Draws whose vertex or pixel shader is on this list are skipped (`skipvs` control
 /// command; diagnosis).
 static SKIP_VS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
 /// Whether the list has entries (read by every draw without the lock).
@@ -2610,8 +2610,8 @@ impl Exec {
             if fg_hudless { crate::gpu::framegen::note("HUDless skip: rasterization disabled", format_args!("count {} instances {} cb_target {:#x} cb_shader {:#x}", a.count, a.instances, ctx_reg(cp, 0x28238), ctx_reg(cp, 0x2823c))); }
             return Ok(false); // DX_RASTERIZATION_KILL
         }
-        if SKIP_VS_ANY.load(Ordering::Relaxed) && SKIP_VS.lock().as_ref().is_some_and(|s| s.contains(&super::super::shaders::ngg_addr(cp))) {
-            return Err("vertex shader on the skip list (diagnosis)".into());
+        if SKIP_VS_ANY.load(Ordering::Relaxed) && SKIP_VS.lock().as_ref().is_some_and(|s| s.contains(&super::super::shaders::ngg_addr(cp)) || s.contains(&super::super::shaders::ps_addr(cp))) {
+            return Err("vertex or pixel shader on the skip list (diagnosis)".into());
         }
         let prim = cp.reg(Space::Uc, 0x242) & 0x3F;
         let (topology, class, rect) = match prim {

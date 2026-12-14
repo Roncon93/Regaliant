@@ -99,6 +99,12 @@ static PLACEMENT: parking_lot::Mutex<Option<WINDOWPLACEMENT>> = parking_lot::Mut
 const WM_DS_MODE: u32 = WM_APP + 1;
 /// `DS_WINDOW_BEHIND=1`: never activated or raised (test runs).
 static BEHIND: AtomicBool = AtomicBool::new(false);
+
+/// `DS_WINDOW_STAY=1`: never fullscreen (test runs on a shared desktop, `apply_mode`).
+fn stay_windowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WINDOW_STAY").is_ok_and(|v| v.trim() == "1"))
+}
 /// Asks the UI thread for a client size (wParam width, lParam height).
 const WM_DS_SIZE: u32 = WM_APP + 2;
 /// The menu pointer turned on or off (`pointer_mode_changed`).
@@ -385,6 +391,16 @@ unsafe fn center_on_target(hwnd: HWND) {
 /// fullscreen) on the PC tab's Monitor; `force` applies it again when it is already in effect
 /// (the monitor, resolution or refresh rate changed).
 unsafe fn apply_mode(hwnd: HWND, mode: u32, force: bool) {
+    // (`DS_WINDOW_STAY=1`, beside `DS_WINDOW_BEHIND=1` on a shared desktop: windowed whatever
+    // the PC settings or a key ask. A behind run took the settings' exclusive fullscreen,
+    // applied after the window opened, and set the user's display's mode, 2026-11-28.)
+    let mode = if mode != 0 && stay_windowed() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::info!("window: kept windowed (DS_WINDOW_STAY=1): mode {mode} asked"));
+        0
+    } else {
+        mode
+    };
     let was = WINDOW_MODE.load(Ordering::Relaxed);
     if mode == was && !force {
         return;
@@ -923,6 +939,26 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
                 SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             } else {
                 ShowWindow(hwnd, SW_SHOW);
+            }
+            // (`DS_WINDOW_MIN_TEST=<ms>`, a test: the window minimized from the start without
+            // activation and given back after <ms>, behind the others with `DS_WINDOW_BEHIND=1`,
+            // as a player's Alt+Tab in exclusive fullscreen leaves it in the boot.)
+            if let Some(ms) = std::env::var("DS_WINDOW_MIN_TEST").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                crate::info!("window: minimized for the test (DS_WINDOW_MIN_TEST), given back after {ms} ms");
+                let h = hwnd as isize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    let hwnd = h as HWND;
+                    // SAFETY: the game's window, alive for the process's life.
+                    unsafe {
+                        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                        if BEHIND.load(Ordering::Relaxed) {
+                            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        }
+                    }
+                    crate::info!("window: given back after the test's minimize (DS_WINDOW_MIN_TEST)");
+                });
             }
             // No screen saver or display sleep while the game runs (a controller alone moves
             // no mouse and presses no key Windows sees).

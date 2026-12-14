@@ -19,6 +19,10 @@ use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// VK_KHR_external_memory_win32 is enabled on the device: memory another
+/// device on this GPU exported can be imported (`native_rt::present`).
+pub static EXT_MEM_WIN32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Ctx {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -608,6 +612,12 @@ fn init_inner() -> Result<(), String> {
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+        // The native renderer's pictures imported from its device on the same GPU
+        // (`native_rt::present`, `DS_NATIVE_PRESENT=1`).
+        if cfg!(windows) && dev_has(ash::khr::external_memory_win32::NAME) {
+            dexts.push(ash::khr::external_memory_win32::NAME.as_ptr());
+            EXT_MEM_WIN32.store(true, Ordering::Relaxed);
+        }
         let has_fse = cfg!(windows) && surface_caps2 && dev_has(ash::ext::full_screen_exclusive::NAME) && std::env::var("DS_NO_FSE").is_err();
         if has_fse {
             dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
@@ -1406,7 +1416,8 @@ impl Ctx {
         let props = p2.memory_properties;
         let i = (0..props.memory_heap_count as usize).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
         drop(p2);
-        Some((budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))))
+        let used = budget.heap_usage[i].saturating_sub(sim_system_bytes()).saturating_sub(IMPORTED_TWICE.load(std::sync::atomic::Ordering::Relaxed));
+        Some((used, budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))))
     }
 
     /// This process's usage of the largest heap that is not device-local (imported guest memory
@@ -1539,8 +1550,35 @@ impl Ctx {
     }
 }
 
-/// `DS_IMPORT_LOG=1` (diagnosis): a memory allocation logged with its time, to line the
-/// driver's submission stalls up with the allocations beside them.
+/// Video memory one of this process's devices imported from the other (the native line's executor
+/// over main's image memory), bytes, set by the executor: the driver counts it in the process's
+/// use of the device-local heap once for each device, so `device_budget` takes it out once. At the
+/// level load ~5 GB of main's textures were counted twice: the process at 20-24.5 of the 4090's
+/// 23.4 GB budget by the driver's count, ~15.5 GB in fact (the census of every allocation: the
+/// count was what both devices allocated, the imports again, and ~0.9 GB of the rest in seven
+/// readings from 6.6 to 20.4 GB, run -030016), and no allocation failed at "25.7 of 23.2 GB".
+/// Both pressure checks read that count: the executor's (over 90%: its images unused for 30 flips
+/// given back and made again, ~8% slower at the level load in about half the boots) and main's
+/// eviction (textures evicted, new ones placed in system memory). NATIVE-FINDINGS 2026-12-03.
+pub static IMPORTED_TWICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Main's device allocations so far by kind (`note_alloc`): bytes and count, frees not counted (an
+/// upper bound on what each kind holds), for the native line's memory line (`alloc_census`).
+static ALLOC_SO_FAR: parking_lot::Mutex<Vec<(String, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// `ALLOC_SO_FAR` as "kind MiB (count)".
+pub fn alloc_census() -> String {
+    let kinds = ALLOC_SO_FAR.lock().iter().map(|(k, b, n)| format!("{k} {} MiB ({n})", b >> 20)).collect::<Vec<_>>().join(", ");
+    let mut sites = ALLOC_SITES.lock().clone();
+    sites.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let top = sites.iter().take(10).map(|(l, b, n)| format!("{}:{} {} MiB ({n})", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line(), b >> 20)).collect::<Vec<_>>().join(", ");
+    format!("{kinds}; by call site: {top}")
+}
+
+/// Main's device allocations so far by the call site outside the allocators (`note_alloc`'s
+/// caller through `#[track_caller]`): bytes and count, frees not counted.
+static ALLOC_SITES: parking_lot::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
 /// Device memory the port allocated, by what it is for (`track_mem`; freed through
 /// `FreeTracked::free_tracked`): the census of video memory by owner (`mem_owners_line`). The
 /// device-local heap's usage beyond it is the driver's and the libraries' own (pipelines' code,
@@ -1620,7 +1658,31 @@ pub fn mem_owners_line() -> String {
     )
 }
 
+/// `DS_IMPORT_LOG=1` (diagnosis): a memory allocation logged with its time, to line the
+/// driver's submission stalls up with the allocations beside them.
+#[track_caller]
 pub fn note_alloc(what: &str, size: u64, t0: std::time::Instant) {
+    {
+        let at = std::panic::Location::caller();
+        let mut g = ALLOC_SITES.lock();
+        match g.iter_mut().find(|e| std::ptr::eq(e.0, at)) {
+            Some(e) => {
+                e.1 += size;
+                e.2 += 1;
+            }
+            None => g.push((at, size, 1)),
+        }
+    }
+    {
+        let mut g = ALLOC_SO_FAR.lock();
+        match g.iter_mut().find(|e| e.0 == what) {
+            Some(e) => {
+                e.1 += size;
+                e.2 += 1;
+            }
+            None => g.push((what.to_string(), size, 1)),
+        }
+    }
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *LOG.get_or_init(|| std::env::var("DS_IMPORT_LOG").ok().as_deref() == Some("1")) {
         crate::info!("gpu: allocated {what} ({} KiB) in {} us", size >> 10, t0.elapsed().as_micros());
@@ -2257,6 +2319,11 @@ impl Ctx {
     /// mirror, which has none on NVIDIA, kept images from it so for 250 ms at each failure). The
     /// caller counts what it placed (`SYSTEM_STATS`).
     pub fn system_alloc(&self, bits: u32, size: u64, addressed: bool) -> Option<(vk::DeviceMemory, u32)> {
+        self.system_alloc_ex(bits, size, addressed, false)
+    }
+
+    /// `system_alloc`, with `export`: exported to the native line's executor (`slab::exporting`).
+    pub fn system_alloc_ex(&self, bits: u32, size: u64, addressed: bool, export: bool) -> Option<(vk::DeviceMemory, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         let ty = self.system_type(bits)?;
         if system_refusing(size) {
@@ -2283,8 +2350,10 @@ impl Ctx {
             return None;
         }
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut ex = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         let ai = if addressed && self.device_addresses { ai.push_next(&mut fl) } else { ai };
+        let ai = if export { ai.push_next(&mut ex) } else { ai };
         let t0 = std::time::Instant::now();
         let r = unsafe { self.device.allocate_memory(&ai, None) };
         note_alloc("system memory for want of video memory", size, t0);
@@ -2388,8 +2457,12 @@ impl Ctx {
             }
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
+            let t0 = std::time::Instant::now();
             let mem = match self.device.allocate_memory(&ai, None) {
-                Ok(m) => m,
+                Ok(m) => {
+                    note_alloc("addressed buffer memory", req.size, t0);
+                    m
+                }
                 Err(e) => {
                     self.note_alloc_fail(ty, req.size);
                     self.device.destroy_buffer(buf, None);

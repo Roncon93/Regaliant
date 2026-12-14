@@ -1,12 +1,21 @@
 //! The development control channel (`--control <file>` on Windows and Linux, and the Linux RPC
 //! server's commands, `control::rpc`): one text line a command, run on the supervising thread.
 
-use crate::{audio, camhook, cullread, dispmode, displayclock, engine, exception, gamestep, gpu, hle, input, log, mem, pcsettings, thread, uistate};
+use crate::{audio, camhook, jitter, native_rt, cullread, dispmode, displayclock, engine, exception, gamestep, gpu, hle, input, log, mem, pcsettings, thread, uistate};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 pub mod rpc;
+
+/// The control commands that act on main's renderer alone (`poll_control`): refused while native
+/// runs on its own.
+const MAIN_RENDERER_COMMANDS: &[&str] = &[
+    "armbehind", "atlasprobe", "atprobe", "c4", "c4arm", "c5", "capture", "clearimg", "csdump", "devicelost", "dump", "emucheck",
+    "eqbias", "fillimg", "framewatch", "imgpng", "imgprobe", "imgstat", "itemcensus", "metadrop", "metamap", "passmap", "probe",
+    "ptaudit", "replay", "reupload", "skipcs", "skiprw", "skipvs", "taadump", "texcheck", "timeline", "tiny", "upjitter",
+    "upscaler", "watchwrites", "wbb", "wbs", "wshot",
+];
 
 /// Development control channel (`--control <file>`): executes complete lines
 /// appended to the file since the last poll.
@@ -101,6 +110,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
     let mut parts = line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     {
+        // (Native on its own, `native_rt::own`: main's renderer is not started, so its diagnosis
+        // commands have nothing to act on, and some would ask for its device.)
+        if native_rt::own() && MAIN_RENDERER_COMMANDS.contains(&cmd) {
+            warn!("control: {cmd}: main's renderer is not running (native runs on its own; DS_NATIVE_MAIN_TEX=1 starts it)");
+            return Ok(());
+        }
         let result = match cmd {
             "press" => {
                 let names = parts.next().unwrap_or("");
@@ -252,12 +267,21 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
             }
             "burst" => {
                 let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30).clamp(1, 600);
+                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);
                 let rest: Vec<&str> = parts.collect();
-                let half = rest.contains(&"half");
-                let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
-                let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
-                *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                // (The native renderer on its own: every frame its presenter shows, small, from
+                // what reaches the window; `burst <name> <count> [width]`, 640 pixels wide by
+                // default, up to 3600 frames.)
+                if native_rt::own() {
+                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(640);
+                    native_rt::present::request_burst(name, count.clamp(1, 3600), width);
+                } else {
+                    let count = count.clamp(1, 600);
+                    let half = rest.contains(&"half");
+                    let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+                    let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
+                    *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                }
                 Ok(())
             }
             "dump" => {
@@ -423,6 +447,161 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                         Ok(())
                     }
                     None => Err("usage: find32 <hex u32> | <hex lo>-<hex hi>".into()),
+                }
+            }
+            "native" => {
+                // Diagnosis (the native line's every-frame executor): `native sync <k>`: a sync at
+                // the next flip, then a drift check k flips after it (the executor's own frames
+                // from main's state, compared with main's).
+                match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    (Some("sync"), k) => {
+                        native_rt::exec::request_sync(k.unwrap_or(10));
+                        Ok(())
+                    }
+                    // (`native drift`: a drift check at the next flip, no sync before it.)
+                    (Some("drift"), _) => {
+                        native_rt::exec::request_drift();
+                        Ok(())
+                    }
+                    // (`native set <name> 0|1`: a switch an A/B test flips while the game runs.)
+                    (Some("set"), _) => {
+                        let mut it = line.split_whitespace().skip(2);
+                        match (it.next(), it.next()) {
+                            // (`native set form <n>`: the translation's form n for the listed
+                            // programs, `AB_FORM`.)
+                            (Some("form"), Some(v)) => v.parse::<u8>().map_err(|_| "usage: native set form <n>".to_string()).and_then(native_rt::exec::set_form),
+                            (Some(n), Some(v)) => v.parse::<u8>().map_err(|_| format!("usage: native set {n} <0-255>")).and_then(|v| native_rt::exec::set_switch(n, v)),
+                            _ => Err("usage: native set <name> <value> (0|1 for most), native set form <n>".into()),
+                        }
+                    }
+                    // (`native timeline [flips]`: the submit timeline, `DS_NATIVE_SUBMIT_TIMELINE`, from
+                    // the next flip.)
+                    (Some("timeline"), k) => {
+                        native_rt::shadow::request_timeline(k.unwrap_or(3));
+                        Ok(())
+                    }
+                    // (`native fliplog`: the flip log, `DS_NATIVE_EXEC_FLIPLOG`, from the next flip.)
+                    (Some("fliplog"), _) => {
+                        native_rt::exec::request_fliplog();
+                        Ok(())
+                    }
+                    // (`native wsprobe`: the working set emptied once and its regrowth logged, the
+                    // game's hot set by time scale, diagnosis.)
+                    (Some("wsprobe"), _) => {
+                        native_rt::exec::ws_probe();
+                        Ok(())
+                    }
+                    // (`native gpuprofile`: the executor's next flip but one timed on the GPU, command
+                    // by command, `DS_NATIVE_EXEC_GPU_PROFILE`.)
+                    (Some("gpuprofile"), _) => {
+                        native_rt::exec::request_gpu_profile();
+                        Ok(())
+                    }
+                    // (`native counts`: the execution counts of the programs `DS_NATIVE_COUNT_PROGS`
+                    // names, taken at the executor's next flip into the run folder, diagnosis.)
+                    (Some("counts"), _) => {
+                        native_rt::exec::request_counts();
+                        Ok(())
+                    }
+                    // (`native dumpframe`: the next frame's images the executor wrote, dumped.)
+                    (Some("dumpframe"), _) => {
+                        native_rt::exec::request_frame_dump();
+                        Ok(())
+                    }
+                    // (`native texaudit [fix]`: every native texture's bytes against guest memory's,
+                    // the stale ones logged (with fix, copied in), diagnosis: `tex::request_audit`.)
+                    (Some("texaudit"), _) => {
+                        native_rt::tex::request_audit(line.split_whitespace().nth(2) == Some("fix"));
+                        Ok(())
+                    }
+                    // (`native syncups`: alone mode's uploads after the GPU's effects, diagnosis.)
+                    (Some("syncups"), _) => {
+                        native_rt::exec::request_sync_ups();
+                        Ok(())
+                    }
+                    // (`native coherent`: alone mode's full coherence model from now on, diagnosis.)
+                    (Some("coherent"), _) => {
+                        native_rt::exec::request_coherent();
+                        Ok(())
+                    }
+                    // (`native watchfrom`: the traces and the NaN watch from the next flip.)
+                    (Some("watchfrom"), _) => {
+                        native_rt::exec::request_watch_from();
+                        Ok(())
+                    }
+                    // (`native cmpmirror <hex address> <hex length>`: guest memory there against
+                    // the executor's mirror at its next flip, diagnosis.)
+                    (Some("cmpmirror"), _) => {
+                        let mut w = line.split_whitespace().skip(2).map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                        match (w.next().flatten(), w.next().flatten()) {
+                            (Some(a), Some(n)) if n > 0 => {
+                                native_rt::exec::request_cmp_mirror(a, n);
+                                Ok(())
+                            }
+                            _ => Err("usage: native cmpmirror <hex address> <hex length>".into()),
+                        }
+                    }
+                    // (`native cmpprog <hex hash> [n]`: that program's buffers against guest
+                    // memory before its next dispatch, or its next n, diagnosis.)
+                    (Some("cmpprog"), _) => match line.split_whitespace().nth(2).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                        Some(h) if h != 0 => {
+                            let n = line.split_whitespace().nth(3).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            native_rt::exec::request_cmp_prog(h, n);
+                            Ok(())
+                        }
+                        _ => Err("usage: native cmpprog <hex hash> [n]".into()),
+                    },
+                    // (`native cmplog`: the compare log armed again from the next flip, each
+                    // program and resource logged once more, diagnosis.)
+                    (Some("cmplog"), _) => {
+                        native_rt::exec::request_cmp_log();
+                        Ok(())
+                    }
+                    // (`native stalescan`: for the next title flips, each image a command reads
+                    // checked against a later GPU write to another image at its base, diagnosis.)
+                    (Some("stalescan"), _) => {
+                        native_rt::exec::request_stale_scan();
+                        Ok(())
+                    }
+                    // (`native replay <hex hash>+...`: each program's next dispatch checked whole
+                    // against the interpreter on the GPU's data, diagnosis.)
+                    (Some("replay"), _) => {
+                        let hashes: Vec<u64> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).filter(|&h| h != 0).collect();
+                        if hashes.is_empty() {
+                            Err("usage: native replay <hex hash>+...".into())
+                        } else {
+                            native_rt::exec::request_replay(&hashes);
+                            Ok(())
+                        }
+                    }
+                    // (`native clearimage <hex base>+...`: the executor's images there cleared at its
+                    // next flip, diagnosis.)
+                    (Some("clearimage"), _) => {
+                        // (An item `<w>x<h>x<layers>` names the images of that size instead of a
+                        // base: one whose base moves from boot to boot.)
+                        let items: Vec<&str> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).map(str::trim).filter(|a| !a.is_empty()).collect();
+                        let sizes: Vec<(u32, u32, u32)> = items.iter().filter_map(|a| {
+                            let v: Vec<u32> = a.split('x').filter_map(|d| d.parse().ok()).collect();
+                            (v.len() == 3).then(|| (v[0], v[1], v[2]))
+                        }).collect();
+                        let bases: Vec<u64> = items.iter().filter(|a| !a.contains('x') || a.starts_with("0x")).filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+                        if bases.is_empty() && sizes.is_empty() {
+                            Err("usage: native clearimage <hex base>|<w>x<h>x<layers>+...".into())
+                        } else {
+                            native_rt::exec::request_clear_images(bases);
+                            native_rt::exec::request_clear_sizes(sizes);
+                            Ok(())
+                        }
+                    }
+                    // (`native tracetarget <hex base>`: what touches that surface, from the next flip.)
+                    (Some("tracetarget"), _) => match line.split_whitespace().nth(2).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                        Some(b) => {
+                            native_rt::exec::request_trace_target(b);
+                            Ok(())
+                        }
+                        None => Err("usage: native tracetarget <hex base>".into()),
+                    },
+                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base> | native clearimage <hex base>|<w>x<h>x<layers>+... | native cmpprog <hex hash> | native replay <hex hash>+...".into()),
                 }
             }
             "stick" => {
@@ -620,12 +799,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "skipvs" => {
-                // Diagnosis: `skipvs <hex vertex shader address>` toggles
+                // Diagnosis: `skipvs <hex vertex or pixel shader address>` toggles
                 // skipping the draws that use it.
                 match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
                     Some(a) => {
                         let on = gpu::exec::toggle_skip_vs(a);
-                        info!("control: draws with vertex shader {a:#x} {}", if on { "skipped" } else { "drawn again" });
+                        info!("control: draws with vertex or pixel shader {a:#x} {}", if on { "skipped" } else { "drawn again" });
                         Ok(())
                     }
                     None => Err("usage: skipvs <hex address>".into()),
@@ -974,6 +1153,13 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 crate::gpu::upscale::framegen::set_test_choice(n);
                 Ok(())
             }
+            "jitterpairs" => {
+                // `jitterpairs <n>`: the title's next n submits logged with the camera views
+                // made since the one before (diagnosis: which view's jitter a frame has).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(16);
+                jitter::pairlog(n);
+                Ok(())
+            }
             "viewdump" => {
                 // `viewdump <n>`: the main camera's view object for the next n title frames,
                 // written to the run folder (diagnosis: frame generation's camera constants).
@@ -1143,15 +1329,25 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 }
             }
             "imgstat" => {
-                // Diagnosis: `imgstat <hex address>` logs value statistics of
-                // the cached images at that guest address.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        let lines = gpu::images::with(|im| im.stats_at(a));
-                        info!("control: imgstat {a:#x}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
+                // Diagnosis: `imgstat <hex address>|<w>x<h>x<layers>` logs value statistics of
+                // the cached images at that guest address or of those dimensions
+                // (DS_IMGSTAT_DUMP=1: their texels into the run's folder as well).
+                let arg = parts.next().unwrap_or("");
+                let bases = match dims_arg(arg) {
+                    Some((w, h, l)) => gpu::images::with(|im| im.bases_with_dims(w, h, l)),
+                    None => u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok().into_iter().collect(),
+                };
+                match (!bases.is_empty()).then_some(bases) {
+                    Some(bases) => {
+                        for a in bases {
+                            let lines = gpu::images::with(|im| im.stats_at(a));
+                            info!("control: imgstat {a:#x}: {} image(s)
+    {}", lines.len(), lines.join("
+    "));
+                        }
                         Ok(())
                     }
-                    None => Err("usage: imgstat <hex address>".into()),
+                    None => Err("usage: imgstat <hex address>|<w>x<h>x<layers> (no image)".into()),
                 }
             }
             "tune" => {
@@ -1203,15 +1399,23 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 Ok(())
             }
             "clearimg" => {
-                // Diagnosis: `clearimg <hex address>` zero-fills the cached
-                // images at that guest address.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        let n = gpu::images::with(|im| im.clear_at(a));
-                        info!("control: cleared {n} image(s) at {a:#x}");
-                        Ok(())
+                // Diagnosis: `clearimg <hex address>|<w>x<h>x<layers>` zero-fills the cached
+                // images at that guest address or of those dimensions.
+                let arg = parts.next().unwrap_or("");
+                if let Some((w, h, l)) = dims_arg(arg) {
+                    let bases = gpu::images::with(|im| im.bases_with_dims(w, h, l));
+                    let n: usize = bases.iter().map(|&a| gpu::images::with(|im| im.clear_at(a))).sum();
+                    info!("control: cleared {n} image(s) of {w}x{h}x{l} at {bases:x?}");
+                    Ok(())
+                } else {
+                    match u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok() {
+                        Some(a) => {
+                            let n = gpu::images::with(|im| im.clear_at(a));
+                            info!("control: cleared {n} image(s) at {a:#x}");
+                            Ok(())
+                        }
+                        None => Err("usage: clearimg <hex address>|<w>x<h>x<layers>".into()),
                     }
-                    None => Err("usage: clearimg <hex address>".into()),
                 }
             }
             "vmas" => {
@@ -1446,4 +1650,10 @@ pub fn thread_summary_ex(with_stacks: bool) -> String {
     s.push_str(&hle::libs::ajm::status());
     s.push_str(&hle::iostat::status());
     s
+}
+
+/// `<w>x<h>x<layers>` (control commands naming an image by its dimensions).
+fn dims_arg(a: &str) -> Option<(u32, u32, u32)> {
+    let v: Vec<u32> = a.split('x').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    (v.len() == 3).then(|| (v[0], v[1], v[2]))
 }

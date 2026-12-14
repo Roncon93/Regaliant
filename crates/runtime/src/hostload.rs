@@ -52,6 +52,16 @@ pub fn latest() -> Option<Latest> {
 /// Other processes' dedicated video memory at the last sample, bytes
 /// (u64::MAX before the first).
 static OTHERS_VRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+/// This process's dedicated video memory as Windows counts it at the last sample, bytes (u64::MAX
+/// before the first): what Windows budgets the process by (the native line's memory line puts it
+/// beside Vulkan's heap usage).
+static OURS_VRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// `OURS_VRAM`, None before the first sample.
+pub fn ours_vram() -> Option<u64> {
+    let v = OURS_VRAM.load(std::sync::atomic::Ordering::Relaxed);
+    (v != u64::MAX).then_some(v)
+}
 
 /// The card in use as the GPU counters name it (`luid_0x<high>_0x<low>`, upper-case hex), set
 /// when the device is chosen (`gpu::vk`). Video memory is counted on that card only: a PC with
@@ -296,6 +306,7 @@ fn sampler() {
                 }
             }
             OTHERS_VRAM.store(vram_other as u64, std::sync::atomic::Ordering::Relaxed);
+            OURS_VRAM.store(vram_ours as u64, std::sync::atomic::Ordering::Relaxed);
             // (Each time others' dedicated memory passes another 4 GiB: who holds it. A player's
             // 12 GB card had others at 11.7 GB, so the image cache kept to half its budget,
             // without the log naming them: issue #5, 2026-11-24.)

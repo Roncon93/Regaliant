@@ -4322,6 +4322,16 @@ fn note_writeback(page: u64, seq: u64, masks: &[u32]) {
     e.push_back((t, seq, n, first));
 }
 
+/// Whether GPU work's dwords were written back into the page holding `addr` within the last `ms`
+/// milliseconds: a page the GPU still writes, its data the GPU's (read by the native line's
+/// executor, `native_rt::exec::own_same`); true when the log is busy.
+pub fn written_back_within(addr: u64, ms: u64) -> bool {
+    let Some(g) = WB_LOG.try_lock() else { return true };
+    let Some(m) = g.as_ref() else { return false };
+    let now = crate::log::elapsed_ms() as u64;
+    m.get(&(addr & !(PAGE - 1))).and_then(|e| e.back()).is_some_and(|e| now.saturating_sub(e.0) <= ms)
+}
+
 /// The write-backs into the page holding `addr` (fault reports).
 pub fn writeback_history(addr: u64) -> Option<String> {
     let g = WB_LOG.try_lock()?;

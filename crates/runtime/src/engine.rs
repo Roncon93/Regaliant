@@ -86,6 +86,13 @@ pub fn owner(addr: u64) -> u8 {
     unsafe { std::ptr::read_volatile((t + i) as *const u8) }
 }
 
+/// As `owner`, only once the table is known (no lookup of it: the crash report's, which takes
+/// no locks).
+pub fn owner_known(addr: u64) -> Option<u8> {
+    let (i, t) = (addr >> 20, TABLE.load(Ordering::Relaxed));
+    (t != 0 && i < MIB_ENTRIES).then(|| unsafe { std::ptr::read_volatile((t + i) as *const u8) })
+}
+
 /// The census of front end 2's events by owning allocator
 /// (`DS_ENGINE_CENSUS=1`): ranges bound for GPU writes (`Exec::note_write`),
 /// pages uploaded into the mirror (`fe2::upload_census`), in bytes; command
@@ -385,6 +392,11 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
         return;
     }
     crate::gpu::images::stream_chunk_done(base + off, size as u64);
+    // (The native renderer's alone mode: the texture at `base` asked of main's cache at the next
+    // flip, `native_rt::images::note_streamed`; the chunk's write-watch marks taken ahead,
+    // `native_rt::tex::pre_take`.)
+    crate::native_rt::images::note_streamed(base);
+    crate::native_rt::tex::pre_take(base + off, size as u64);
 }
 
 /// A NUL-terminated printable string of guest memory (at most 120 bytes).
@@ -1005,6 +1017,11 @@ fn recs_rebuild() {
     v.sort_unstable();
     REC_STATS[1].fetch_add(1, Ordering::Relaxed);
     *RECS.write() = (Some(std::time::Instant::now()), v);
+}
+
+/// The record lookups so far: [found and still linked, rebuilds, misses] (`REC_STATS`).
+pub fn record_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| REC_STATS[i].load(Ordering::Relaxed))
 }
 
 /// Whether record `rec` still describes [start, end) and is linked in its
@@ -1664,8 +1681,56 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     let records = w2 & 0xFFFF_FFFF;
     let total = stride.max(1) * records;
     let n = if off < total { size.min(total - off) } else { 0 };
+    // (The native renderer's alone mode, `DS_NATIVE_ALONE=1`, the hook installed for it too: the
+    // read waits until the executor's work that wrote the source is done and written back, as the
+    // console's GPU has done it by then.)
+    if crate::native_rt::exec::alone() {
+        if n > 0 {
+            let _ = crate::native_rt::exec::alone_wait_writes(&[(base + off, n)], std::time::Duration::from_secs(1));
+        }
+        if !rb_census_on() {
+            return;
+        }
+    }
     let caller = rd64(rsp).unwrap_or(0);
     let owner = owner(base + off);
+    // (The native line's diagnosis, `DS_RB_VALUES=<n>` with the census: small readbacks (64 bytes
+    // or less) with the words the CPU is about to copy, every n-th of each caller, 600 lines in
+    // all: GPU results the title decides by.)
+    {
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static CALLS: parking_lot::Mutex<Option<std::collections::HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
+        static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let every = *EVERY.get_or_init(|| std::env::var("DS_RB_VALUES").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if every > 0 && n > 0 && n <= 64 && LINES.load(Ordering::Relaxed) < 600 {
+            let k = {
+                let mut g = CALLS.lock();
+                let c = g.get_or_insert_with(Default::default).entry(caller).or_insert(0);
+                *c += 1;
+                *c
+            };
+            if k % every == 1 || every == 1 {
+                let words: Vec<String> = (0..n / 4).filter_map(|i| rd64(base + off + 4 * i).map(|v| format!("{:08x}", v as u32))).collect();
+                LINES.fetch_add(1, Ordering::Relaxed);
+                crate::info!("engine readback values: {:#x}+{:#x} by caller {caller:#x} (call {k}) at flip {}: {}", base + off, n, crate::gpu::FRAMES.load(Ordering::Relaxed), words.join(" "));
+            }
+        }
+    }
+    // (The native line's diagnosis, `DS_RB_LOG=<n>` with the census: the first n readbacks by
+    // address, what the CPU reads of the GPU's results and from where.)
+    {
+        // (Each source once: its MiB and the caller.)
+        static LOG_N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64)>>> = parking_lot::Mutex::new(None);
+        let max = *LOG_N.get_or_init(|| std::env::var("DS_RB_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if max > 0 {
+            let mut seen = SEEN.lock();
+            let set = seen.get_or_insert_with(Default::default);
+            if (set.len() as u64) < max && set.insert(((base + off) >> 20, caller)) {
+                crate::info!("engine readback: {:#x}+{:#x} (stride {stride}, {records} records) by caller {caller:#x}, owner {owner} (source {})", base + off, n, set.len());
+            }
+        }
+    }
     let mut g = RB_CENSUS.lock();
     let e = g.get_or_insert_with(std::collections::HashMap::new).entry((caller, owner)).or_insert([0; 2]);
     e[0] += 1;

@@ -936,9 +936,96 @@ pub unsafe fn GetProcessMemoryInfo(
     }
     1
 }
+// --- Calls the native renderer (upstream 0.2.0) makes for Windows-only diagnostics: working-set
+// queries and caps, the working-set fault watch, module names. Each reports failure, as Windows
+// does when it refuses, and the callers then skip their diagnosis.
+pub type HMODULE = *mut c_void;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILETIME {
+    pub dwLowDateTime: u32,
+    pub dwHighDateTime: u32,
+}
+pub const STILL_ACTIVE: i32 = 259;
+pub const THREAD_QUERY_INFORMATION: u32 = 0x40;
+pub const THREAD_SET_INFORMATION: u32 = 0x20;
+pub const QUOTA_LIMITS_HARDWS_MIN_DISABLE: u32 = 2;
+pub const QUOTA_LIMITS_HARDWS_MAX_ENABLE: u32 = 4;
+pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 2;
+pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
+/// Ends this process at once with `code` (the process is the only one these callers end).
+pub unsafe fn TerminateProcess(_h: HANDLE, code: u32) -> i32 {
+    unsafe { libc::_exit(code as i32) }
+}
+pub unsafe fn GetProcessTimes(_h: HANDLE, _c: *mut FILETIME, _e: *mut FILETIME, _k: *mut FILETIME, _u: *mut FILETIME) -> i32 {
+    0
+}
+pub unsafe fn SetProcessWorkingSetSizeEx(_h: HANDLE, _min: usize, _max: usize, _flags: u32) -> i32 {
+    0
+}
+pub unsafe fn K32QueryWorkingSet(_h: HANDLE, _buf: *mut c_void, _len: u32) -> i32 {
+    0
+}
+pub unsafe fn K32EmptyWorkingSet(_h: HANDLE) -> i32 {
+    0
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union PSAPI_WORKING_SET_EX_BLOCK {
+    pub Flags: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PSAPI_WORKING_SET_EX_INFORMATION {
+    pub VirtualAddress: *mut c_void,
+    pub VirtualAttributes: PSAPI_WORKING_SET_EX_BLOCK,
+}
+pub unsafe fn QueryWorkingSetEx(_h: HANDLE, _buf: *mut c_void, _len: u32) -> i32 {
+    0
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PSAPI_WS_WATCH_INFORMATION {
+    pub FaultingPc: *mut c_void,
+    pub FaultingVa: *mut c_void,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PSAPI_WS_WATCH_INFORMATION_EX {
+    pub BasicInfo: PSAPI_WS_WATCH_INFORMATION,
+    pub FaultingThreadId: usize,
+    pub Flags: usize,
+}
+pub unsafe fn K32InitializeProcessForWsWatch(_h: HANDLE) -> i32 {
+    0
+}
+pub unsafe fn K32GetWsChangesEx(_h: HANDLE, _buf: *mut PSAPI_WS_WATCH_INFORMATION_EX, _len: *mut u32) -> i32 {
+    0
+}
+/// The whole process's CPU time as cycles at the timestamp counter's rate (Windows counts
+/// cycles; `threadcpu` divides by `tsc_hz` again).
+pub unsafe fn QueryProcessCycleTime(_h: HANDLE, cycles: *mut u64) -> i32 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    let ns = ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128;
+    unsafe { *cycles = (ns as f64 * crate::gpu::threadcpu::tsc_hz() / 1e9) as u64 };
+    1
+}
+pub unsafe fn GetSystemDirectoryW(_buf: *mut u16, _len: u32) -> u32 {
+    0
+}
+pub unsafe fn GetModuleHandleExW(_flags: u32, _name: *const u16, _out: *mut HMODULE) -> i32 {
+    0
+}
+pub unsafe fn GetModuleFileNameW(_h: HMODULE, _buf: *mut u16, _len: u32) -> u32 {
+    0
+}
+
 pub mod Win32 {
     pub mod Foundation {
-        pub use super::super::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+        pub use super::super::{CloseHandle, GetLastError, FILETIME, HANDLE, HMODULE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
     }
     pub mod Storage {
         pub mod FileSystem {
@@ -960,17 +1047,22 @@ pub mod Win32 {
         }
         pub mod SystemInformation {
             pub use super::super::super::{
-                GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+                GetLogicalProcessorInformationEx, GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
                 RelationCache, RelationProcessorCore,
             };
         }
         pub mod ProcessStatus {
             pub use super::super::super::{
-                GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+                GetProcessMemoryInfo, K32EmptyWorkingSet, K32GetWsChangesEx, K32InitializeProcessForWsWatch, K32QueryWorkingSet,
+                PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_EX_INFORMATION, PSAPI_WS_WATCH_INFORMATION_EX,
+                QueryWorkingSetEx,
             };
         }
+        pub mod LibraryLoader {
+            pub use super::super::super::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+        }
         pub mod WindowsProgramming {
-            pub use super::super::super::QueryThreadCycleTime;
+            pub use super::super::super::{QueryProcessCycleTime, QueryThreadCycleTime};
         }
         pub mod Diagnostics {
             pub mod Debug {

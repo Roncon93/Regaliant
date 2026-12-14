@@ -448,7 +448,7 @@ fn cost_firsts(costs: &[f32], main_n: usize, n: usize, m: usize, min: usize) -> 
 
 /// The context registers' clear-state values: zero, except the registers
 /// with a non-zero Agc register default (see `Cp::clear_context`).
-fn context_defaults() -> &'static [(u32, u32)] {
+pub(crate) fn context_defaults() -> &'static [(u32, u32)] {
     static DEFAULTS: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
     DEFAULTS.get_or_init(|| {
         let mut v = Vec::new();
@@ -1143,6 +1143,70 @@ fn addr64(lo: u32, hi: u32) -> u64 {
     lo as u64 | ((hi as u64 & 0xFFFF_FFFF) << 32)
 }
 
+/// The native line's alone mode (`native_rt::exec::alone`): its executor's command processor
+/// effects in guest memory, made as this command processor makes them (`wr32`, `cpu_timestamp`).
+pub fn native_guest_write(a: u64, data: &[u32]) {
+    if !native_writable(a, 4 * data.len() as u64) {
+        return;
+    }
+    // (With arming on, the range disarmed here first rather than faulting through the host.)
+    crate::native_rt::exec::own_store(a, 4 * data.len() as u64);
+    // (The caches' invalidation once for the slice, after its stores: a copy made meanwhile goes
+    // with it. It was once a dword before each store (`wr32`), ~27 million times in a boot's first
+    // 10 s; once a slice made no clear change to the gathers' 1-3.6 s, whose cause was their ring
+    // read uncached, NATIVE-FINDINGS.md 2026-12-04 morning.)
+    for (k, &v) in data.iter().enumerate() {
+        unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
+    }
+    // (Native running on its own: main's caches are not made; its own write tracking sees the
+    // stores through the write watch's marks, NATIVE-DESIGN.md 7o.)
+    if !crate::native_rt::own() {
+        super::precache::invalidate(a, 4 * data.len() as u64);
+    }
+    // (A job waiting on what landed may run now: a sleeping job worker looks.)
+    crate::jobidle::wake_label();
+}
+
+/// Main's caches over guest [a, a+len) invalidated after the native guest thread stored there
+/// itself (`wb_apply`: once a page, not once a run of dwords). Nothing with native on its own.
+pub fn native_guest_invalidate(a: u64, len: u64) {
+    if valid(a, len) && !crate::native_rt::own() {
+        super::precache::invalidate(a, len);
+    }
+}
+
+/// The native executor's stores into guest memory (its command processor effects, write-backs and
+/// gathers): only into mapped memory. Memory the title has unmapped by then, or never mapped for
+/// the CPU, is left alone and logged (the first 32): a 4-byte write-back at 0xf00000000, where no
+/// mapping was left, ended the process at a reload through the title (run 20261211-182906).
+pub fn native_writable(a: u64, len: u64) -> bool {
+    if !valid(a, len) {
+        return false;
+    }
+    if crate::mem::readable(a, len) {
+        return true;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 32 || n.is_power_of_two() {
+        crate::warn!("native exec: a store of the executor's into unmapped guest memory at {a:#x}+{len:#x} left out ({} so far)", n + 1);
+    }
+    false
+}
+
+pub fn native_timestamp(a: u64) {
+    // (Native on its own: the store alone, without main's front ends and caches.)
+    if crate::native_rt::own() {
+        if native_writable(a, 8) {
+            crate::native_rt::exec::own_store(a, 8);
+            unsafe { std::ptr::write_volatile(a as *mut u64, gpu_clock()) };
+            TS_CPU.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    cpu_timestamp(a)
+}
+
 /// Guest addresses the command processor may touch.
 pub(crate) fn valid(a: u64, len: u64) -> bool {
     a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
@@ -1259,6 +1323,13 @@ pub static MISSED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a CP write to `addr` made at or after `since` satisfies the
 /// comparison.
+/// Whether main's command processors' writes of a label met a wait since `since`, or its counter
+/// moved past an equality wait's value (`missed_write`, `counter_passed`): the native line's
+/// snapshots of what the work after a wait reads, taken late then instead of never.
+pub fn label_met_since(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, since: Instant) -> bool {
+    missed_write(addr, wide, func, mask, reference, since) || counter_passed(addr, wide, func, mask, reference, false)
+}
+
 fn missed_write(addr: u64, wide: bool, func: u32, mask: u64, reference: u64, since: Instant) -> bool {
     let g = LABEL_WRITES.lock();
     let Some(h) = g.as_ref().and_then(|m| m.get(&addr)) else { return false };
@@ -7971,7 +8042,9 @@ impl Cp {
                 let index = a(1) as i32;
                 let arg = addr64(a(3), a(4)) as i64;
                 let len = 4 * (n + 3);
-                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                // (The native line's comparison of pictures by flip: the walk's tag of it.)
+                let tag = crate::native_rt::compare::cp_flip(at);
+                let mut r = crate::hle::libs::videoout::reserve_flip(handle, index, arg, tag);
                 if r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) {
                     // (The open batch submitted first: the flips filling the queue commit once
                     // the batches holding them complete, and one may be this one: see below.)
@@ -7981,7 +8054,7 @@ impl Cp {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     while r == Err(crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() {
                         std::thread::sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg);
+                        r = crate::hle::libs::videoout::reserve_flip(handle, index, arg, tag);
                     }
                     set_state(&self.name, "running".into());
                 }
@@ -8014,12 +8087,13 @@ impl Cp {
                 let arg = addr64(a(3), a(4)) as i64;
                 // A full flip queue stalls the queue (as on hardware), which
                 // paces the title through its label waits.
-                let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+                let tag = crate::native_rt::compare::cp_flip(at);
+                let mut r = crate::hle::libs::videoout::submit_flip(handle, index, arg, tag);
                 if r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL {
                     set_state(&self.name, format!("flip of buffer {index}: waiting for a free flip slot"));
                     while r == crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL && !crate::gpu::shutting_down() {
                         std::thread::sleep(Duration::from_micros(500));
-                        r = crate::hle::libs::videoout::submit_flip(handle, index, arg);
+                        r = crate::hle::libs::videoout::submit_flip(handle, index, arg, tag);
                     }
                     set_state(&self.name, "running".into());
                 }

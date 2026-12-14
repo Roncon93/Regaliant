@@ -462,6 +462,44 @@ fn one_frame_movie(p: &std::path::Path) -> Option<Vec<u8>> {
     Some(d)
 }
 
+/// Game files the game opened that its folder lacks (issues #56 and #57: a copy missing files,
+/// 37 and 66 of them, crashed in the game's own code at its start and after the intro). A
+/// complete copy lacks none (462 runs of 2026-12-10 to 12). The crash message names them
+/// (`missing_game_files`), so the player learns the copy is incomplete. Each file counted once
+/// (the game opens a missing file again at every load), the first four kept in their order.
+static MISSING_GAME_FILES: Mutex<(std::collections::BTreeSet<String>, Vec<String>)> = Mutex::new((std::collections::BTreeSet::new(), Vec::new()));
+
+/// A file of the game's own folder the game opened and the folder lacks.
+pub(crate) fn note_missing_game_file(path: &str) {
+    if !(path.starts_with("/app0/") || path.starts_with("/hostapp/")) {
+        return;
+    }
+    let mut g = MISSING_GAME_FILES.lock();
+    if g.0.contains(path) {
+        return;
+    }
+    g.0.insert(path.to_string());
+    if g.1.len() < 4 {
+        g.1.push(path.to_string());
+    }
+    let first = g.0.len() == 1;
+    // (The log's lock not taken under this one: the crash message reads it.)
+    drop(g);
+    if first {
+        crate::warn!("game files: '{path}' is missing from the game folder: the copy looks incomplete (the crash message names such files)");
+    }
+}
+
+/// How many of the game's files were missing from its folder this session, and the first. None
+/// counted when the list stays held for 250 ms (the end's message and report ask it: a fault
+/// inside `note_missing_game_file` would wait for itself, the review of 2026-12-12).
+pub fn missing_game_files() -> (u64, Vec<String>) {
+    match MISSING_GAME_FILES.try_lock_for(std::time::Duration::from_millis(250)) {
+        Some(g) => (g.0.len() as u64, g.1.clone()),
+        None => (0, Vec::new()),
+    }
+}
+
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
     let Some(r) = resolve(path) else {
         crate::warn!("open '{path}': no mount");
@@ -520,6 +558,9 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         } else {
             crate::debug!("open '{path}': not found");
         }
+        if !r.writable {
+            note_missing_game_file(path);
+        }
         return sce(ENOENT);
     }
     let host = existing.unwrap_or_else(|| r.candidates[0].clone());
@@ -560,6 +601,7 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
         } else {
             crate::debug!("open '{path}': not found");
         }
+        note_missing_game_file(path);
         return sce(ENOENT);
     };
     if a.is_dir(n) {
@@ -587,7 +629,7 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
 }
 
 /// Reads an archive file into guest memory (`buf`), as the kernel would a host file: the
-/// decompression writes the title's pages, made writable first (`track::host_write`).
+/// decompression writes the title's pages, made writable first (`memhooks::host_write`).
 pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.0
+
+- The native renderer, made for PC graphics cards, now draws the game. The old renderer
+  translated the PS5's graphics commands one by one. The native renderer takes what the game
+  already knows about each frame and makes its shaders ahead from the game's own files.
+- The shader preparation reads the game's shader files instead of playing through the game. It
+  takes about 20 minutes once on a fast PC, longer on others, and runs again after a graphics
+  driver update.
+- DLSS, FSR and XeSS were rebuilt for the native renderer and checked frame by frame in every
+  mode at 1440p, Ultra Performance included.
+- Frame generation: DLSS Frame Generation on RTX 40 and RTX 50 cards, with 3x and 4x on RTX 50
+  (not tested yet), and FSR Frame Generation on other cards. The launcher downloads NVIDIA's
+  frame generation files with the DLSS file.
+- The performance overlay shows the frames frame generation adds beside the game's own.
+- Texture Detail in Graphics & Display. Automatic keeps full textures and picks smaller ones on
+  6 GB cards.
+- Fog, smoke and particles no longer flicker with an upscaler (issue #54).
+- Bright lights such as embers and sunlit windows no longer flash into large coloured glows for
+  a few frames.
+- When the game closes because files are missing from the game folder, it names them (issues
+  #56 and #57).
+- When Windows runs out of memory, the game says so instead of closing without a message
+  (issue #5).
+- When Windows does not let the launcher change its folder, it says so before downloading an
+  update or the DLSS file. Before, the update failed with error 5 after the whole download.
+
 ## 0.1.10
 
 - The US release (PPSA01342, version 1.07) is supported.

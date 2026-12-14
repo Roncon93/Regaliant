@@ -172,6 +172,8 @@ pub fn redact(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn write(level: Level, args: fmt::Arguments) {
+    // (A line's text may be kept (the tap): never in a slab, `recslab`.)
+    let _p = crate::recslab::Pause::new();
     let tag = match level {
         Level::Error => "E",
         Level::Warn => "W",

@@ -35,6 +35,9 @@ pub struct Config {
     pub compile_bench: Option<Vec<String>>,
     /// `--precompile-all [threads]` (`gpu::compbench::precompile_all`).
     pub precompile_all: Option<usize>,
+    /// `--native-prepare`: the native renderer's preparation from the game's shader library, no
+    /// game (`native_rt::libprep`).
+    pub native_prepare: bool,
     /// `--pb-check write|read` (`gpu::pcache::pb_check`: the launcher's check that the store's
     /// pipelines reach from one process to the next on this PC).
     pub pb_check: Option<String>,
@@ -97,41 +100,213 @@ fn report_huge_alloc(size: usize) {
     }
 }
 
+/// Memory set aside at the start for the end's message and log when the host heap runs out
+/// (`heap_refused`), given back first.
+static HEAP_RESERVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The end for want of host memory under way (`heap_refused`).
+static HEAP_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The player told why the game ends (`fatal_exit`'s message up).
+static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets `HEAP_RESERVE` aside: 32 MiB of commit, never touched.
+fn reserve_heap_room() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let p = unsafe { VirtualAlloc(std::ptr::null(), 32 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    HEAP_RESERVE.store(p as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host heap refused a request: Windows' commit limit reached (a player's log of
+/// 2026-12-11, issue #5, ended at a bare abort, 0xc0000409 and no message, after "error
+/// 1455"). Tried again for about 3 s while memory frees up, then the game ends with the memory
+/// message, as a refused commit of the game's own memory does (`mem::commit_retry`).
+#[cold]
+#[inline(never)]
+fn heap_refused(size: usize, again: impl Fn() -> *mut u8) -> *mut u8 {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    // (A huge request is a misread value, not want of memory: it fails as it would.)
+    if size > HUGE_ALLOC {
+        return std::ptr::null_mut();
+    }
+    // (The thread running the end: the room set aside given back, one more try, then the
+    // request fails, which aborts: waiting here would wait for itself, the game frozen with no
+    // message, the review of 2026-12-12.)
+    if ENDER.try_with(|e| e.get()).unwrap_or(false) {
+        release_heap_room();
+        return again();
+    }
+    // (The end under way: this thread waits for it, as `fatal_exit`'s later callers do.)
+    let wait = || -> ! {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    if ENDING.load(Relaxed) || HEAP_END.load(Relaxed) {
+        wait();
+    }
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        let p = again();
+        if !p.is_null() {
+            return p;
+        }
+    }
+    if HEAP_END.swap(true, SeqCst) {
+        wait();
+    }
+    // (This thread runs the end from here: a refused allocation of its own, the reason's below,
+    // fails at once instead of waiting for itself, the review of 2026-12-12. It may hold a lock
+    // the end needs, the log's: `fatal_exit`'s watchdog then tells the player and ends the game.)
+    let _ = ENDER.try_with(|e| e.set(true));
+    release_heap_room();
+    fatal_exit(EXIT_MEMORY, &format!("out of memory: the host heap refused {size} bytes for 3 s"))
+}
+
+thread_local! {
+    /// This thread runs the end (`fatal_exit`, `no_gpu_exit`): its refused allocations fail at
+    /// once (`heap_refused`).
+    static ENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives `HEAP_RESERVE` back to Windows (once): room for the end's own allocations.
+fn release_heap_room() {
+    let r = HEAP_RESERVE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if r != 0 {
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(r as _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+}
+
+/// The end begun on this thread (`fatal_exit`, `no_gpu_exit`): the room set aside given back,
+/// and a watchdog that tells the player and ends the game if the end has not told them within
+/// 15 s (a thread holding a lock the end needs, the log's, while it waits in `heap_refused`;
+/// stack walks or a log flush stuck under heavy paging). The message is made here, while the
+/// room is free.
+fn end_begun(code: u32, reason: &str) -> PreparedMessage {
+    let _ = ENDER.try_with(|e| e.set(true));
+    release_heap_room();
+    let text = fatal_text(code, reason);
+    // (The message prepared here, its text in UTF-16 and whether it is shown: the watchdog
+    // allocates nothing, and is an ender too, so that memory run out cannot hold it in
+    // `heap_refused` after it has claimed the telling, the review of 2026-12-12.)
+    let told = player_error_prepare(&text);
+    let mine = told.clone();
+    let _ = std::thread::Builder::new().name("end watchdog".into()).spawn(move || {
+        let _ = ENDER.try_with(|e| e.set(true));
+        std::thread::sleep(Duration::from_secs(15));
+        if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            player_error_show(&told);
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code) };
+        }
+    });
+    mine
+}
+
+/// Tells the player, unless another thread has (the watchdog: it ends the game once the player
+/// has read its message, so the end waits instead of closing that message under them).
+fn tell_once(m: &PreparedMessage) {
+    if TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    player_error_show(m);
+}
+
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        // (A records' worker writing a record: its blocks from its slab, `recslab`.)
+        if recslab::here() && recslab::fits(l.size(), l.align()) {
+            let p = recslab::alloc(l.size(), l.align());
+            if !p.is_null() {
+                if recslab::diag_on() {
+                    recslab::diag_alloc(p, l.size());
+                }
+                return p;
+            }
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
-        let p = unsafe { heap::HostAlloc.alloc(l) };
+        let mut p = unsafe { heap::HostAlloc.alloc(l) };
+        if p.is_null() {
+            p = heap_refused(l.size(), || unsafe { heap::HostAlloc.alloc(l) });
+        }
+        if !p.is_null() {
+            heapsites::count(p, l.size() as i64);
+        }
         if heapsites::tracked(l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if recslab::here() && recslab::fits(l.size(), l.align()) {
+            let p = recslab::alloc(l.size(), l.align());
+            if !p.is_null() {
+                unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+                if recslab::diag_on() {
+                    recslab::diag_alloc(p, l.size());
+                }
+                return p;
+            }
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
-        let p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        let mut p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        if p.is_null() {
+            p = heap_refused(l.size(), || unsafe { heap::HostAlloc.alloc_zeroed(l) });
+        }
+        if !p.is_null() {
+            heapsites::count(p, l.size() as i64);
+        }
         if heapsites::tracked(l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if recslab::owns(p) {
+            if recslab::diag_on() {
+                recslab::diag_free(p);
+            }
+            recslab::free(p);
+            return;
+        }
+        heapsites::count(p, -(l.size() as i64));
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
         }
         unsafe { heap::HostAlloc.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // (A slab's block grown or shrunk: a new block (a slab's again inside a scope), the bytes
+        // copied, the old one freed.)
+        if recslab::owns(p) {
+            let nl = unsafe { std::alloc::Layout::from_size_align_unchecked(new_size, l.align()) };
+            let q = unsafe { self.alloc(nl) };
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(new_size)) };
+                if recslab::diag_on() {
+                    recslab::diag_free(p);
+                }
+                recslab::free(p);
+            }
+            return q;
+        }
         if new_size > HUGE_ALLOC {
             report_huge_alloc(new_size);
         }
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
         }
-        let q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        let mut q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        if q.is_null() {
+            q = heap_refused(new_size, || unsafe { heap::HostAlloc.realloc(p, l, new_size) });
+        }
+        if !q.is_null() {
+            heapsites::count(p, -(l.size() as i64));
+            heapsites::count(q, new_size as i64);
+        }
         if heapsites::tracked(new_size) {
             heapsites::note_alloc(q, new_size);
         }
@@ -188,6 +363,7 @@ fn parse_args() -> Config {
     let mut pipeline_test = None;
     let mut compile_bench: Option<Vec<String>> = None;
     let mut precompile_all: Option<usize> = None;
+    let mut native_prepare = false;
     let mut pb_check: Option<String> = None;
     let mut translation_fingerprint = false;
     let mut progress = None;
@@ -253,6 +429,7 @@ fn parse_args() -> Config {
                 precompile_all = Some(n.unwrap_or(8));
             }
             "--translation-fingerprint" => translation_fingerprint = true,
+            "--native-prepare" => native_prepare = true,
             "--record-bench" => {
                 let file = args.next().expect("--record-bench needs a capture file");
                 let cs = args.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
@@ -303,13 +480,14 @@ fn parse_args() -> Config {
         debug,
         // The launcher's translation check and shader preparation (and the compile bench) run
         // no game: no window (each showed an empty one until 2026-11-14) and no message boxes.
-        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some(),
+        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some() || native_prepare,
         control,
         cache,
         pipeline_test,
         record_bench,
         compile_bench,
         precompile_all,
+        native_prepare,
         pb_check,
         translation_fingerprint,
         progress,
@@ -358,8 +536,16 @@ pub fn keep_run(reason: &str) {
 
 pub fn fatal_report(text: &str) {
     crate::log::write(crate::log::Level::Error, format_args!("{text}"));
+    let (missing, first) = hle::kernel::fs::missing_game_files();
+    if missing > 0 {
+        crate::log::write(crate::log::Level::Error, format_args!("game files: {missing} file(s) the game opened are missing from its folder, the first {first:?}: the copy is incomplete"));
+    }
     if let Some(dir) = RUN_DIR.get() {
-        let _ = std::fs::write(dir.join("crash.txt"), crate::log::redact(text).as_bytes());
+        let mut t = crate::log::redact(text).into_owned();
+        if missing > 0 {
+            t.push_str(&format!("\ngame files missing from the game folder: {missing}, the first {first:?}\n"));
+        }
+        let _ = std::fs::write(dir.join("crash.txt"), t.as_bytes());
     }
     keep_run("crashed (crash.txt)");
 }
@@ -401,7 +587,7 @@ fn host_thread_stacks() -> String {
     let mut named: Vec<(String, u32)> = tids
         .into_iter()
         .map(|t| (guestprof::thread_description(t), t))
-        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare")) && !n.starts_with("gpu-precompile"))
+        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare") || (n.starts_with("native") && !n.starts_with("native-prebuild"))) && !n.starts_with("gpu-precompile"))
         .collect();
     named.sort();
     let mut s = String::new();
@@ -466,15 +652,31 @@ pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Tells the player about a failure in a message box (the log alone reaches no one), unless
 /// this is a development run (`DS_MESSAGES=1` shows them there too) or a headless one.
 pub fn player_error(text: &str) {
+    player_error_show(&player_error_prepare(text));
+}
+
+/// `player_error`'s message made ready: whether it is shown, its title and text in UTF-16.
+#[derive(Clone)]
+struct PreparedMessage {
+    show: bool,
+    title: Vec<u16>,
+    text: Vec<u16>,
+}
+
+fn player_error_prepare(text: &str) -> PreparedMessage {
     let dev = paths().layout == dsconfig::paths::Layout::Dev;
-    let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev);
-    if !show || HEADLESS.load(std::sync::atomic::Ordering::Relaxed) {
+    let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev) && !HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    PreparedMessage { show, title: w("Regaliant"), text: w(text) }
+}
+
+/// Shows a prepared message (`player_error_prepare`), allocating nothing.
+fn player_error_show(m: &PreparedMessage) {
+    if !m.show {
         return;
     }
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
-    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (t, m) = (w("Regaliant"), w(text));
-    unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), m.text.as_ptr(), m.title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
 }
 
 /// What the player is told when the game has to end (`fatal_exit`), with its log folder.
@@ -485,7 +687,11 @@ fn fatal_text(code: u32, reason: &str) -> String {
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
         EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
         EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver: the game needs a Vulkan 1.3 graphics card.{log}"),
-        _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
+        _ => match hle::kernel::fs::missing_game_files() {
+            // (A copy missing files the game opened: the crash comes from them, issues #56 and #57.)
+            (n, first) if n > 0 => format!("The game has to close because {n} of its files are missing from the game folder, for example:\n{}\n\nCopy the game from your PS5 again and choose the new folder in the launcher.{log}", first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
+            _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
+        },
     }
 }
 
@@ -606,7 +812,7 @@ fn single_instance(cfg: &Config) {
     // (The launcher's translation check runs no game either and ends before any part of a
     // session's start-up: holding the lock, it turned away a Play pressed while it ran,
     // 2026-11-14.)
-    if cfg.precompile_all.is_some() || cfg.compile_bench.is_some() || cfg.translation_fingerprint || cfg.pb_check.is_some() {
+    if cfg.precompile_all.is_some() || cfg.compile_bench.is_some() || cfg.translation_fingerprint || cfg.pb_check.is_some() || cfg.native_prepare {
         return;
     }
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -618,6 +824,12 @@ fn single_instance(cfg: &Config) {
     // for, up to 30 s. (The review of 2026-11-20: such a start was told the game was already
     // running, with nothing to be seen.)
     let preparing = cfg.prepare_play.is_none() && ask_preparation_to_stop(cfg);
+    // (The native renderer's preparation holds its stores, never this lock, until its jobs end:
+    // this session's stores wait for it, up to 20 s, rather than open for reading only and keep
+    // nothing all session, the review of 2026-12-13.)
+    if preparing {
+        ::native::store::wait_for_writer_until(Instant::now() + Duration::from_secs(20));
+    }
     // (Kept for the process's life: never closed.)
     let mut h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && preparing {
@@ -674,11 +886,12 @@ pub fn no_gpu_exit(reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    let text = end_begun(EXIT_NO_GPU, reason);
     display::restore_on_exit();
     session_ended();
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}"));
     crate::log::try_flush();
-    player_error(&fatal_text(EXIT_NO_GPU, reason));
+    tell_once(&text);
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), EXIT_NO_GPU);
     }
@@ -693,22 +906,32 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    let text = end_begun(code, reason);
     // Exclusive fullscreen's display mode back first (the desktop must not stay changed).
     display::restore_on_exit();
     session_ended();
     // (This session's crash suspects: a fatal compile crash was recorded by its report already,
     // and no other end here is one; left behind, the next session would have listed them.)
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
-    let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
+    // (None at the memory's end: built before the player is told, it could take the room given
+    // back for the message, the review of 2026-12-12.)
+    let summary = if code == EXIT_MEMORY {
+        String::new()
+    } else if reason == "fatal exception" {
+        thread_summary_ex(true)
+    } else {
+        thread_summary()
+    };
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{summary}"));
     crate::log::try_flush();
     // The player is told (the game's window out of the way of the message).
     if let Some(w) = gpu::vk::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
     }
-    player_error(&fatal_text(code, reason));
+    tell_once(&text);
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -750,6 +973,7 @@ pub fn hung(why: &str, code: i32) -> ! {
     session_ended();
     // (Its compiles in flight stay on record: a compile that does not return is a reason to end.)
     gpu::pcache::clear_crash_suspects_keep_inflight();
+    ::native::store::clear_crash_suspects();
     crate::log::flush();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
@@ -769,6 +993,7 @@ pub fn shutdown(code: i32) -> ! {
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`.)
     // (Nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
@@ -797,6 +1022,18 @@ fn main() {
             gpu::upscale::probe_streamline(std::path::Path::new(&args.next().unwrap_or_default()));
         }
     }
+    // `--probe-dlss <dir>`: native's own separate check that Streamline loads
+    // (`native_rt::dlss_check::probe`), the same way.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--probe-dlss") {
+            unsafe {
+                use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
+                SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+            }
+            native_rt::dlss_check::probe(std::path::Path::new(&args.next().unwrap_or_default()));
+        }
+    }
     // Per-monitor DPI awareness for the whole process, before any window, monitor or surface is
     // asked about (a player's report, 2026-11-23: at 175% Windows scaling the picture covered the
     // top-left 2194x1234 of a 3840x2160 fullscreen. Only the window's thread was aware; the
@@ -811,7 +1048,7 @@ fn main() {
     // The preparation's runs keep the PC from sleeping while they last.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench" | "--native-prepare")) {
             HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
             unsafe {
                 use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
@@ -819,7 +1056,7 @@ fn main() {
             }
         }
         // (The helper processes load no Streamline: `upscale::HELPER`.)
-        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench" | "--native-prepare")) {
             gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all")) {
@@ -832,6 +1069,10 @@ fn main() {
     // The player's diagnostic switches, before anything reads one (the host's choice included;
     // the hosted game inherits them).
     let diagnostics = apply_diagnostics();
+    // The renderer: the native one unless `DS_RENDERER=main` (after the player's file, which may
+    // ask for either; before the host, whose game process inherits the switches).
+    // SAFETY: still before any thread of ours.
+    unsafe { apply_renderer_defaults() };
     // Under front end 2 (the default) and with `--host` this process only
     // hosts dsport (its debugger; `hosted::wants_host`).
     if hosted::wants_host() {
@@ -886,6 +1127,7 @@ This happens when other software takes that range. Restart the PC and try again.
     if !diagnostics.is_empty() {
         crate::warn!("diagnostics.txt in the settings folder: {}", diagnostics.join(", "));
     }
+    crate::info!("{}", renderer_line());
     // Panics (host threads abort the process) are logged with the thread
     // that panicked: the run log is what post-mortems read.
     // A panic ends the game as a crash does (the player told, the display mode back).
@@ -904,6 +1146,7 @@ This happens when other software takes that range. Restart the PC and try again.
     mem::note_host_holes();
     mem::note_address_space();
     mem::start_commit_census();
+    reserve_heap_room();
     info!("files: {:?} layout, settings and saves in {}, logs and caches in {}", cfg.paths.layout, cfg.paths.user.display(), cfg.paths.cache.display());
     if let Some(p) = &cfg.game_problem {
         error!("game files: {}", p.replace('\n', " "));
@@ -929,7 +1172,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // running game's marker and then deleted it: the release review of 2026-11-20 night). Runs
     // of no game write none (the launcher's check left its marker behind, then read as a session
     // that did not end normally, or replaced a running game's).
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() {
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() && !cfg.native_prepare {
         let _ = std::fs::write(cfg.paths.running_marker(), format!("pid {}\nlog {}\n", std::process::id(), cfg.run_dir.display()));
     }
     // (Its driver reads the log from here on; the title reads the tour's automation at its boot.)
@@ -941,6 +1184,7 @@ This happens when other software takes that range. Restart the PC and try again.
     prepplay::start();
     exception::install();
     heapsites::start();
+    recslab::start();
     hosted::init();
     hosted::self_test_maybe();
     if cfg.dispatch_bench {
@@ -980,6 +1224,25 @@ This happens when other software takes that range. Restart the PC and try again.
         // held them. Under the 60 s watch above.)
         if let Some(s) = std::env::var("DS_SIM_CHECK_DELAY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_secs(s.min(140)));
+        }
+        // (The native renderer, the default: its device, driver and preparation key, as its
+        // preparation marks them, `native_rt::libprep::check_lines`.)
+        if !main_renderer() {
+            let code = match native_rt::libprep::check_lines() {
+                Ok(lines) => {
+                    for l in &lines {
+                        println!("{l}");
+                    }
+                    info!("translation check (native renderer): {}", lines.join(", "));
+                    0
+                }
+                Err(e) => {
+                    error!("translation check (native renderer): {e}");
+                    2
+                }
+            };
+            log::flush();
+            std::process::exit(code);
         }
         // (Translations made here are for the game's hosted sessions: their specs as those make
         // them, `fe2::specs_as_hosted`.)
@@ -1047,7 +1310,9 @@ This happens when other software takes that range. Restart the PC and try again.
         (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
     }
     if !cfg.headless {
-        if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
+        // (Native running on its own: the window alone, main's device not made.)
+        let r = if native_rt::own() { gpu::vk::present::init_window_only("Regaliant - Demon's Souls") } else { gpu::vk::present::init("Regaliant - Demon's Souls") };
+        if let Err(e) = r {
             warn!("no presentation window: {e}");
         }
     }
@@ -1081,7 +1346,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // (Not the store check either: it runs without the one-session lock, and a pending Save
     // Folder move or PS5 import applied there would run beside a game started on its own; the
     // release review of 2026-11-20 night.)
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && cfg.pb_check.is_none() {
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && cfg.pb_check.is_none() && !cfg.native_prepare {
         hle::libs::savedata::init(pcsettings::saves::start(&cfg.paths, &hle::libs::savedata::title_id()));
     }
     // Translations kept across runs (`gpu::trcache`). (Not by the launcher's probe, which translates
@@ -1103,9 +1368,34 @@ This happens when other software takes that range. Restart the PC and try again.
     if cfg.compile_bench.is_some() || cfg.precompile_all.is_some() {
         gpu::fe2::specs_as_hosted();
     }
+    if cfg.native_prepare {
+        let code = native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref());
+        // (A finished preparation's store compacted here when it wants it, not at the game's
+        // start, `libprep::compact_store`.)
+        if code == 0 {
+            native_rt::libprep::compact_store();
+        }
+        // (Its health line as the compute step's, for the launcher's log and tools/prephealth.py:
+        // its status and time; main's renderer's counters in it stay 0, nothing of it runs.)
+        prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("native", code));
+        // (Its end, whatever its status: faults the driver took in it were no crashes of its
+        // compiler, `native::store::clear_crash_suspects`; a crash never reaches here.)
+        ::native::store::clear_crash_suspects();
+        log::flush();
+        // (A release build's training: the preparation's counters too, before a teardown the
+        // watch below may end.)
+        pgo_write();
+        // (A teardown that stalls in the driver ends the process 60 s later, as the compute step's.)
+        let _ = std::thread::Builder::new().name("exit-watch".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+        });
+        std::process::exit(code);
+    }
     if let Some(a) = &cfg.compile_bench {
         let code = gpu::compbench::run(a, game::source());
         gpu::pcache::clear_crash_suspects();
+        ::native::store::clear_crash_suspects();
         log::flush();
         std::process::exit(code);
     }
@@ -1115,6 +1405,7 @@ This happens when other software takes that range. Restart the PC and try again.
         let code = gpu::compbench::precompile_all(game::source(), n, cfg.progress.as_deref(), Some(&cache_root.join("prepared.txt")));
         prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("compute", code));
         gpu::pcache::clear_crash_suspects();
+        ::native::store::clear_crash_suspects();
         log::flush();
         // (Its work done: a teardown that stalls (a driver thread) ends the process with its own
         // status 60 s later, not the launcher's no-progress limit 15 minutes later with none; the

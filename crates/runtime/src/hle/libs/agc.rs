@@ -475,6 +475,24 @@ sysv! {
                     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     SHADERS.lock().insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    // (The native walk's programs at this address decoded again: another shader
+                    // may have been there before, `native_rt::shadow::registered`.)
+                    crate::native_rt::shadow::registered(addr);
+                    // (The native walk's program decoded ahead of its first use, by the PGM_RSRC2
+                    // the object sets: its user dwords.)
+                    if stage <= 2 {
+                        let rsrc2 = [0x213u32, 0x00B, 0x08B][stage as usize];
+                        if let Some(v) = (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == rsrc2).map(|a| rd32(a + 4)) {
+                            crate::native_rt::shadow::created(addr, stage, v);
+                        }
+                    }
+                    // (A compute object's group size and RSRC2, for the native look-ahead's note of
+                    // a program dispatched in a shape it was not met in before.)
+                    if stage == 0 {
+                        let reg = |r: u32| (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == r).map(|a| rd32(a + 4));
+                        let threads = |r: u32| (reg(r).unwrap_or(1) & 0xFFFF).max(1);
+                        crate::native_rt::exec::note_cs_object(addr, [threads(0x207), threads(0x208), threads(0x209)], reg(0x213).unwrap_or(0));
+                    }
                     if matches!(stage, 1 | 2) && crate::platform::graphics::precompile() > 0 {
                         crate::platform::graphics::created_graphics(addr);
                     }

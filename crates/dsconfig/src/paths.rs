@@ -84,6 +84,12 @@ pub const GAME_EXE: &str = "regaliant";
 pub const GAME_EXE_DEV: &str = "dsport.exe";
 #[cfg(target_os = "linux")]
 pub const GAME_EXE_DEV: &str = "dsport";
+/// The native line's run copy of the runtime (`local-data\bin\dsnative.exe`, its runs' own name):
+/// a launcher copied beside it starts it, the line's launcher tests.
+#[cfg(windows)]
+pub const GAME_EXE_NATIVE: &str = "dsnative.exe";
+#[cfg(target_os = "linux")]
+pub const GAME_EXE_NATIVE: &str = "dsnative";
 #[cfg(windows)]
 pub const LAUNCHER_EXE: &str = "regaliant-launcher.exe";
 #[cfg(target_os = "linux")]
@@ -93,8 +99,12 @@ pub const LAUNCHER_EXE: &str = "regaliant-launcher";
 /// output folder `GAME_EXE_DEV`.
 pub fn game_exe_in(dir: &Path) -> PathBuf {
     let shipped = dir.join(GAME_EXE);
-    if !shipped.exists() && dir.join(GAME_EXE_DEV).exists() {
-        return dir.join(GAME_EXE_DEV);
+    if !shipped.exists() {
+        for dev in [GAME_EXE_DEV, GAME_EXE_NATIVE] {
+            if dir.join(dev).exists() {
+                return dir.join(dev);
+            }
+        }
     }
     shipped
 }

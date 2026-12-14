@@ -95,3 +95,112 @@ mod tests {
     }
 
 }
+
+/// The native renderer's own threads on the front end's logical CPUs (`gpu::tune::cp_cpus`, by
+/// default one last-level cache's, `gpu::prio::auto_cpus`), as upstream's `pin_native` places
+/// them on Windows: by host thread id with `sched_setaffinity`. `DS_NATIVE_AFFINITY=<hex mask>`
+/// another mask, `0` none.
+pub fn pin_native() {
+    let name = std::thread::current().name().unwrap_or("").to_string();
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    let mut v = NATIVE_PINNED.lock();
+    let m = placed(&name, WALK_CORE.load(Ordering::Relaxed));
+    if m != 0 {
+        set_cpus(tid, m);
+    }
+    v.retain(|&(t, _)| std::path::Path::new(&format!("/proc/self/task/{t}")).exists());
+    if matches!(name.as_str(), "native-record" | "native-submit" | "native-guest" | "native-snaps" | "native-grave") {
+        NATIVE_OTHERS.lock().push((tid as u32, name.clone()));
+    }
+    v.push((tid as usize, name));
+}
+
+/// The native threads `pin_native` placed: their host thread ids and names (`walk_core`).
+static NATIVE_PINNED: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// The host thread ids of the native threads `pin_native` placed.
+pub fn native_thread_ids() -> Vec<u32> {
+    NATIVE_PINNED.lock().iter().map(|&(t, _)| t as u32).collect()
+}
+
+/// The native threads the guest profiler does not list itself: host thread ids and names.
+pub static NATIVE_OTHERS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+/// The walk's core (`walk_core`) while it has one: its logical CPUs; 0 none.
+static WALK_CORE: AtomicU64 = AtomicU64::new(0);
+
+fn placed(name: &str, core: u64) -> u64 {
+    if core == 0 {
+        return native_mask();
+    }
+    if name == "native-walk" {
+        return core;
+    }
+    let base = match native_mask() {
+        0 => crate::gpu::prio::process_mask(),
+        m => m,
+    };
+    base & !core
+}
+
+fn last_core() -> (u64, u32) {
+    let base = match native_mask() {
+        0 => crate::gpu::prio::process_mask(),
+        m => m,
+    };
+    let within: Vec<u64> = (0..64).map(crate::gpu::prio::core_mask).take_while(|&c| c != 0).filter(|&c| c & base == c).collect();
+    (within.iter().copied().max_by_key(|c| c.trailing_zeros()).unwrap_or(0), within.len() as u32)
+}
+
+pub fn walk_core_fits() -> bool {
+    native_mask() != 0 && last_core().1 >= 4
+}
+
+pub fn walk_core(on: bool) {
+    let (core, cores) = last_core();
+    if on && (core == 0 || cores < 2) {
+        crate::warn!("native: the walk's core not set (no physical core of its own beside others in the native threads' CPUs {:#x})", native_mask());
+        return;
+    }
+    let v = NATIVE_PINNED.lock();
+    WALK_CORE.store(if on { core } else { 0 }, Ordering::Relaxed);
+    let all = match native_mask() {
+        0 => crate::gpu::prio::process_mask(),
+        m => m,
+    };
+    for (t, name) in v.iter() {
+        let m = match placed(name, if on { core } else { 0 }) {
+            0 => all,
+            m => m,
+        };
+        set_cpus(*t as i32, m);
+    }
+    crate::info!("native: the walk on a core of its own {} (walkcore): its CPUs {core:#x}, {} native threads placed", if on { "on" } else { "off" }, v.len());
+}
+
+fn native_mask() -> u64 {
+    static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let m = match std::env::var("DS_NATIVE_AFFINITY") {
+            Ok(v) => u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0),
+            Err(_) => match crate::gpu::tune::cp_cpus() {
+                crate::gpu::prio::CPUS_AUTO => crate::gpu::prio::auto_cpus(),
+                m => m,
+            },
+        };
+        crate::info!("native: the native renderer's threads on logical CPUs {m:#x} (0: all; DS_NATIVE_AFFINITY=<hex mask> another, 0 none)");
+        m
+    })
+}
+
+fn set_cpus(tid: i32, mask: u64) {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for cpu in 0..64usize {
+        if mask & (1 << cpu) != 0 {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+    }
+    if unsafe { libc::sched_setaffinity(tid, std::mem::size_of_val(&set), &set) } != 0 {
+        crate::warn!("native: thread {tid} CPUs {mask:#x}: {}", std::io::Error::last_os_error());
+    }
+}

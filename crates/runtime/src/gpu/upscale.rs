@@ -229,6 +229,10 @@ static DEVICE_MADE: AtomicBool = AtomicBool::new(false);
 /// Whether `k`, not ready now, may still become ready in this session: before the device is made
 /// any upscaler may; after it only DLSS, while it starts on its own thread.
 fn may_become_ready(k: Kind) -> bool {
+    // (While native renders, its own upscalers decide: `native_rt::upscale::offers`.)
+    if crate::native_rt::own() {
+        return crate::native_rt::upscale::offers(k);
+    }
     if k == Kind::Off || failed_flag(k).load(Relaxed) {
         return false;
     }
@@ -281,6 +285,10 @@ fn failed_flag(k: Kind) -> &'static AtomicBool {
 /// Whether `k` is ready to run in this session (DLSS: once a frame's present went through
 /// Streamline, `SL_PRESENTED`).
 fn ready(k: Kind) -> bool {
+    // (While native renders, its own upscalers decide: `native_rt::upscale::offers`.)
+    if crate::native_rt::own() {
+        return crate::native_rt::upscale::offers(k);
+    }
     match k {
         Kind::Off => false,
         Kind::Xess => XESS_READY.load(Relaxed) && !XESS_FAILED.load(Relaxed),
@@ -307,6 +315,10 @@ pub fn note_sl_present() {
 
 /// Whether an upscaler replaces the title's TAA now (chosen and ready).
 pub fn active() -> bool {
+    // (While native renders, its own upscalers decide: `native_rt::upscale::active`.)
+    if crate::native_rt::own() {
+        return crate::native_rt::upscale::active();
+    }
     ready(choice())
 }
 

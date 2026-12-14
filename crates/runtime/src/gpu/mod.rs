@@ -1222,7 +1222,8 @@ pub mod tune {
     }
 
     /// Microseconds one such worker at a time looks without sleeps (the
-    /// watch rotates; 0: no watcher; `job_idle`).
+    /// watch rotates; 0: no watcher, the default since the native line's
+    /// wakes, `jobidle`; `job_idle`).
     #[inline]
     pub fn job_watch() -> u64 {
         get(101)
@@ -2806,8 +2807,9 @@ struct Queue {
     cv: Condvar,
     /// Submissions completed (diagnostics, backpressure).
     done: AtomicU64,
-    /// Submissions queued so far.
+    /// Submissions queued so far, and those the command processor has begun.
     submitted: AtomicU64,
+    started: AtomicU64,
     /// Signalled when a submission completes.
     done_cv: Condvar,
     /// The command processor is polling a label.
@@ -2817,6 +2819,13 @@ struct Queue {
 }
 
 static QUEUES: Mutex<Vec<&'static Queue>> = Mutex::new(Vec::new());
+
+/// Queue `id`'s submissions queued so far and those its command processor has begun (the native
+/// line's snapshots at a submission's start, `native_rt::exec`).
+/// None for a queue not made yet (none is made here: the snapshots' watcher asks too).
+pub fn queue_counts(id: u32) -> Option<(u64, u64)> {
+    QUEUES.lock().iter().find(|q| q.id == id).map(|q| (q.submitted.load(Ordering::SeqCst), q.started.load(Ordering::SeqCst)))
+}
 
 fn queue(id: u32) -> &'static Queue {
     let mut qs = QUEUES.lock();
@@ -2829,6 +2838,7 @@ fn queue(id: u32) -> &'static Queue {
         cv: Condvar::new(),
         done: AtomicU64::new(0),
         submitted: AtomicU64::new(0),
+        started: AtomicU64::new(0),
         done_cv: Condvar::new(),
         cp_waiting: std::sync::atomic::AtomicBool::new(false),
         tid: std::sync::atomic::AtomicU32::new(0),
@@ -2869,6 +2879,7 @@ fn worker(q: &'static Queue, name: &str) {
             let mut since: Option<std::time::Instant> = None;
             let b = loop {
                 if let Some(b) = g.pop_front() {
+                    q.started.fetch_add(1, Ordering::SeqCst);
                     break b;
                 }
                 idle = idle.or_else(timeline::mark);
@@ -2902,6 +2913,9 @@ fn worker(q: &'static Queue, name: &str) {
             q.done_cv.notify_all();
             continue;
         }
+        // (The native line's snapshot at this submission's start, taken as it begins:
+        // `native_rt::exec::cp_begins`.)
+        crate::native_rt::exec::cp_begins(q.id, q.started.load(Ordering::SeqCst));
         if q.id == GFX && frameprobe::on() {
             frameprobe::submission(&batch.bufs);
         }
@@ -3251,6 +3265,16 @@ pub fn submit(queue_id: u32, buffers: Vec<(u64, u32)>) {
     if pm4_census_on() {
         pm4_census(queue_id, &buffers);
     }
+    // The native line's shadow front end (`DS_NATIVE_SHADOW=1`, native_rt::shadow).
+    if crate::native_rt::shadow::on() {
+        crate::native_rt::shadow::submit(queue_id, &buffers);
+    }
+    // (The native line's alone mode, `DS_NATIVE_ALONE=1`: its executor is the GPU and makes the
+    // command processor's effects; main's queues get nothing.)
+    if crate::native_rt::exec::alone() {
+        SUBMITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     kco::trigger();
     // A frame replay holds the title at the start and end of the frame it
     // records.
@@ -3574,6 +3598,17 @@ pub fn reset_profile() {
 
 /// The profile so far (`profile report` control command).
 pub fn profile_report() -> String {
+    // (Native on its own: main's renderer is not started, its parts have nothing to report and
+    // some would ask for its device. The title's threads, the CPU and memory's parts.)
+    if crate::native_rt::own() {
+        let mut s = crate::guestprof::report();
+        s.push_str(&threadcpu::window_line());
+        s.push_str(&crate::mem::host_calls_line());
+        s.push_str(&crate::hle::kernel::timeouts_line());
+        s.push_str(&crate::mem::ww_lines());
+        s.push_str(&crate::jobidle::status());
+        return s;
+    }
     let mut s = profile_summary();
     s.push_str(&exec::shader_profile());
     s.push_str(&drawcensus::lines(exec::profile_flips()));

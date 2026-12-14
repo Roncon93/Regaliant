@@ -4,8 +4,8 @@ pub fn generated(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
 pub fn setting(name: &str) -> Option<u32> {
     crate::pcsettings::store::value(name)
 }
-pub fn host_write(base: u64, size: u64) -> crate::gpu::track::HostWrite {
-    crate::gpu::track::host_write(base, size)
+pub fn host_write(base: u64, size: u64) -> crate::memhooks::HostWrite {
+    crate::memhooks::host_write(base, size)
 }
 pub fn trace_writes(f: impl Fn() -> String, base: u64, size: u64) {
     crate::gpu::exec::trace_writes(f, base, size);
@@ -31,6 +31,7 @@ pub fn console_line(line: &str) {
     }
     if let Some(rest) = line.split("dsport-frames:").nth(1) {
         let report = crate::gpu::pacing::report_and_reset();
+            crate::native_rt::exec::window_mark(rest);
         if rest.trim() != "reset" { crate::info!("frames at {}: {report}", rest.trim()); }
     }
     if line.contains("dsport-textreset") { crate::text_hooks::text_reset(); }

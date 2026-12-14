@@ -578,8 +578,8 @@ const FIXES: &[Fix] = &[
         from: (7, 0xe317909174e15e3b),
         change: Change::Hook { at: 0, handler: crate::engine::tex_chunk_hook },
         kind: "engine map (read only)",
-        why: "the port learns when a streamed texture chunk's data is complete (census)",
-        only_with: Some("DS_TEX_STREAM"),
+        why: "the port learns when a streamed texture chunk's data is complete (census; the native renderer's textures asked again at once)",
+        only_with: Some("DS_TEX_STREAM|DS_NATIVE_ALONE"),
     },
     // RAD's sound system: a voice's speaker-gain setter (eboot+0x1e4b340, `cmp edx,8; mov
     // ecx,8`: rdi the voice, rsi a speaker-by-channel gain matrix, edx the speaker count).
@@ -616,8 +616,8 @@ const FIXES: &[Fix] = &[
         from: (6, 0x46dff7a8af79963b),
         change: Change::Hook { at: 0, handler: crate::engine::rb_census_hook },
         kind: "engine map (read only)",
-        why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census)",
-        only_with: Some("DS_RB_CENSUS"),
+        why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census); the native renderer's alone mode waits there for its GPU's results",
+        only_with: Some("DS_RB_CENSUS|DS_NATIVE_ALONE"),
     },
     // A static model section's hand-off of a mesh item to the GPU-driven batches
     // (eboot+0xa21e10) at its program check (`mov rax,[rbx+20h]; cmp dword ptr [rax+3D8h],4`,
@@ -710,17 +710,18 @@ const FIXES: &[Fix] = &[
         why: "it steps by 1/59.94 s every frame, so twice as fast at 120 frames a second",
         only_with: None,
     },
-    // Diagnosis (`DS_PACE_PAIR=1`): the render thread's submit of a frame with its flip
-    // (CRenderContext::SubmitAndFlip, eboot+0x911d60: `push rbp; mov rbp,rsp; push r14`),
-    // logged beside the frame steps to see what pairs a step with its flip.
+    // The render thread's submit of a frame with its flip (CRenderContext::SubmitAndFlip,
+    // eboot+0x911d60: `push rbp; mov rbp,rsp; push r14`): the flip each frame ends with, for
+    // frame generation's and Reflex's frame numbers (`gamestep::submit_hook`), and with
+    // `DS_PACE_PAIR=1` logged beside the frame steps (diagnosis).
     Fix {
-        name: "frame submits (diagnosis)",
+        name: "the frames' flips",
         offset: 0x911d60,
         from: (6, 0x82d75b35aabe3a5d),
         change: Change::Hook { at: 0, handler: crate::gamestep::submit_hook },
-        kind: "diagnosis",
-        why: "logs each frame's submit beside the frame steps",
-        only_with: Some("DS_PACE_PAIR|DS_FRAME_PATH"),
+        kind: "PC settings, frame generation",
+        why: "frame generation and Reflex number each frame by the flip that shows it",
+        only_with: None,
     },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application

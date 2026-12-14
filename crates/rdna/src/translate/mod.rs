@@ -105,6 +105,11 @@ pub enum ImageDim {
     /// TYPE when it runs; a 2D texture is addressed at (x, y), as the
     /// hardware's address unit does. The runtime binds the other one null.
     D3OrD2,
+    /// A sampled image its instructions address as a cube: a cube variable and a 2D one, the
+    /// module picking by the T#'s TYPE when it runs (11, a cube: the cube one); a 2D texture is
+    /// addressed at the instruction's first two coordinates, as main reads it with a 2D variable
+    /// (main keys its images by their T#'s type).
+    CubeOr2D,
 }
 
 impl ImageDim {
@@ -346,6 +351,12 @@ pub struct Spec {
     /// data, so that two waves of 32 lanes give what one of 64 gives. The
     /// runtime decides per program (its list of verified programs).
     pub sg_waves: bool,
+    /// Compute: a single-wave program lockstep mode takes runs as one subgroup of 32 invocations
+    /// (the wave as one subgroup, NATIVE-DESIGN.md 10), invocation s emulating lanes s and s + 32
+    /// of a wave64: wave-mask mode with complete masks by subgroup ballots, lane reads by
+    /// shuffles, LDS ordered by subgroup barriers, no workgroup memory of its own. For devices
+    /// whose subgroups are 32 wide; the workgroup is then 32 invocations (`Output::wave_sg`).
+    pub wave_sg: bool,
     /// Compute: wave-aggregated appends done per subgroup ([`Appends`]),
     /// when all of the program's are of that form (the runtime sets it for
     /// programs with one, `has_append`).
@@ -362,6 +373,32 @@ pub struct Spec {
     /// binds such a buffer to end where the checks did, and an empty or
     /// unmapped resource as a null descriptor.
     pub hw_bounds: bool,
+    /// Scalar buffer loads of two or more dwords read whole (NATIVE-DESIGN.md 10, step 6): where
+    /// the load lies inside its records and its binding's range and its address is aligned to the
+    /// vector, one 8/16-byte read for every two or four dwords with one check for the load,
+    /// uniform (the wave's scalar registers); otherwise dword by dword with each one's checks.
+    pub smem_wide: bool,
+    /// The lean loads (NATIVE-DESIGN.md 10, step 6): in a program the translation runs as one
+    /// subgroup (`wave_sg`, `Output::wave_sg`) or per lane (`per_lane`, the tiled lighting passes
+    /// of main's list), scalar buffer loads of two or more dwords read whole, as `smem_wide`
+    /// gives. Other programs translate as without it (one of them was 12% slower with whole
+    /// loads, its registers 72 -> 80 a lane). In one run at the main walk's heaviest spot whole
+    /// loads took 22% off the lighting program (run per lane) and ~0.2 ms a flip off the eleven
+    /// heaviest compute programs (NATIVE-FINDINGS.md 2026-12-08). Until 2026-12-08 evening only
+    /// the programs run as one subgroup took them, which left the lighting program out.
+    pub lean_loads: bool,
+    /// Diagnosis (NATIVE-DESIGN.md 10, step 6): each block of the translation counts the
+    /// subgroup's executions of it and their lanes (`mem::count_blocks`), 64-bit sums by the
+    /// block's place past the LOD statistics (`native::NATIVE_COUNTS_AT`; the native binding
+    /// model only), so a program's machine code by block can be weighed by what runs.
+    pub exec_counts: bool,
+    /// Scalar buffer loads in groups (NATIVE-DESIGN.md 10, step 6): where the lean loads read a
+    /// program's scalar loads whole, a run of them in one block through one resource with one
+    /// offset register is checked once for its whole extent (the records', the binding's range,
+    /// the alignment its widest read needs) and read unchecked, else each load as alone
+    /// (`mem::smem_group`). The lighting program's light records: ~12 loads a light, each with
+    /// ~10 integer operations of checks (NATIVE-FINDINGS.md 2026-12-08 evening).
+    pub smem_groups: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -442,6 +479,12 @@ pub struct Spec {
     /// no marks and touch no page (C5: a held page's release copies it
     /// whole from the mirror, so its words need no marks).
     pub marks_held: bool,
+    /// With `write_marks` and `marks_part`, the marks in one function of
+    /// the module (`mem::emit_mark_fn`, DontInline), called at every store:
+    /// the marks more than doubled a module's blocks and the driver's time to
+    /// make it (native-gpu compile-time --marked: 213% over 179 programs
+    /// that store), made at every store.
+    pub marks_call: bool,
     /// How the SGPR data binding is declared: 0 a storage buffer (u32
     /// array), 1 a uniform buffer (`BindingKind::SgprUniform`: a std140
     /// array of uvec4 sized to the plan's SGPR data) where the binding is the
@@ -482,6 +525,11 @@ pub struct Spec {
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
     /// hash, a count, the largest magnitude and a sample position.
     pub outlier: Option<(u32, u64)>,
+    /// The native binding model: the images no instruction samples (`native::dynamic_images`)
+    /// typed by their views' heap indices (`native::class_part`), so one form serves any of
+    /// their classes (NATIVE-DESIGN.md 9: it serves a program's integer images while their
+    /// variant is made, as the general form serves the variants' other entries).
+    pub dyn_classes: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -617,6 +665,9 @@ impl std::hash::Hash for Spec {
         if self.marks_held {
             0x4D48_4C44u32.hash(state);
         }
+        if self.marks_call {
+            0x4D43_414Cu32.hash(state);
+        }
         if self.touch_test {
             0x5454_5354u32.hash(state);
         }
@@ -644,6 +695,26 @@ impl std::hash::Hash for Spec {
             0x4F55_544Cu32.hash(state);
             t.hash(state);
             tag.hash(state);
+        }
+        if self.dyn_classes {
+            0x4459_4E43u32.hash(state);
+        }
+        if self.wave_sg {
+            0x5741_5653u32.hash(state);
+        }
+        if self.smem_wide {
+            0x534D_5744u32.hash(state);
+        }
+        // (A constant of its own since its programs grew by the ones run per lane: translations
+        // keyed under the earlier one are not taken for the new form.)
+        if self.lean_loads {
+            0x4C4E_4C44u32.hash(state);
+        }
+        if self.exec_counts {
+            0x4558_4543u32.hash(state);
+        }
+        if self.smem_groups {
+            0x534D_4752u32.hash(state);
         }
     }
 }
@@ -853,6 +924,9 @@ pub struct Output {
     pub wave_masks: bool,
     /// Wave-mask mode per subgroup (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// The wave as one subgroup (`Spec::wave_sg`): the workgroup is 32 invocations, which the
+    /// device must run as one subgroup.
+    pub wave_sg: bool,
     /// Wave-aggregated appends done per subgroup ([`Appends`]).
     pub sg_appends: u32,
     /// Instructions known active (`Spec::known_active`).
@@ -1004,6 +1078,11 @@ pub(crate) struct T<'a> {
     /// one).
     pub image_alts: HashMap<usize, ImageRes>,
     pub cube_faces: HashMap<usize, ImageRes>,
+    /// `Spec::dyn_classes`: an image's float, signed and unsigned variables, the one its view's
+    /// heap index names taken at each access (`images` holds the float one).
+    pub image_dyn: HashMap<usize, [ImageRes; 3]>,
+    /// A 3D-or-2D image's 2D variables of each class (`image_dyn` holds its 3D ones).
+    pub image_dyn_alt: HashMap<usize, [ImageRes; 3]>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -1013,6 +1092,11 @@ pub(crate) struct T<'a> {
     pub sampler_res: BTreeSet<usize>,
     pub samplers: HashMap<usize, Word>,
     pub compare_sampler_vars: HashMap<usize, Word>,
+    /// The native binding model's samplers for explicit-level samples through a sampler the
+    /// program's other samples use too (`native::sampler_placeholder_unbiased`).
+    pub unbiased_sampler_vars: HashMap<usize, Word>,
+    /// The native binding model's heap (`native::translate_native`), else None.
+    pub native: Option<native::Heap>,
     pub sampler_ty: Word,
     pub bindings: Vec<Binding>,
     pub next_binding: u32,
@@ -1081,6 +1165,9 @@ pub(crate) struct T<'a> {
     vcache_block: Option<(usize, usize)>,
     /// SubgroupLocalInvocationId input (created on first use).
     pub sg_lane_var: Option<Word>,
+    /// `Spec::marks_call`: the marks' function (its id taken at the first
+    /// store's call, the function emitted after the entry point's).
+    pub mark_fn: Option<Word>,
     /// (vgpr, lane) slots written by v_writelane with constant lanes (SGPR
     /// spills): per-invocation copies of those lanes' values.
     pub lane_slots: HashMap<(u32, u32), Word>,
@@ -1090,6 +1177,9 @@ pub(crate) struct T<'a> {
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
+    /// The bitwise ops of lane masks with constant operands sliced at each lane, outside
+    /// wave-mask mode ([`native::mask_constants`]).
+    pub mask_consts: HashMap<u32, [Option<(u32, u32)>; 2]>,
     /// Wave-aggregated appends done per subgroup ([`Appends`]), and the
     /// subgroup index of the invocation adding the count (`subgroup_leader`).
     pub sg: Appends,
@@ -1098,6 +1188,12 @@ pub(crate) struct T<'a> {
     /// (`Spec::known_active`), and the instruction being translated.
     pub known_active: crate::HashSet<u32>,
     pub cur_pc: u32,
+    /// The program's instructions and their blocks' starts (`block_starts`), for a scalar load
+    /// that reads ahead for its group (`mem::smem_group`, `Spec::smem_groups`), and the loads a
+    /// group's first one read (nothing then at their own pc).
+    pub code: &'a [Inst],
+    pub code_starts: BTreeSet<u32>,
+    pub smem_grouped: crate::HashSet<u32>,
     /// Buffers only scalar loads read (`Spec::hw_bounds`), and those whose
     /// loads went unchecked (`Output::unchecked_res`).
     pub scalar_only: u64,
@@ -1118,12 +1214,25 @@ pub(crate) struct T<'a> {
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
     /// mask, and its position in that dword.
     pub own_bit: Option<(Word, Word)>,
+    /// The wave as one subgroup (`Spec::wave_sg`): the lanes each invocation emulates (1, or 2
+    /// for a wave64 of more than 32 threads), the half being translated, and each half's
+    /// `own_bit` and lane index. `half_fixed`: a lane-guarded run being emitted for one half.
+    /// `w2_waves`: the group's waves, each one subgroup of 32 invocations.
+    pub w2: bool,
+    pub halves: u32,
+    pub w2_waves: u32,
+    pub half: u32,
+    pub own_bits: [Option<(Word, Word)>; 2],
+    pub lane_ids: [Option<Word>; 2],
+    pub half_fixed: bool,
     pub warnings: Vec<String>,
     pub params: u32,
     pub mrt_mask: u32,
     pub pc_var: Word,
     /// Probe value (see `Spec::probe`).
     pub probe_var: Option<Word>,
+    /// `DEBUG_LINES`' file name.
+    pub line_file: Option<Word>,
     /// Loop watchdog binding and this invocation's block counter (programs
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
@@ -1132,9 +1241,23 @@ pub(crate) struct T<'a> {
     pub dump_buf: Option<Word>,
     /// The LOD-statistics binding (`Spec::lod_stats`).
     pub lod_stats_var: Option<Word>,
+    /// The native binding model's LOD statistics, by device address past the zero page
+    /// (`native::NATIVE_LOD_STATS_AT`; `lod_stats_var` then None).
+    pub lod_stats_native: bool,
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
+    /// The wave as one subgroup: the low half's SGPR writes of the instruction being translated
+    /// for each half, held (the register, a variable with the value) until the high half has
+    /// read its operands (`translate_inst`).
+    pub w2_held: Option<Vec<(u32, Word)>>,
+    /// The block the held writes must be made in (the instruction's first, so the flush after
+    /// the high half reads a variable written on every path) and the variables, one per SGPR.
+    pub w2_hold_block: Option<usize>,
+    pub w2_temps: HashMap<u32, Word>,
+    /// `Spec::dump` with the wave as one subgroup: the invocation's index (`local_index` is
+    /// None there).
+    pub dump_li: Option<Word>,
     /// VertexIndex and InstanceIndex (vertex stage; register dumps).
     pub vertex_ids: Option<(Word, Word)>,
     pub sb_struct: Option<Word>,
@@ -1225,10 +1348,122 @@ impl<'a> T<'a> {
         }
     }
     fn vreg_ptr(&mut self, idx: u32) -> R<Word> {
+        // (The wave as one subgroup: the half's own file.)
+        let idx = idx + 256 * self.half;
         match self.vregs.get(idx as usize) {
             Some(&v) => Ok(v),
             None => self.reg_ptr(self.vgpr, idx),
         }
+    }
+    /// The first element of the half's VGPR file in the register array (relative addressing).
+    pub fn vgpr_base(&self) -> u32 {
+        256 * self.half
+    }
+    /// VGPR `idx` of half `h` (the wave as one subgroup: a lane read of another half's lanes).
+    pub fn vreg_of(&mut self, idx: u32, h: u32) -> R<Word> {
+        let i = (idx & 255) + 256 * h;
+        let p = match self.vregs.get(i as usize) {
+            Some(&v) => v,
+            None => self.reg_ptr(self.vgpr, i)?,
+        };
+        e(self.b.load(self.t.u32, None, p, None, []))
+    }
+    /// The half translated next (the wave as one subgroup): its VGPRs, lane index and bit.
+    pub fn set_half(&mut self, h: u32) {
+        if self.half == h {
+            return;
+        }
+        self.half = h;
+        self.own_bit = self.own_bits[h as usize];
+        self.lane_id = self.lane_ids[h as usize];
+        self.active_cache = None;
+        self.reset_vcache();
+    }
+    /// The subgroup's ballot of `c` (bits 0-31: the half's lanes).
+    pub fn sg_ballot_word(&mut self, c: Word) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformBallot);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let b = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+        e(self.b.composite_extract(self.t.u32, None, b, [0]))
+    }
+    /// A lane mask's write to `sdst` (VCC, an SGPR pair or EXEC; a null destination keeps
+    /// neither word). Its high word written in wave64 or when `hi_always` (v_cmpx's EXEC),
+    /// and in the wave as one subgroup only the half's own word.
+    pub fn set_mask(&mut self, sdst: u32, lo: Word, hi: Word, hi_always: bool) -> R<()> {
+        if sdst == crate::OP_NULL as u32 {
+            return Ok(());
+        }
+        if self.w2 && self.halves == 2 {
+            return self.set_sreg(sdst + self.half, if self.half == 0 { lo } else { hi });
+        }
+        self.set_sreg(sdst, lo)?;
+        if self.spec.wave64 || hi_always {
+            self.set_sreg(sdst + 1, hi)?;
+        }
+        Ok(())
+    }
+    /// v_readlane (the wave as one subgroup): VGPR operand `op`'s value in lane `lane` of the
+    /// wave, by a shuffle from either half.
+    pub fn wave_read_w2(&mut self, ins: &Inst, op: u16, lane: Word) -> R<Word> {
+        if op < 256 {
+            return self.operand(ins, op);
+        }
+        let u = self.t.u32;
+        let bt = self.t.bool_;
+        self.b.capability(Capability::GroupNonUniformShuffle);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let k31 = self.u(31);
+        let l = e(self.b.bitwise_and(u, None, lane, k31))?;
+        let k32 = self.u(32);
+        let hb = e(self.b.bitwise_and(u, None, lane, k32))?;
+        let z = self.u(0);
+        let hi = e(self.b.i_not_equal(bt, None, hb, z))?;
+        let v0 = self.vreg_of((op - 256) as u32, 0)?;
+        let x0 = e(self.b.group_non_uniform_shuffle(u, None, sg, v0, l))?;
+        let x1 = if self.halves == 2 {
+            let v1 = self.vreg_of((op - 256) as u32, 1)?;
+            e(self.b.group_non_uniform_shuffle(u, None, sg, v1, l))?
+        } else {
+            z
+        };
+        if !self.spec.wave64 {
+            return Ok(x0);
+        }
+        e(self.b.select(u, None, hi, x1, x0))
+    }
+    /// v_readfirstlane (the wave as one subgroup): VGPR operand `op`'s value in the first lane
+    /// EXEC holds (lane 0 when it holds none), by a shuffle from its half.
+    pub fn wave_read_first_w2(&mut self, ins: &Inst, op: u16) -> R<Word> {
+        if op < 256 {
+            return self.operand(ins, op);
+        }
+        let u = self.t.u32;
+        let bt = self.t.bool_;
+        self.b.capability(Capability::GroupNonUniformShuffle);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let z = self.u(0);
+        let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
+        let any_lo = e(self.b.i_not_equal(bt, None, lo, z))?;
+        let lsb = self.glsl1(self.t.i32, spirv::GlslStd450Op::FindILsb, lo)?;
+        let lsb = self.to_u(lsb)?;
+        let first = e(self.b.select(u, None, any_lo, lsb, z))?;
+        let v0 = self.vreg_of((op - 256) as u32, 0)?;
+        let x0 = e(self.b.group_non_uniform_shuffle(u, None, sg, v0, first))?;
+        if self.halves == 1 {
+            return Ok(x0);
+        }
+        let hi = self.sreg(crate::OP_EXEC_HI as u32)?;
+        let any_hi = e(self.b.i_not_equal(bt, None, hi, z))?;
+        let lsb = self.glsl1(self.t.i32, spirv::GlslStd450Op::FindILsb, hi)?;
+        let lsb = self.to_u(lsb)?;
+        let k31 = self.u(31);
+        let first = e(self.b.bitwise_and(u, None, lsb, k31))?;
+        let v1 = self.vreg_of((op - 256) as u32, 1)?;
+        let x1 = e(self.b.group_non_uniform_shuffle(u, None, sg, v1, first))?;
+        let none_lo = e(self.b.logical_not(bt, None, any_lo))?;
+        let use_hi = e(self.b.logical_and(bt, None, none_lo, any_hi))?;
+        e(self.b.select(u, None, use_hi, x1, x0))
     }
 
     /// Raw 32-bit value of a scalar register slot (0..127; NULL reads 0).
@@ -1243,11 +1478,38 @@ impl<'a> T<'a> {
         if idx >= 128 || idx == crate::OP_NULL as u32 {
             return Ok(()); // writes to constants / null are ignored
         }
+        if self.w2_held.is_some() {
+            if self.b.selected_block() != self.w2_hold_block {
+                return Err(format!("{:#x}: an SGPR write of the wave's low half held across a branch", self.cur_pc));
+            }
+            let t = match self.w2_temps.get(&idx) {
+                Some(&t) => t,
+                None => {
+                    let t = self.entry_var_u32()?;
+                    self.w2_temps.insert(idx, t);
+                    t
+                }
+            };
+            ok(self.b.store(t, v, None, []))?;
+            if let Some(h) = self.w2_held.as_mut() {
+                h.push((idx, t));
+            }
+            return Ok(());
+        }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
             self.active_cache = None;
         }
         let p = self.sreg_ptr(idx)?;
         ok(self.b.store(p, v, None, []))
+    }
+    /// A Function variable (u32) in the function's first block, where SPIR-V keeps every
+    /// OpVariable, made from anywhere in the function.
+    fn entry_var_u32(&mut self) -> R<Word> {
+        let f = self.b.selected_function().ok_or("a variable outside a function")?;
+        let id = self.b.id();
+        let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(self.t.fn_u32), Some(id), vec![rspirv::dr::Operand::StorageClass(StorageClass::Function)]);
+        self.b.module_mut().functions[f].blocks[0].instructions.insert(0, inst);
+        Ok(id)
     }
     pub fn vreg(&mut self, idx: u32) -> R<Word> {
         if self.lane_guard && self.vcache_here() {
@@ -1309,6 +1571,11 @@ impl<'a> T<'a> {
         let nv = e(self.b.select(self.t.u32, None, act, v, old))?;
         self.set_vreg_raw(idx, nv)
     }
+    /// Whether scalar buffer loads of two or more dwords read whole (`Spec::smem_wide`, or the
+    /// lean loads, `Spec::lean_loads`, in a program run as one subgroup or per lane).
+    pub fn smem_whole(&self) -> bool {
+        self.spec.smem_wide || (self.spec.lean_loads && (self.w2 || self.spec.per_lane))
+    }
     pub fn active(&mut self) -> R<Word> {
         if self.lane_guard || self.known_active.contains(&self.cur_pc) {
             return Ok(self.bool_c(true));
@@ -1361,6 +1628,19 @@ impl<'a> T<'a> {
         }
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
+        if self.w2 {
+            // The wave as one subgroup: the half's word, complete (a subgroup ballot) where the
+            // mask may be read whole, else this lane's bit alone; `set_mask` writes that word.
+            let w = if self.complete.contains(&pc) {
+                self.sg_ballot_word(c)?
+            } else {
+                let (_, sh) = self.own_bit.ok_or("the wave as one subgroup without its lane's bit")?;
+                let one = self.u(1);
+                let bit = e(self.b.shift_left_logical(u, None, one, sh))?;
+                e(self.b.select(u, None, c, bit, z))?
+            };
+            return Ok(if self.half == 0 { (w, z) } else { (z, w) });
+        }
         match self.own_bit {
             Some(_) if self.complete.contains(&pc) => {
                 if self.sg_waves {
@@ -1623,6 +1903,9 @@ impl<'a> T<'a> {
     /// The variable of sampler resource `i` for instructions with (`compare`)
     /// or without depth comparison, declared and bound at its first use.
     pub fn sampler_var(&mut self, i: usize, compare: bool) -> R<Word> {
+        if self.native.is_some() {
+            return native::sampler_placeholder(self, i, compare);
+        }
         let known = if compare { self.compare_sampler_vars.get(&i) } else { self.samplers.get(&i) };
         if let Some(&v) = known {
             return Ok(v);
@@ -1960,11 +2243,34 @@ impl<'a> T<'a> {
         Ok(())
     }
 
+    /// Subgroup barrier ordering workgroup memory (the wave as one subgroup: the wave's lanes).
+    pub fn subgroup_barrier(&mut self) -> R<()> {
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        ok(self.b.control_barrier(sg, wg, sem))?;
+        self.lds_state = 0;
+        Ok(())
+    }
+
     /// Orders an LDS access after other lanes' earlier accesses, as lockstep
     /// hardware lanes are: a barrier before a read that follows writes, or a
     /// write that follows any access, since the last barrier.
     pub fn lds_order(&mut self, pc: u32, write: bool) -> R<()> {
         if self.spec.stage != Stage::Compute {
+            return Ok(());
+        }
+        if self.w2 {
+            // The wave as one subgroup: the instruction ordered once (its halves' accesses
+            // follow each other in every invocation), by a subgroup barrier.
+            if self.half > 0 {
+                return Ok(());
+            }
+            let need = if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 };
+            if need {
+                self.subgroup_barrier()?;
+            }
+            self.lds_state |= if write { 2 } else { 1 };
             return Ok(());
         }
         if !self.uniformity.is_uniform(pc) {
@@ -2655,6 +2961,12 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    translate_mode(code, plan, spec, None)
+}
+
+/// [`translate`], or with a heap the native binding model's form
+/// ([`native::translate_native`]).
+pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Option<native::Heap>) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -2734,13 +3046,18 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         },
     };
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // The wave as one subgroup (`Spec::wave_sg`) for the programs lockstep mode takes: each wave
+    // one subgroup in wave-mask mode, the appends exact, no subgroup waves. With several waves
+    // the LDS is ordered within each wave, and across waves by their s_barriers only, as on the
+    // hardware.
+    let w2 = spec.wave_sg && lockstep && spec.stage == Stage::Compute;
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
     // several waves do: each vote one workgroup barrier at a lane-dependent
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    let wave_masks = w2 || (lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots));
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -2754,7 +3071,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     } else {
         sg_waves_refusal(spec, code, structured)
     };
-    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    let sg_waves = sg_waves_asked && sg_waves_why.is_none() && !w2;
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
@@ -2783,9 +3100,13 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         images: HashMap::default(),
         image_alts: HashMap::default(),
         cube_faces: HashMap::default(),
+        image_dyn: HashMap::default(),
+        image_dyn_alt: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
+        unbiased_sampler_vars: HashMap::default(),
+        native,
         sampler_ty,
         bindings: Vec::new(),
         next_binding: 0,
@@ -2823,15 +3144,20 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         bitcasts: HashMap::default(),
         vcache_block: None,
         sg_lane_var: None,
+        mark_fn: None,
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
+        mask_consts: if wave_masks { HashMap::default() } else { native::mask_constants(code, spec.wave64) },
         sg,
         leader: None,
         known_active: crate::HashSet::default(),
+        code,
+        code_starts: block_starts(code),
+        smem_grouped: crate::HashSet::default(),
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,
@@ -2840,17 +3166,30 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sg_waves,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
+        w2,
+        halves: if w2 && spec.wave64 && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 32 { 2 } else { 1 },
+        w2_waves: if w2 { spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().div_ceil(if spec.wave64 { 64 } else { 32 }) } else { 1 },
+        half: 0,
+        own_bits: [None, None],
+        lane_ids: [None, None],
+        half_fixed: false,
         warnings: Vec::new(),
         params: 0,
         mrt_mask: 0,
         pc_var: 0,
         probe_var: None,
+        line_file: None,
         watchdog: None,
         loop_ctr: None,
         dump_buf: None,
         lod_stats_var: None,
+        lod_stats_native: false,
         helper_var: None,
         wg_id: None,
+        w2_held: None,
+        w2_hold_block: None,
+        w2_temps: HashMap::default(),
+        dump_li: None,
         vertex_ids: None,
         sb_struct: None,
         buffer_binding: HashMap::default(),
@@ -2916,10 +3255,18 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.dump_buf = Some(v);
     }
     if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
-        let v = tr.sb_var();
-        let bnd = tr.alloc_binding(BindingKind::LodStats);
-        tr.decorate_binding(v, bnd);
-        tr.lod_stats_var = Some(v);
+        if tr.native.is_some() {
+            // (The native binding model: by device address, no binding. A pixel stage counts only
+            // where its depth and stencil tests run before it (EarlyFragmentTests below): the
+            // atomics would otherwise make the driver run it for every fragment, hidden ones too.)
+            tr.lod_stats_native = spec.stage != Stage::Fragment || spec.early_tests || (spec.early_ok && !writes_memory(code));
+            native::LOD_TRANSLATIONS[if tr.lod_stats_native { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let v = tr.sb_var();
+            let bnd = tr.alloc_binding(BindingKind::LodStats);
+            tr.decorate_binding(v, bnd);
+            tr.lod_stats_var = Some(v);
+        }
     }
     // Images whose instructions select a mip level (bound one view per level
     // when they are storage images).
@@ -2930,6 +3277,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         .collect();
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
+        if tr.native.is_some() && native::declare_resource(&mut tr, i, r.kind)? {
+            continue;
+        }
         match (r.kind, spec.resources.get(i)) {
             (ResKind::Buffer | ResKind::Global, _) if spec.addresses => {
                 // A placeholder id in place of a variable (`T::buffer_res`).
@@ -2947,14 +3297,15 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 tr.buffer_binding.insert(v, bnd);
                 tr.buffers.insert(i, v);
             }
-            (ResKind::Image, Some(ResSpec::Image { dim: ImageDim::D3OrD2, class, depth })) if !r.written => {
+            (ResKind::Image, Some(ResSpec::Image { dim: dd @ (ImageDim::D3OrD2 | ImageDim::CubeOr2D), class, depth })) if !r.written => {
                 let (class, depth) = (*class, *depth);
+                let (main_sd, main_dim) = if *dd == ImageDim::CubeOr2D { (spirv::Dim::DimCube, ImageDim::Cube) } else { (spirv::Dim::Dim3D, ImageDim::D3) };
                 let sampled_ty = match class {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
                 };
-                for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
+                for (alt, sd, dim) in [(false, main_sd, main_dim), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
                     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
                     let v = tr.global_var(pt, StorageClass::UniformConstant);
@@ -2980,7 +3331,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 let (sd, arrayed, ms) = match dim {
                     ImageDim::D1 | ImageDim::D2 => (spirv::Dim::Dim2D, 0, 0),
                     ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0, 0),
-                    ImageDim::Cube => (spirv::Dim::DimCube, 0, 0),
+                    ImageDim::Cube | ImageDim::CubeOr2D => (spirv::Dim::DimCube, 0, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1, 0),
                     ImageDim::D1Array | ImageDim::D2Array => (spirv::Dim::Dim2D, 1, 0),
                     ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0, 1),
@@ -3028,7 +3379,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
                     ImageDim::D3 | ImageDim::D3OrD2 => (spirv::Dim::Dim3D, 0),
-                    ImageDim::Cube => (spirv::Dim::DimCube, 0),
+                    ImageDim::Cube | ImageDim::CubeOr2D => (spirv::Dim::DimCube, 0),
                     ImageDim::CubeArray => (spirv::Dim::DimCube, 1),
                     ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray => (spirv::Dim::Dim2D, 1),
                 };
@@ -3057,7 +3408,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.b.type_array(tr.t.u32, n)
     };
     let arr_v = {
-        let n = tr.u(256);
+        let n = tr.u(256 * tr.halves);
         tr.b.type_array(tr.t.u32, n)
     };
     let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
@@ -3071,7 +3422,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     } else {
         let z = tr.u(0);
         tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
-        tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
+        tr.vregs = (0..256 * tr.halves).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
@@ -3097,8 +3448,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
     }
     if tr.lockstep {
-        // (Subgroup waves vote nowhere: no workgroup memory.)
-        if !tr.sg_waves {
+        // (Subgroup waves and the wave as one subgroup vote nowhere: no workgroup memory.)
+        if !tr.sg_waves && !tr.w2 {
             let z = tr.u(0);
             tr.vote_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
             let len = tr.u(6);
@@ -3283,8 +3634,19 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if spec.addresses {
         mem::preload_addresses(&mut tr)?;
     }
+    if spec.exec_counts && tr.native.is_some() && tr.zero_addr.is_none() {
+        tr.zero_addr = Some(mem::zero_page_addr(&mut tr)?);
+    }
     mem::stage_inputs(&mut tr)?;
-    if tr.wave_masks {
+    if tr.w2 {
+        // The wave as one subgroup: lane s of the low dword, lane s + 32 of the high.
+        let s = tr.subgroup_lane()?;
+        for h in 0..2 {
+            let in_hi = tr.bool_c(h == 1);
+            tr.own_bits[h] = Some((in_hi, s));
+        }
+        tr.own_bit = tr.own_bits[0];
+    } else if tr.wave_masks {
         let lane = tr.lane()?;
         let k32 = tr.u(32);
         let k31 = tr.u(31);
@@ -3347,6 +3709,15 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
     }
     ok(tr.b.end_function())?;
+    // (`Spec::exec_counts`: the entry point's blocks count their executions.)
+    if spec.exec_counts && tr.native.is_some() {
+        let f = tr.b.module_ref().functions.iter().position(|f| f.def.as_ref().and_then(|d| d.result_id) == Some(func)).ok_or("the entry point's function")?;
+        mem::count_blocks(&mut tr, f)?;
+    }
+    // (`Spec::marks_call`: the marks' function, after the entry point's.)
+    if let Some(f) = tr.mark_fn {
+        mem::emit_mark_fn(&mut tr, f)?;
+    }
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -3381,6 +3752,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
+        Stage::Compute if tr.w2 => {
+            tr.b.execution_mode(func, ExecutionMode::LocalSize, [32 * tr.w2_waves, 1, 1]);
+        }
         Stage::Compute => {
             let l = spec.cs_local_size;
             tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
@@ -3393,7 +3767,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -3678,9 +4052,11 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
 
 /// Starts of the sync blocks of a compute program outside lockstep mode:
 /// uniform blocks with an instruction that may place a workgroup barrier
-/// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane).
+/// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane). The wave as one
+/// subgroup with several waves: its s_barrier blocks (each wave's path there its own).
 fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
-    if tr.spec.stage != Stage::Compute || tr.lockstep {
+    let w2_waves = tr.w2 && tr.w2_waves > 1;
+    if tr.spec.stage != Stage::Compute || (tr.lockstep && !w2_waves) {
         return Vec::new();
     }
     let starts: Vec<u32> = block_starts(code).into_iter().collect();
@@ -3689,6 +4065,7 @@ fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
     }
     let barrier = |i: &Inst| match i.base_name() {
         Some("s_barrier") => true,
+        _ if w2_waves => false,
         Some("v_readlane_b32" | "v_readfirstlane_b32") => tr.spec.wave64,
         _ => i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")),
     };
@@ -3811,7 +4188,6 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                 j += 1;
             }
             if j - k >= LANE_GUARD_MIN {
-                let act = tr.active()?;
                 let run = &code[k..j];
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
@@ -3821,10 +4197,23 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                     tr.reset_vcache();
                     r
                 };
-                if act == tr.bool_c(true) {
-                    body(tr)?;
-                } else {
-                    tr.guarded(act, &mut body)?;
+                // (The wave as one subgroup: the run once for each half, under its lane's bit.)
+                let halves = if tr.w2 { tr.halves } else { 1 };
+                for h in 0..halves {
+                    if tr.w2 {
+                        tr.set_half(h);
+                        tr.half_fixed = true;
+                    }
+                    let act = tr.active()?;
+                    if act == tr.bool_c(true) {
+                        body(tr)?;
+                    } else {
+                        tr.guarded(act, &mut body)?;
+                    }
+                }
+                if tr.w2 {
+                    tr.half_fixed = false;
+                    tr.set_half(0);
                 }
                 guarded_until = j;
                 next_pc = code.get(j).map(|n| n.pc).unwrap_or(PC_EXIT);
@@ -4010,6 +4399,12 @@ struct Graph {
     order: Vec<usize>,
 }
 
+/// `RDNA_NEST_TRACE=1` (diagnosis): `emit_tree`'s decisions printed to stderr.
+fn nest_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDNA_NEST_TRACE").ok().as_deref() == Some("1"))
+}
+
 /// Nesting depth of guarded regions beyond which a block's dominated
 /// blocks follow its region instead of nesting in it (a long chain of
 /// joins would nest as deep as it is long).
@@ -4150,6 +4545,11 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
                 out.extend(g.succ[m].iter().copied());
             }
             out.retain(|t| !members.contains(t));
+        }
+        if nest_trace() {
+            let pad = "  ".repeat(depth as usize);
+            let kind = if node.header.is_some() { "loop" } else if certain { "certain" } else { "guarded" };
+            eprintln!("nest: {pad}{:#06x} {kind} (dominated {:?}, succ {:?}, exits {})", node.start, g.kids[k].iter().map(|&c| g.nodes[c].start).collect::<Vec<_>>(), g.succ[k].iter().map(|&c| g.nodes[c].start).collect::<Vec<_>>(), g.exits[k]);
         }
         if let Some(h) = node.header {
             emit_loop(tr, code, starts, loops, node.lo, node.hi, h)?;
@@ -4370,8 +4770,59 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     Ok(())
 }
 
+/// Whether the wave as one subgroup translates `ins` once for each half: vector instructions
+/// but the lane reads that write an SGPR (translated once, reading both halves).
+fn per_half(ins: &Inst) -> bool {
+    match ins.enc {
+        Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem => false,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => !matches!(ins.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")),
+        _ => true,
+    }
+}
+
+/// (Diagnosis: each instruction's operations after an `OpLine` with its address as the line and
+/// the half as the column, so a module's operations can be counted by the instruction they come
+/// from: `native-compile --inspect <hash> --lines`.)
+pub static DEBUG_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+    if tr.w2 && tr.halves == 2 && !tr.half_fixed && per_half(ins) {
+        // (The hardware reads an instruction's operands before it writes its results: the low
+        // half's SGPR writes, a compare's VCC word or a carry's, are held until the high half has
+        // read its operands. A compare of each lane against vcc_lo that writes VCC read the low
+        // half's mask as the value in the high half: the GI octree's free pass left the high
+        // half's lanes out, NATIVE-FINDINGS.md 2026-12-09.)
+        tr.set_half(0);
+        tr.w2_hold_block = tr.b.selected_block();
+        tr.w2_held = Some(Vec::new());
+        let r = translate_inst_half(tr, ins);
+        let held = tr.w2_held.take().unwrap_or_default();
+        r?;
+        tr.set_half(1);
+        translate_inst_half(tr, ins)?;
+        for (idx, t) in held {
+            let v = e(tr.b.load(tr.t.u32, None, t, None, []))?;
+            tr.set_sreg(idx, v)?;
+        }
+        tr.set_half(0);
+        return Ok(());
+    }
+    translate_inst_half(tr, ins)
+}
+
+fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
+    if DEBUG_LINES.load(std::sync::atomic::Ordering::Relaxed) && tr.b.selected_block().is_some() {
+        let f = match tr.line_file {
+            Some(f) => f,
+            None => {
+                let f = tr.b.string("rdna");
+                tr.line_file = Some(f);
+                f
+            }
+        };
+        tr.b.line(f, ins.pc, tr.half);
+    }
     translate_one(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
@@ -4442,7 +4893,7 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
 fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index, tr.vertex_ids) {
+    let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index.or(tr.dump_li), tr.vertex_ids) {
         (Some(buf), Some(wg), Some(li), _) => {
             let mut cond = tr.bool_c(true);
             for (k, gk) in g.iter().enumerate() {
@@ -4492,6 +4943,34 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
         let s = tr.get_scc()?;
         let s = tr.bool_to_u(s)?;
         put(tr, 384, s)?;
+        // (The wave as one subgroup: the high half's VGPRs in the slot 32 on, its SGPRs and SCC
+        // the same.)
+        if tr.w2 && tr.halves == 2 && tr.dump_li.is_some() {
+            let hi = tr.u(32 * DUMP_STRIDE);
+            let base2 = e(tr.b.i_add(u, None, base, hi))?;
+            let put2 = |tr: &mut T, k: u32, v: Word| -> R<()> {
+                let kk = tr.u(k);
+                let i = e(tr.b.i_add(u, None, base2, kk))?;
+                let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
+                ok(tr.b.store(p, v, None, []))
+            };
+            for k in 0..256 {
+                let v = tr.vreg_of(k, 1)?;
+                put2(tr, k, v)?;
+            }
+            for k in 0..128 {
+                let v = tr.sreg(k)?;
+                put2(tr, 256 + k, v)?;
+            }
+            put2(tr, 384, s)?;
+            let k385 = tr.u(385);
+            let i = e(tr.b.i_add(u, None, base2, k385))?;
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
+            let n = e(tr.b.load(u, None, p, None, []))?;
+            let one = tr.u(1);
+            let n1 = e(tr.b.i_add(u, None, n, one))?;
+            ok(tr.b.store(p, n1, None, []))?;
+        }
         let k385 = tr.u(385);
         let i = e(tr.b.i_add(u, None, base, k385))?;
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
@@ -4560,6 +5039,7 @@ impl Spec {
             lane_votes,
             lockstep_off,
             sg_waves,
+            wave_sg,
             sg_appends,
             known_active,
             hw_bounds,
@@ -4576,11 +5056,17 @@ impl Spec {
             dep_loads,
             marks_part,
             marks_held,
+            marks_call,
             sgpr_ubo,
             gpu_loads,
             gpu_res,
             pt_linear,
             outlier,
+            dyn_classes,
+            smem_wide,
+            lean_loads,
+            exec_counts,
+            smem_groups,
         } = self;
         let flags = [
             *wave64,
@@ -4615,6 +5101,13 @@ impl Spec {
             *marks_part,
             *marks_held,
             *pt_linear,
+            *marks_call,
+            *dyn_classes,
+            *wave_sg,
+            *smem_wide,
+            *lean_loads,
+            *exec_counts,
+            *smem_groups,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4660,6 +5153,7 @@ impl Spec {
             ImageDim::D2MsaaArray => 7,
             ImageDim::CubeArray => 8,
             ImageDim::D3OrD2 => 9,
+            ImageDim::CubeOr2D => 10,
         };
         let class = |c: NumClass| match c {
             NumClass::Float => 0,
@@ -4783,6 +5277,7 @@ impl Spec {
                 7 => ImageDim::D2MsaaArray,
                 8 => ImageDim::CubeArray,
                 9 => ImageDim::D3OrD2,
+                10 => ImageDim::CubeOr2D,
                 _ => return None,
             })
         };
@@ -4869,11 +5364,18 @@ impl Spec {
             dep_loads: f(28),
             marks_part: f(29),
             marks_held: f(30),
+            marks_call: f(32),
             sgpr_ubo,
             gpu_loads,
             gpu_res,
             pt_linear: f(31),
             outlier,
+            dyn_classes: f(33),
+            wave_sg: f(34),
+            smem_wide: f(35),
+            lean_loads: f(36),
+            exec_counts: f(37),
+            smem_groups: f(38),
         })
     }
 }
@@ -4943,11 +5445,18 @@ mod tests {
         s.dep_loads = b();
         s.marks_part = b();
         s.marks_held = b();
+        s.marks_call = b();
         s.sgpr_ubo = 7;
         s.gpu_loads = 0xdead_beef_0000_1234;
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
+        s.dyn_classes = b();
+        s.wave_sg = b();
+        s.smem_wide = b();
+        s.lean_loads = b();
+        s.exec_counts = b();
+        s.smem_groups = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5032,11 +5541,18 @@ mod tests {
             dep_loads: false,
             marks_part: false,
             marks_held: false,
+            marks_call: false,
             sgpr_ubo: 0,
             gpu_loads: 0,
             gpu_res: 0,
             pt_linear: false,
             outlier: None,
+            dyn_classes: false,
+            wave_sg: false,
+            smem_wide: false,
+            lean_loads: false,
+            exec_counts: false,
+            smem_groups: false,
         }
     }
 
@@ -5744,6 +6260,47 @@ mod tests {
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         let ors = loader.module().functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::GroupNonUniformBitwiseOr).count();
         assert_eq!(ors, 2);
+    }
+
+    /// The wave as one subgroup: a compare of each lane against vcc_lo that writes VCC reads the
+    /// mask VCC held before it in both halves. The low half's result is held until the high half
+    /// has read its operands (`translate_inst`): no store to vcc_lo between its two reads.
+    #[test]
+    fn wave_sg_reads_operands_before_writes() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let vopc = |o: u32, s0: u32, v1: u32| (0x3E << 25) | (o << 17) | (v1 << 9) | s0;
+        let words = [
+            vopc(op(VOPC, "v_cmp_eq_u32"), 106, 1),                               // vcc = vcc_lo == v1
+            (0x17D << 23) | (4 << 16) | (op(SOP1, "s_bcnt1_i32_b64") << 8) | 106, // s4 = popcount(vcc)
+            (0x3F << 25) | (3 << 17) | (op(VOP1, "v_mov_b32") << 9) | 4,          // v3 = s4
+            (0x36 << 26) | (op(DS, "ds_write_b32") << 18),                        // ds_write_b32 v0, v3
+            3 << 8,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.cs_rsrc2 = 1 << 15;
+        spec.wave_sg = true;
+        spec.reg_vars = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.wave_sg, "{:?}", out.warnings);
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let id_of = |o: &rspirv::dr::Operand| if let rspirv::dr::Operand::IdRef(x) = o { Some(*x) } else { None };
+        let k106: Vec<u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant && i.operands.first() == Some(&rspirv::dr::Operand::LiteralBit32(106))).filter_map(|i| i.result_id).collect();
+        let insts: Vec<_> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let vcc_lo: std::collections::HashSet<u32> = insts.iter().filter(|i| i.class.opcode == Op::AccessChain && i.operands.len() == 2 && id_of(&i.operands[1]).is_some_and(|x| k106.contains(&x))).filter_map(|i| i.result_id).collect();
+        let at = |o: Op| -> Vec<usize> { insts.iter().enumerate().filter(|(_, i)| i.class.opcode == o && i.operands.first().and_then(id_of).is_some_and(|p| vcc_lo.contains(&p))).map(|(k, _)| k).collect() };
+        let (loads, stores) = (at(Op::Load), at(Op::Store));
+        // (The compare's reads, one in each half; s_bcnt1 reads it after.)
+        assert!(loads.len() >= 3, "vcc_lo read in each half and by s_bcnt1: {loads:?}");
+        let (first, last) = (loads[0], loads[1]);
+        assert!(!stores.iter().any(|&k| k > first && k < last), "a store to vcc_lo between its reads: loads {loads:?}, stores {stores:?}");
+        assert!(stores.iter().any(|&k| k > last), "vcc_lo written after the reads: {stores:?}");
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

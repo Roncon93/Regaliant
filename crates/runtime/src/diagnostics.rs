@@ -74,6 +74,62 @@ fn apply_diagnostics() -> Vec<String> {
 /// replace them (`set_unless_given`).
 static DIAGNOSTICS_SET: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+/// The switches the native renderer runs with when it is the game's renderer (the user,
+/// 2026-12-10 night: in this line the native renderer replaces main's, and the game runs on it
+/// the way players start it): its executor alone, drawing every frame with its own textures and
+/// presenting through its own swapchain (`native_rt::own`), main's renderer never started. They
+/// are the set every measurement of the native line ran with (local-data's std-alone vars and the
+/// cull programs' GPU chains), each set only where the environment (a developer's run, the
+/// player's diagnostics.txt) does not give it. `DS_RENDERER=main`: main's renderer instead (its
+/// code stays in its folders, unused).
+const NATIVE_DEFAULTS: [(&str, &str); 18] = [
+    ("DS_NATIVE_SHADOW", "1"),
+    ("DS_NATIVE_EXEC", "verify"),
+    ("DS_NATIVE_EXEC_DRAWS", "1"),
+    ("DS_NATIVE_EXEC_CONTINUOUS", "1"),
+    ("DS_NATIVE_PRESENT", "1"),
+    ("DS_NATIVE_ALONE", "1"),
+    ("DS_C4", "0"),
+    ("DS_NATIVE_SHADOW_EVERY", "600"),
+    ("DS_NATIVE_EXEC_CHECK", "1000000"),
+    ("DS_NATIVE_EXEC_CHECK_FROM", "1150"),
+    ("DS_NATIVE_EXEC_HOLD_CHECKS", "0"),
+    ("DS_NATIVE_EXEC_CHECK_WAIT_S", "240"),
+    ("DS_NATIVE_COMPARE", "0"),
+    ("DS_NATIVE_COMPARE_SAVE_EVERY", "4"),
+    ("DS_NATIVE_COMPARE_SAVES", "10"),
+    ("DS_NATIVE_COMPARE_SAMPLE", "0"),
+    ("DS_NATIVE_EXEC_LOW_MEMORY_MIB", "1"),
+    ("DS_NATIVE_GPU_CHAINS", "9c5f1fe2d67ef309+6543924b2d9b7f72+70a0b2657f6ae89e"),
+];
+
+/// Whether the game runs on main's renderer (`DS_RENDERER=main`), else the native one.
+pub(crate) fn main_renderer() -> bool {
+    std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("main"))
+}
+
+/// Sets `NATIVE_DEFAULTS` unless main's renderer is asked for.
+/// SAFETY: at the start of `main`, before any thread of ours (as `apply_diagnostics`).
+unsafe fn apply_renderer_defaults() {
+    if main_renderer() {
+        return;
+    }
+    for (k, v) in NATIVE_DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
+/// The renderer's log line: native's switches given other values than its defaults listed.
+fn renderer_line() -> String {
+    if main_renderer() {
+        return "renderer: main's (DS_RENDERER=main)".into();
+    }
+    let other: Vec<String> = NATIVE_DEFAULTS.iter().filter_map(|(k, v)| std::env::var(k).ok().filter(|g| g != v).map(|g| format!("{k}={g}"))).collect();
+    if other.is_empty() { "renderer: native (its switches as by default)".into() } else { format!("renderer: native (switches given other values: {})", other.join(", ")) }
+}
+
 /// Sets `k` to `v` unless the environment gave it a value of its own: a value from the
 /// player's diagnostics.txt does not count (safe mode's and the self-play's settings win over
 /// it). SAFETY: only before any thread of ours starts.

@@ -136,6 +136,11 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         lane_votes: false,
         lockstep_off: false,
         sg_waves: false,
+        wave_sg: false,
+        smem_wide: false,
+        lean_loads: false,
+        exec_counts: false,
+        smem_groups: false,
         // RDNA_SG_APPENDS=0: wave-aggregated appends as before (exact in
         // wave-mask mode, each lane its own outside it).
         sg_appends: std::env::var("RDNA_SG_APPENDS").ok().as_deref() != Some("0") && u.stage == Stage::Compute && crate::translate::has_append(&insts),
@@ -157,6 +162,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         dep_loads: false,
         marks_part: false,
         marks_held: false,
+        marks_call: false,
         // RDNA_SGPR_UBO=<n>: `Spec::sgpr_ubo` (validation).
         sgpr_ubo: std::env::var("RDNA_SGPR_UBO").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         // RDNA_GPU_CHAINS=1 (with RDNA_ADDRESSES): every load and read-only
@@ -171,6 +177,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         // through one buffer at guest offsets (`Spec::pt_linear`, front end 2).
         pt_linear: gpu_chains && std::env::var_os("RDNA_PT_LINEAR").is_some(),
         outlier: None,
+        dyn_classes: false,
         stage: u.stage,
         user_sgprs: users,
         user_base,

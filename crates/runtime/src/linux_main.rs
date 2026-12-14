@@ -20,6 +20,7 @@ fn shutdown(code: i32) -> ! {
     hle::libs::savedata::flush_on_exit();
     gpu::shutdown();
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     gpu::precompile::exact_flush();
     gpu::trcache::flush();
     if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
@@ -602,3 +603,7 @@ mod linux_shutdown_tests {
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// A profile-instrumented build writes its counters here (upstream's `pgo_write`; Linux builds
+/// are not profile-instrumented).
+fn pgo_write() {}

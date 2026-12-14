@@ -19,6 +19,9 @@ mod cpucheck;
 mod exception;
 mod text_hooks;
 mod gpu;
+mod native_rt;
+mod recslab;
+mod memhooks;
 #[cfg_attr(target_os = "linux", path = "platform/linux/guestprof.rs")]
 mod guestprof;
 mod heap;

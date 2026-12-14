@@ -415,6 +415,8 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         lockstep,
         wave_masks,
         sg_waves,
+        // (The translated renderer's specs never ask for the wave as one subgroup.)
+        wave_sg: false,
         sg_appends,
         known_active,
         unchecked_res,
@@ -443,6 +445,7 @@ mod tests {
             lockstep: true,
             wave_masks: false,
             sg_waves: true,
+            wave_sg: false,
             sg_appends: 2,
             known_active: 99,
             unchecked_res: 0b101,
