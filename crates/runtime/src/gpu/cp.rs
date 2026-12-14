@@ -7991,6 +7991,7 @@ impl Cp {
                     }
                     Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
                 }
+                if !self.compute { crate::framepath::note(crate::framepath::Kind::CpFlip); }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 if super::capture::needs_boundary_sync(n) { self.sync(); }
                 super::capture::on_flip(n);
@@ -8029,6 +8030,7 @@ impl Cp {
                     let now: Vec<String> = (0..n.min(9) + 3).map(|k| at + 4 * k).filter(|&w| guest_readable(w, 4)).map(|w| format!("{:08x}", unsafe { rd32(w) })).collect();
                     crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
+                if !self.compute { crate::framepath::note(crate::framepath::Kind::CpFlip); }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
                 super::capture::on_flip(n);
             }

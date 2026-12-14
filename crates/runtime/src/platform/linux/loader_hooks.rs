@@ -28,7 +28,9 @@ pub fn guest_readable(a: u64, len: u64) -> bool {
     else {
         return false;
     };
+    let t_wait = std::time::Instant::now();
     let memory = crate::mem::MEM.lock();
+    crate::mem::note_hold(crate::mem::WAIT_READABLE, t_wait.elapsed().as_nanos() as u64);
     let mut at = a;
     while at < end {
         let Some(vma) = memory.find(at) else {

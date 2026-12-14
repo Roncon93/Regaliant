@@ -720,7 +720,7 @@ const FIXES: &[Fix] = &[
         change: Change::Hook { at: 0, handler: crate::gamestep::submit_hook },
         kind: "diagnosis",
         why: "logs each frame's submit beside the frame steps",
-        only_with: Some("DS_PACE_PAIR"),
+        only_with: Some("DS_PACE_PAIR|DS_FRAME_PATH"),
     },
     // The frame step (`gamestep`): after the application's per-frame call of it returned
     // (eboot+0xb27f77 calls eboot+0xb280e0; `mov rax,[rbx+28E8h]`, rbx the application

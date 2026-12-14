@@ -3177,10 +3177,14 @@ static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// alias. Returns (alias slots, as `Vma::slots`; anonymous-section offset).
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
+    let c0 = std::time::Instant::now();
     crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    let c1 = std::time::Instant::now();
     repaged(addr, size);
+    let c2 = std::time::Instant::now();
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
+    let c3 = std::time::Instant::now();
     // The alias first, outside the mapping guard: it maps the same section bytes at another
     // address, which no take, check or arming covers, and nothing uses it before this
     // returns its slot. (Under the guard its mmap held every reader of the range 3-12 ms
@@ -3188,6 +3192,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     let t = std::time::Instant::now();
     let alias = sec::map_alias(addr, size, which, off);
     let alias_us = t.elapsed().as_micros();
+    let c4 = std::time::Instant::now();
     let _arm = crate::gpu::resident::remap_guard_for(addr, size);
     let t0 = std::time::Instant::now();
     let z0 = sec::zeroed_bytes();
@@ -3211,6 +3216,16 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         }
     };
     crate::gpu::resident::settled(addr, size);
+    let c5 = std::time::Instant::now();
+    {
+        static P: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+        let d = [c1 - c0, c2 - c1, c3 - c2, c4 - c3, t0 - c4, c5 - t0];
+        for (a, x) in P.iter().zip(d) { a.fetch_add(x.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+        if (c5 - c0).as_millis() >= 20 {
+            let ms = |x: std::time::Duration| x.as_secs_f64() * 1e3;
+            crate::info!("section commit parts {addr:#x}+{size:#x}: track {:.1}, repaged {:.1}, alloc+gpu writes {:.1}, alias {:.1}, remap guard {:.1}, view+settle {:.1} ms (totals ms {:?})", ms(d[0]), ms(d[1]), ms(d[2]), ms(d[3]), ms(d[4]), ms(d[5]), P.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000).collect::<Vec<_>>());
+        }
+    }
     let total = t0.elapsed();
     if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         crate::info!("section commit {addr:#x}+{size:#x}: {} us under the mapping guard (view {} us: isolate {iso}, map {map}, zero {zero} for {} bytes, protect {protect}; settling {} us; the alias before it {alias_us} us)", total.as_micros(), (t1 - t0).as_micros(), sec::zeroed_bytes() - z0, t1.elapsed().as_micros());
@@ -3577,9 +3592,11 @@ impl MemState {
                 }
             }
         }
+        let t_phase = std::time::Instant::now();
         if !existing.is_empty() {
             self.unmap_range_for(addr, addr + size, crate::sections::SPLIT_MAP_OVER);
         }
+        let t_unmapped = std::time::Instant::now();
         let (mut slots, mut off) = (0u8, 0);
         if kind == VmaKind::Direct && size >= 64 << 20 {
             // (What `DS_MIXED_VIEWS` rules name.)
@@ -3608,6 +3625,7 @@ impl MemState {
                 return Err(e);
             }
         }
+        let t_committed = std::time::Instant::now();
         if kind == VmaKind::Direct && phys_carry() && !crate::sections::on() {
             unpark(addr, phys, size, prot);
         }
@@ -3647,10 +3665,14 @@ impl MemState {
             self.flexible_used += size;
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
+        let t_inserted = std::time::Instant::now();
         self.rg_update(addr, addr + size);
+        let t_rg = std::time::Instant::now();
         if kind == VmaKind::Direct && prot != 0 {
             crate::gpu::dmempool::mapped(addr, size, phys);
         }
+        let t_pool = std::time::Instant::now();
+        note_map_phases([t_unmapped - t_phase, t_committed - t_unmapped, t_inserted - t_committed, t_rg - t_inserted, t_pool - t_rg], size, !existing.is_empty(), kind);
         bump_gen(addr, addr + size);
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)
@@ -3903,3 +3925,74 @@ mod tests {
         assert_eq!(vma_bounds(a + 0x123), None, "unmapped");
     }
 }
+
+/// Holds of the memory table by the title's memory calls (`hle::kernel::memory`) and waits for
+/// it in `guest_readable` (`Linux MEM:` heartbeat line): per kind [count, total ns, max ns,
+/// holds of 5 ms or more, of 20 ms or more].
+pub const HOLD_MAP: usize = 0;
+pub const HOLD_UNMAP: usize = 1;
+pub const HOLD_PROTECT: usize = 2;
+pub const HOLD_DMEM_RELEASE: usize = 3;
+pub const WAIT_READABLE: usize = 4;
+pub static HOLDS: [[std::sync::atomic::AtomicU64; 5]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 5];
+
+pub fn note_hold(kind: usize, ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h = &HOLDS[kind];
+    h[0].fetch_add(1, Relaxed);
+    h[1].fetch_add(ns, Relaxed);
+    h[2].fetch_max(ns, Relaxed);
+    if ns >= 5_000_000 { h[3].fetch_add(1, Relaxed); }
+    if ns >= 20_000_000 {
+        h[4].fetch_add(1, Relaxed);
+        crate::info!("MEM {}: {:.1} ms on {} (frame-path ns {})", ["map hold", "unmap hold", "protect hold", "dmem_release hold", "readable wait"][kind], ns as f64 / 1e6, crate::log::thread_name(), crate::framepath::now());
+    }
+}
+
+/// Times a hold of the memory table from its creation (after the lock was taken) to its drop.
+pub struct Held(usize, std::time::Instant);
+impl Held {
+    pub fn new(kind: usize) -> Self { Held(kind, std::time::Instant::now()) }
+}
+impl Drop for Held {
+    fn drop(&mut self) { note_hold(self.0, self.1.elapsed().as_nanos() as u64); }
+}
+
+/// The memory table, its hold timed as `kind` until the returned guard drops.
+pub fn held(kind: usize) -> HeldGuard {
+    let g = MEM.lock();
+    HeldGuard(g, Held::new(kind))
+}
+pub struct HeldGuard(parking_lot::MutexGuard<'static, MemState>, #[allow(dead_code)] Held);
+impl std::ops::Deref for HeldGuard {
+    type Target = MemState;
+    fn deref(&self) -> &MemState { &self.0 }
+}
+impl std::ops::DerefMut for HeldGuard {
+    fn deref_mut(&mut self) -> &mut MemState { &mut self.0 }
+}
+
+/// The `Linux MEM:` line's body.
+pub fn holds_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ph: Vec<u64> = MAP_PHASES.iter().map(|x| x.load(Relaxed) / 1_000_000).collect();
+    format!("map_phases_ms unmap_over={} commit={} insert={} rg_update={} dmempool={} ", ph[0], ph[1], ph[2], ph[3], ph[4]) + &["map", "unmap", "protect", "dmem_release", "readable_wait"].iter().enumerate().map(|(i, n)| {
+        let h = &HOLDS[i];
+        format!("{n}={} {n}_ms={} {n}_max_ms={} {n}_5ms={} {n}_20ms={}", h[0].load(Relaxed), h[1].load(Relaxed) / 1_000_000, h[2].load(Relaxed) / 1_000_000, h[3].load(Relaxed), h[4].load(Relaxed))
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// `map`'s time by phase [replaced mappings' unmap, commit (host mapping, zeroing), checks and
+/// insert, rg_update, the GPU page table's dmempool], ns, for the `Linux MEM:` line.
+pub static MAP_PHASES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn note_map_phases(d: [std::time::Duration; 5], size: u64, over: bool, kind: VmaKind) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (a, x) in MAP_PHASES.iter().zip(d) { a.fetch_add(x.as_nanos() as u64, Relaxed); }
+    let total: std::time::Duration = d.iter().sum();
+    if total.as_millis() >= 20 {
+        let ms = |x: std::time::Duration| x.as_secs_f64() * 1e3;
+        crate::info!("mem: map {kind:?} {} KiB{} took {:.1} ms: unmap over {:.1}, commit {:.1}, insert {:.1}, rg_update {:.1}, dmempool {:.1}", size >> 10, if over { " over mappings" } else { "" }, ms(total), ms(d[0]), ms(d[1]), ms(d[2]), ms(d[3]), ms(d[4]));
+    }
+}
+

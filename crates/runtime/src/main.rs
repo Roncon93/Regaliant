@@ -50,6 +50,7 @@ mod perfhud;
 mod jobidle;
 mod bench;
 mod camhook;
+mod framepath;
 mod gamestep;
 mod game;
 mod dispmode;
