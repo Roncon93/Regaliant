@@ -430,7 +430,7 @@ impl Progress {
             // (Ended at once, not through `exit`: its teardown runs the libraries' own with the
             // driver's compiling threads cut off where they stood, which can hang.)
             // SAFETY: ends this process; the pseudo handle needs no close.
-            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), STOPPED as u32) };
+            unsafe { crate::platform::os::Win32::System::Threading::TerminateProcess(crate::platform::os::Win32::System::Threading::GetCurrentProcess(), STOPPED as u32) };
         }
         let (done, cur) = (PROGRESS.done_w.load(Ordering::Relaxed), PROGRESS.cur_w.load(Ordering::Relaxed));
         let (jobs, jdone) = (PROGRESS.jobs.load(Ordering::Relaxed), PROGRESS.jobs_done.load(Ordering::Relaxed));
@@ -598,7 +598,7 @@ impl Gate {
 
 /// The physical memory free now (MiB).
 fn avail_mib() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use crate::platform::os::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `m` is a MEMORYSTATUSEX with its length set, as the call asks.
@@ -606,9 +606,9 @@ fn avail_mib() -> u64 {
 }
 
 /// This process's memory counters.
-fn mem_counters() -> windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX {
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+fn mem_counters() -> crate::platform::os::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX {
+    use crate::platform::os::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     // SAFETY: `c` is a PROCESS_MEMORY_COUNTERS_EX with its size set (the call takes it as the

@@ -115,6 +115,22 @@ pub fn apply() {
             cpus = own;
         }
     }
+    // The graphics command processor on CPUs of its own (`DS_GFX_CPUS=<mask>`,
+    // decimal; unset or 0: as the other front-end threads), e.g. the P-cores
+    // of a hybrid CPU while its parallel workers stay anywhere.
+    if MAIN.with(|m| m.get()) {
+        static GFX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let own = *GFX.get_or_init(|| {
+            let m = std::env::var("DS_GFX_CPUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if m != 0 {
+                crate::info!("gpu: the graphics command processor on logical CPUs {m:#x} (DS_GFX_CPUS)");
+            }
+            m
+        });
+        if own != 0 {
+            cpus = own;
+        }
+    }
     let want = (level, cpus);
     let had = APPLIED.with(|a| a.replace(want));
     if had != want {
@@ -124,7 +140,7 @@ pub fn apply() {
 
 #[cold]
 fn set(had: (u64, u64), want: (u64, u64)) {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
+    use crate::platform::os::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
     if had.0 != want.0 {
         let p = match want.0 {
             0 => THREAD_PRIORITY_NORMAL,
@@ -149,6 +165,21 @@ fn set(had: (u64, u64), want: (u64, u64)) {
             crate::warn!("gpu: thread affinity {mask:#x} not set ({})", std::io::Error::last_os_error());
         }
     }
+}
+
+/// How many logical CPUs the process may use, for sizing worker pools: the
+/// launch mask on Linux (`os::launch_cpu_mask`), not the calling thread's, which
+/// a pin (`tune cp_cpus`, `DS_GFX_CPUS`) narrows; `available_parallelism`
+/// elsewhere (process-wide there).
+pub fn logical_cpus() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let n = crate::platform::os::launch_cpu_mask().count_ones() as usize;
+        if n > 0 {
+            return Some(n);
+        }
+    }
+    std::thread::available_parallelism().ok().map(|n| n.get())
 }
 
 /// The logical CPUs `cp_cpus` AUTO stands for: the first last-level-cache
@@ -206,7 +237,7 @@ fn guest_from(front: u64, process: u64) -> u64 {
 /// (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records of RelationProcessorCore:
 /// PROCESSOR_RELATIONSHIP from 8, GroupMask[0].Mask at 32, .Group at 40).
 fn core_groups() -> Vec<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+    use crate::platform::os::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
     let mut len = 0u32;
     unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
     if len == 0 {
@@ -239,7 +270,7 @@ fn core_groups() -> Vec<u64> {
 
 /// The process's affinity mask (processor group 0).
 pub(crate) fn process_mask() -> u64 {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    use crate::platform::os::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
     let (mut process, mut system) = (0usize, 0usize);
     if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
         return 0;
@@ -252,7 +283,7 @@ pub(crate) fn process_mask() -> u64 {
 /// Relationship at 0, Size at 4, CACHE_RELATIONSHIP from 8: Level at 8,
 /// GroupMask.Mask at 40, GroupMask.Group at 48).
 fn l3_groups() -> Vec<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationCache};
+    use crate::platform::os::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationCache};
     let mut len = 0u32;
     unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut len) };
     if len == 0 {

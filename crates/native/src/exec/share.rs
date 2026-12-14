@@ -121,7 +121,10 @@ impl Exec {
         })();
         if let Err(e) = r {
             for h in &handles {
+                #[cfg(windows)]
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(h.handle as _) };
+                #[cfg(not(windows))]
+                unsafe { libc::close(h.handle as i32) };
             }
             Self::share_free(&self.gpu.device, &sh);
             return Err(e);

@@ -78,7 +78,7 @@ pub(super) fn note_program(id: u64, kind: u8, exe: bool, user_sgprs: u16, words:
         std::thread::Builder::new()
             .name("native-prep-notes".into())
             .spawn(move || {
-                unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
+                unsafe { crate::platform::os::Win32::System::Threading::SetThreadPriority(crate::platform::os::Win32::System::Threading::GetCurrentThread(), crate::platform::os::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
                 for (id, b) in rx {
                     write_program(id, &b);
                 }

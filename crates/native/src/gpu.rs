@@ -1767,6 +1767,29 @@ fn device_lacks(instance: &ash::Instance, p: vk::PhysicalDevice, pr: &vk::Physic
     (lacks, sparse)
 }
 
+
+/// The window system's surface extensions besides VK_KHR_surface (Linux: SDL's, set by the
+/// runtime before a device is made; Windows: VK_KHR_win32_surface).
+pub static WINDOW_EXTS: std::sync::OnceLock<Vec<std::ffi::CString>> = std::sync::OnceLock::new();
+
+fn window_exts() -> Vec<&'static std::ffi::CStr> {
+    #[cfg(windows)]
+    return vec![ash::khr::win32_surface::NAME];
+    #[cfg(not(windows))]
+    WINDOW_EXTS.get().map(|v| v.iter().map(|c| c.as_c_str()).filter(|c| *c != ash::khr::surface::NAME).collect()).unwrap_or_default()
+}
+
+/// Windows' surface functions (None elsewhere: their queries are Windows' only).
+fn w32_new(entry: &ash::Entry, instance: &ash::Instance) -> Option<ash::khr::win32_surface::Instance> {
+    #[cfg(windows)]
+    return Some(ash::khr::win32_surface::Instance::new(entry, instance));
+    #[cfg(not(windows))]
+    {
+        let _ = (entry, instance);
+        None
+    }
+}
+
 /// The device `Gpu::new` takes of `pdevs` (`device_lacks`; of the usable ones one whose graphics
 /// family can show a window (Windows' query `w32`, where the instance has it), then the card's own
 /// driver before a layer's, one with sparse buffers, discrete before integrated, virtual and the
@@ -1986,7 +2009,7 @@ pub fn decl() -> &'static Decl {
             let surf = has(ash::khr::surface::NAME) && has(ash::khr::win32_surface::NAME);
             let exts = if surf { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
             let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts), None) }, "instance")?;
-            let w32 = surf.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
+            let w32 = surf.then(|| w32_new(&entry, &instance)).flatten();
             let d = vkr(unsafe { instance.enumerate_physical_devices() }, "devices").and_then(|pdevs| match pick_device(&instance, &pdevs, w32.as_ref()) {
                 (Some(p), _) => Ok(decide(&instance, p)),
                 (None, devices) => Err(format!("no usable Vulkan device ({devices})")),
@@ -2186,8 +2209,9 @@ impl Gpu {
         // executor's picture through this device's own swapchain, NATIVE-DESIGN.md 7o.)
         let inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
         let inst_has = |n: &std::ffi::CStr| inst_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
-        let want_surface = inst_has(ash::khr::surface::NAME) && inst_has(ash::khr::win32_surface::NAME);
-        let mut iexts: Vec<*const std::ffi::c_char> = if want_surface { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
+        let plat = window_exts();
+        let want_surface = inst_has(ash::khr::surface::NAME) && !plat.is_empty() && plat.iter().all(|n| inst_has(n));
+        let mut iexts: Vec<*const std::ffi::c_char> = if want_surface { std::iter::once(ash::khr::surface::NAME.as_ptr()).chain(plat.iter().map(|n| n.as_ptr())).collect() } else { Vec::new() };
         // (HDR10's colour space for the presenter's swapchain, the PC setting HDR, where the
         // loader offers it: without it a surface lists sRGB formats only.)
         if want_surface && inst_has(ash::ext::swapchain_colorspace::NAME) {
@@ -2323,7 +2347,7 @@ impl Gpu {
         // mirror needs them), discrete before integrated, virtual and the CPU's last; of equal
         // rank the first the loader lists; above all one whose graphics family can show a window.
         // Each device reported with what it lacks.)
-        let w32_pick = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
+        let w32_pick = want_surface.then(|| w32_new(&entry, &instance)).flatten();
         let (best, devices) = pick_device(&instance, &pdevs, w32_pick.as_ref());
         let Some(pick) = best else { return Err(format!("no usable Vulkan device ({devices})")) };
         // (How the translated modules are given to it, decided once: `decl`.)
@@ -2888,7 +2912,7 @@ impl Gpu {
         let (fg_at, fg_queues_said) = if !want_swapchain || !WANT_FG_QUEUES.load(std::sync::atomic::Ordering::Relaxed) {
             (None, "not asked for".to_string())
         } else {
-            let w32 = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
+            let w32 = want_surface.then(|| w32_new(&entry, &instance)).flatten();
             // SAFETY: a family index of the picked device.
             let presents = |f: u32| w32.as_ref().is_some_and(|w| unsafe { w.get_physical_device_win32_presentation_support(pick, f) });
             match fg_queues_from(&families, &mut counts, &presents) {
@@ -3000,9 +3024,9 @@ impl Gpu {
                 // vkGetDeviceProcAddr for that name, its vkGetInstanceProcAddr for the rest.
                 let sl_entry = unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa }) };
                 let sl_inst = unsafe { ash::Instance::load_with(|name| if name == c"vkGetDeviceProcAddr" { gdpa as *const std::ffi::c_void } else { std::mem::transmute::<vk::PFN_vkVoidFunction, *const std::ffi::c_void>(gipa(ih, name.as_ptr())) }, ih) };
-                (want_surface.then(|| ash::khr::surface::Instance::new(&sl_entry, &sl_inst)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&sl_entry, &sl_inst)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&sl_inst, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&sl_inst, &device)), want_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&sl_inst, &device)))
+                (want_surface.then(|| ash::khr::surface::Instance::new(&sl_entry, &sl_inst)), want_surface.then(|| w32_new(&sl_entry, &sl_inst)).flatten(), want_swapchain.then(|| ash::khr::swapchain::Device::new(&sl_inst, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&sl_inst, &device)), want_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&sl_inst, &device)))
             }
-            None => (want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance)), want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance)), want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&instance, &device)), want_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &device))),
+            None => (want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance)), want_surface.then(|| w32_new(&entry, &instance)).flatten(), want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device)), want_hdr_md.then(|| ash::ext::hdr_metadata::Device::new(&instance, &device)), want_fse.then(|| ash::ext::full_screen_exclusive::Device::new(&instance, &device))),
         };
         // SAFETY: the SDK's vkGetDeviceProcAddr with this device; the name's function's type.
         let wait_idle_proxy = extras.filter(|_| extras_on).and_then(|x| unsafe { (x.proxies.1)(device.handle(), c"vkDeviceWaitIdle".as_ptr()) }).map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkDeviceWaitIdle>(f) });

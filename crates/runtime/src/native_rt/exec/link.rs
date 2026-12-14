@@ -252,7 +252,7 @@ fn run_item(l: &mut Lister, it: Item) {
 }
 
 fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<Item>>, sh: Arc<Shared>) {
-    LIST_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    LIST_TID.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     crate::thread::pin_native();
     loop {
         let tw = Instant::now();

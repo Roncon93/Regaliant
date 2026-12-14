@@ -176,7 +176,7 @@ fn trim() {
     if k == 0 {
         return;
     }
-    use windows_sys::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
+    use crate::platform::os::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
     let b = BASE.load(Ordering::Acquire);
     let mut gone = [0u32; CAP];
     let mut g = 0;
@@ -257,7 +257,7 @@ fn base() -> usize {
     if b != 0 {
         return b;
     }
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     let p = unsafe { VirtualAlloc(std::ptr::null(), RESERVE + SLAB, MEM_RESERVE, PAGE_READWRITE) } as usize;
     if p == 0 {
         return 0;
@@ -298,7 +298,7 @@ fn take() -> usize {
         return 0;
     }
     if let Some(i) = again {
-        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+        use crate::platform::os::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
         let s = b + i * SLAB;
         if unsafe { VirtualAlloc(s as _, SLAB, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
             let mut f = LISTS.lock();
@@ -316,7 +316,7 @@ fn take() -> usize {
         NEXT.fetch_sub(1, Ordering::Relaxed);
         return 0;
     }
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
     let s = b + i * SLAB;
     if unsafe { VirtualAlloc(s as _, SLAB, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return 0;

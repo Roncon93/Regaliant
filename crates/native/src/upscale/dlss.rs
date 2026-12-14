@@ -668,6 +668,7 @@ pub mod below {
 
     /// The interposer's import of GetProcAddress pointed at `gpa` (said in the notes).
     pub(super) fn install(lib: &Lib) {
+        #[cfg(windows)]
         REAL_GPA.store(windows_sys::Win32::System::LibraryLoader::GetProcAddress as *const () as usize, Relaxed);
         // SAFETY: `gpa` has GetProcAddress's signature; no thread of the interposer runs yet.
         match unsafe { lib.patch_import("KERNEL32.dll", "GetProcAddress", gpa as *const () as usize) } {
@@ -678,7 +679,10 @@ pub mod below {
 
     fn vulkan_module() -> HMODULE {
         // SAFETY: a NUL-terminated wide name; no reference is taken.
-        unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::core::w!("vulkan-1.dll")) }
+        #[cfg(windows)]
+        return unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::core::w!("vulkan-1.dll")) };
+        #[cfg(not(windows))]
+        std::ptr::null_mut()
     }
 
     /// The function handed for `n` in place of `f` (the real one, kept): a wrapper, or `f`.

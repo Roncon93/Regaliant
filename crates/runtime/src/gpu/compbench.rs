@@ -860,7 +860,7 @@ fn work_item(progs: &[Prog], recipes: &[(usize, usize)], i: usize) -> (u64, u64,
         // (One the store holds, as an earlier stage of the shader preparation left it: its key
         // looked up before translating, `shaders::translate_code_unkept`'s.)
         let plan_key = h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-        if store_trusted() && super::exec::compute_key_stored(plan_key ^ spec_hash(spec).rotate_left(1)) {
+        if store_trusted() && super::exec::compute_key_prepared(plan_key ^ spec_hash(spec).rotate_left(1)) {
             STORED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (0, *n as u64, true);
         }
@@ -943,7 +943,7 @@ pub fn full_from_start() {
 }
 
 fn set_priority(normal: bool) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
+    use crate::platform::os::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
     unsafe { SetThreadPriority(GetCurrentThread(), if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_LOWEST }) };
 }
 
@@ -1000,7 +1000,7 @@ fn add_workers(max: usize, what: &str) {
     let Some((list, t0)) = LIST.get() else { return };
     let have = LIST_WORKERS.load(Relaxed);
     let free_gib = {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        use crate::platform::os::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0.0 } else { m.ullAvailPhys as f64 / (1u64 << 30) as f64 }
@@ -1125,7 +1125,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
     // list and its progress are the work left. `work_item` looks again for those made since.)
     let listed = progs.len();
     if store_trusted() {
-        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_stored(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
+        progs.retain(|(h, _, spec, _)| !super::exec::compute_key_prepared(h ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56 ^ spec_hash(spec).rotate_left(1)));
     }
     let held = listed - progs.len();
     let gfx_words: usize = recipes.iter().map(|r| r.1).sum();
@@ -1149,8 +1149,8 @@ fn format_specialized(spec: &rdna::translate::Spec) -> bool {
 
 /// The process's committed private bytes.
 fn private_bytes() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };

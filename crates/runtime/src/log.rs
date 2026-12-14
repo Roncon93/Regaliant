@@ -58,6 +58,17 @@ pub fn tap_read(cursor: u64) -> (Vec<String>, u64) {
 
 thread_local! {
     static THREAD_NAME: RefCell<String> = RefCell::new(String::new());
+    /// The lines this thread logs inside `capture`.
+    static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, returning with its result the messages it logged on this thread (without the
+/// time/thread prefix; they are logged as usual too): a control command's report.
+pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let outer = CAPTURED.with(|c| c.borrow_mut().replace(Vec::new()));
+    let r = f();
+    let lines = CAPTURED.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer)).unwrap_or_default();
+    (r, lines)
 }
 
 pub fn init(path: &Path) -> std::io::Result<()> {
@@ -171,6 +182,13 @@ pub fn write(level: Level, args: fmt::Arguments) {
         Level::Trace => "T",
     };
     let line = format!("[{:>10.3}][{}] {}: {}\n", elapsed_ms(), thread_name(), tag, args);
+    let _ = CAPTURED.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            if let Some(v) = c.as_mut() {
+                v.push(format!("{tag}: {args}"));
+            }
+        }
+    });
     let line = redact(&line);
     if TAP_ON.load(Ordering::Relaxed) {
         let mut t = TAP.lock();

@@ -76,12 +76,24 @@ pub fn clear_cache_pointer(user: &Path) -> std::io::Result<()> {
 }
 /// The runtime's and the launcher's file names as shipped (the package names the development
 /// build's runtime, `GAME_EXE_DEV`, `GAME_EXE`).
+#[cfg(windows)]
 pub const GAME_EXE: &str = "regaliant.exe";
+#[cfg(target_os = "linux")]
+pub const GAME_EXE: &str = "regaliant";
+#[cfg(windows)]
 pub const GAME_EXE_DEV: &str = "dsport.exe";
+#[cfg(target_os = "linux")]
+pub const GAME_EXE_DEV: &str = "dsport";
 /// The native line's run copy of the runtime (`local-data\bin\dsnative.exe`, its runs' own name):
 /// a launcher copied beside it starts it, the line's launcher tests.
+#[cfg(windows)]
 pub const GAME_EXE_NATIVE: &str = "dsnative.exe";
+#[cfg(target_os = "linux")]
+pub const GAME_EXE_NATIVE: &str = "dsnative";
+#[cfg(windows)]
 pub const LAUNCHER_EXE: &str = "regaliant-launcher.exe";
+#[cfg(target_os = "linux")]
+pub const LAUNCHER_EXE: &str = "regaliant-launcher";
 
 /// The runtime in the folder `dir` (the launcher's): `GAME_EXE`, or in a development build's
 /// output folder `GAME_EXE_DEV`.
@@ -154,6 +166,7 @@ impl Paths {
     /// The installed layout's folders for a program in `exe_dir`: the cache folder the launcher
     /// handed over (`CACHE_ENV`), else the one `CACHE_POINTER` names when it is there, else the
     /// default (`cache_problem` says when a named one is not usable).
+    #[cfg(windows)]
     pub fn installed(exe_dir: &Path) -> Paths {
         let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
         let user = env_dir("APPDATA").join(APP_FOLDER);
@@ -168,8 +181,16 @@ impl Paths {
     }
 
     /// The installed layout's default cache folder.
+    #[cfg(windows)]
     pub fn default_cache() -> PathBuf {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join(APP_FOLDER)
+    }
+
+    /// The installed layout's default cache folder (XDG).
+    #[cfg(target_os = "linux")]
+    pub fn default_cache() -> PathBuf {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")).join(APP_FOLDER)
     }
 
     /// Why the folder `CACHE_POINTER` names cannot be used (installed layout, not handed over by the
@@ -185,8 +206,29 @@ impl Paths {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn installed(exe_dir: &Path) -> Paths {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
+        let xdg = |name: &str, fallback: &str| std::env::var_os(name).map(PathBuf::from)
+            .filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(fallback));
+        Paths {
+            layout: Layout::Installed,
+            exe_dir: exe_dir.to_path_buf(),
+            user: xdg("XDG_DATA_HOME", ".local/share").join(APP_FOLDER),
+            // A cache folder the launcher handed over (`CACHE_ENV`), as on Windows.
+            cache: std::env::var_os(CACHE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
+                .unwrap_or_else(|| xdg("XDG_CACHE_HOME", ".cache").join(APP_FOLDER)),
+            root: None,
+        }
+    }
+
     pub fn current() -> Paths {
-        Paths::for_exe(&std::env::current_exe().unwrap_or_default())
+        let paths = Paths::for_exe(&std::env::current_exe().unwrap_or_default());
+        // Linux player runs use XDG even from target/release. Development wrappers opt into
+        // checkout-local output explicitly with DSPORT_HOME; Windows layout detection stays.
+        #[cfg(target_os = "linux")]
+        if paths.layout == Layout::Dev { return Paths::installed(&paths.exe_dir); }
+        paths
     }
 
     /// A player's diagnostic switches (`DS_NAME=value` lines the game sets in its environment at
@@ -403,6 +445,8 @@ mod tests {
     }
 
     #[test]
+    // (Windows paths: `D:\\Games` is a full path only there; Linux reads no cache pointer.)
+    #[cfg(windows)]
     fn cache_pointer() {
         let tmp = std::env::temp_dir().join(format!("dsconfig-cachefolder-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();

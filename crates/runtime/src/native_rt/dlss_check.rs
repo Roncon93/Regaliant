@@ -22,7 +22,7 @@ const WAIT_SECS: u64 = 35;
 
 fn system_dir() -> Option<PathBuf> {
     let mut b = [0u16; 260];
-    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
+    let n = unsafe { crate::platform::os::Win32::System::SystemInformation::GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
     (n > 0 && n < b.len()).then(|| PathBuf::from(String::from_utf16_lossy(&b[..n])))
 }
 
@@ -67,8 +67,8 @@ fn left_out_file() -> PathBuf {
 /// ended process's number to new ones, so a marker's process is the one that left it only
 /// while this matches.
 fn process_made(pid: u32) -> Option<u64> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use crate::platform::os::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use crate::platform::os::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
@@ -193,17 +193,14 @@ pub fn may_load(dir: &Path) -> Result<(), String> {
 /// The separate check run and waited for: its exit code (`TIMED_OUT` when it does not end in
 /// time; Err when it cannot start).
 fn run_check(dir: &Path) -> Result<u32, String> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| format!("its separate check could not start: {e}"))?;
-    let mut child = std::process::Command::new(exe)
-        .arg("--probe-dlss")
-        .arg(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()
-        .map_err(|e| format!("its separate check could not start: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--probe-dlss").arg(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn().map_err(|e| format!("its separate check could not start: {e}"))?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(WAIT_SECS);
     loop {
         match child.try_wait() {
@@ -229,7 +226,7 @@ fn run_check(dir: &Path) -> Result<u32, String> {
 /// instance extensions (where NGX loads the player's DLSS file); its answer does not matter,
 /// only that the process lives through it. No log, no window; ended by its own clock.
 pub fn probe(dir: &Path) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    use crate::platform::os::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(CHECK_SECS));
         unsafe { TerminateProcess(GetCurrentProcess(), TIMED_OUT) };

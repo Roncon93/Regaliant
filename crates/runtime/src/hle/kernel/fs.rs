@@ -13,7 +13,7 @@ use crate::{reg, sysv};
 use dsconfig::zar::{Archive, Source};
 use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
-use std::os::windows::fs::FileExt;
+use crate::platform::files::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -102,7 +102,7 @@ pub fn resolve(guest: &str) -> Option<Resolved> {
                 return Some(Resolved { candidates: Vec::new(), writable: false, zar: Some((a.clone(), rel)) });
             }
             let rel: PathBuf = comps[pre.len()..].iter().collect();
-            return Some(Resolved { candidates: m.layers.iter().map(|l| l.join(&rel)).collect(), writable: m.writable, zar: None });
+            return Some(Resolved { candidates: crate::platform::files::candidates(&m.layers, &rel, m.writable)?, writable: m.writable, zar: None });
         }
     }
     None
@@ -213,7 +213,7 @@ pub fn guest_meta(guest: &str) -> Option<(Found, CachedMeta)> {
     if r.writable {
         return found;
     }
-    match (found, crate::pcsettings::generated(guest)) {
+    match (found, crate::platform::file_hooks::generated(guest)) {
         // A title file the port extends: its extended size.
         (Some((p, m)), Some(d)) => Some((p, CachedMeta { size: d.len() as u64, ..m })),
         // A file the port adds (served from memory; its host path is never opened).
@@ -325,10 +325,14 @@ fn title_args() -> Option<String> {
         v.clear();
     }
     // The PC settings the title takes at boot (the SETTINGS screen's PC tab): the logos.
-    if crate::pcsettings::store::value("Setting_PC_SkipIntro") == Some(1) {
+    if crate::platform::file_hooks::setting("Setting_PC_SkipIntro") == Some(1) {
         v.push_str(" +cp11_debug_skipSplashScreens=1");
     }
-
+    // `DS_BENCH_PLAN`: the benchmark's automation plan from boot (`bench`).
+    if let Some(b) = crate::bench::title_args() {
+        v.push(' ');
+        v.push_str(&b);
+    }
     let v = v.trim();
     (!v.is_empty()).then(|| v.to_string())
 }
@@ -345,6 +349,117 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
     let file = File::open(&host).ok()?;
     crate::info!("title command line {path}: runtime settings '{extra}' added after {} byte(s) of its own (DS_GAME_ARGS; copy in {})", own.len(), host.display());
     Some(alloc_fd(Fd { kind: Kind::File { file, writable: false }, pos: Mutex::new(0), path: path.to_string() }))
+}
+
+/// Whether `DS_SKIP_MOVIES` names this movie (its file name without `.bk2`, or `all`; the main
+/// menu's movie is never skipped).
+fn skipped_movie(path: &str) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| std::env::var("DS_SKIP_MOVIES").map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()).unwrap_or_default());
+    if list.is_empty() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix("/app0/movies/").and_then(|n| n.strip_suffix(".bk2")) else { return false };
+    !name.starts_with("main_menu") && list.iter().any(|s| s == "all" || s == name)
+}
+
+/// The streamed soundtracks of the movies `DS_SKIP_MOVIES` can skip (`/app0/sound/streams/...`
+/// file names without `.at9`). The title plays a movie's audio as separate ATRAC9 streams that
+/// run their full length even when the movie's one-frame copy has ended (the attract movie's
+/// is the opening cinematic's: ~2 minutes of voice, effects and music).
+const MOVIE_AUDIO: &[(&str, &[&str])] = &[
+    ("attract_movie", &["pr_demons_souls_intro_vo", "pr_demons_souls_intro_sfx", "pr_demons_souls_intro_music"]),
+    ("logo_intro", &["cp11_logo_sur_20200428_rvb"]),
+];
+
+/// A skipped movie's soundtrack stream (`MOVIE_AUDIO`) as a silent-length copy: the RIFF/WAVE
+/// ATRAC9 header kept, its data chunk cut to one block and its `fact` sample count to that
+/// block's samples, the rest of the file kept as it is (the title's stream reader and the APR
+/// reads see the same size as before; the decoder may read ahead past the cut into valid
+/// frames, which zeros there would turn into decode errors; ~20 ms play). Served to both the
+/// kernel open and the APR path (`file_hooks::generated`). None for any other file.
+pub fn skipped_movie_audio(path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    static CACHE: Mutex<Vec<(String, std::sync::Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+    let lower = path.to_ascii_lowercase();
+    let name = lower.strip_prefix("/app0/sound/streams/")?.rsplit('/').next()?.strip_suffix(".at9")?.to_string();
+    let movie = MOVIE_AUDIO.iter().find(|(_, stems)| stems.contains(&name.as_str()))?.0;
+    if !skipped_movie(&format!("/app0/movies/{movie}.bk2")) {
+        return None;
+    }
+    if let Some((_, d)) = CACHE.lock().iter().find(|(p, _)| *p == lower) {
+        return Some(d.clone());
+    }
+    let r = resolve(path)?;
+    let host = r.candidates.iter().find(|p| p.is_file())?;
+    let mut d = std::fs::read(host).ok()?;
+    let len = d.len();
+    if len < 12 || &d[..4] != b"RIFF" || &d[8..12] != b"WAVE" {
+        return None;
+    }
+    let u16_at = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]) as usize;
+    let u32_at = |d: &[u8], o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+    let (mut block, mut samples, mut fact, mut data) = (0usize, 0usize, None, None);
+    let mut o = 12;
+    while o + 8 <= len {
+        let size = u32_at(&d, o + 4);
+        match &d[o..o + 4] {
+            b"fmt " if size >= 20 && o + 8 + 20 <= len => {
+                block = u16_at(&d, o + 8 + 12);
+                samples = u16_at(&d, o + 8 + 18);
+            }
+            b"fact" if size >= 4 => fact = Some(o + 8),
+            b"data" => {
+                data = Some(o);
+                break;
+            }
+            _ => {}
+        }
+        o += 8 + size + (size & 1);
+    }
+    let (Some(fact), Some(data)) = (fact, data) else { return None };
+    if block == 0 || samples == 0 || data + 8 + block > len {
+        return None;
+    }
+    let end = data + 8 + block;
+    d[fact..fact + 4].copy_from_slice(&(samples as u32).to_le_bytes());
+    d[data + 4..data + 8].copy_from_slice(&(block as u32).to_le_bytes());
+    d[4..8].copy_from_slice(&((end - 8) as u32).to_le_bytes());
+    crate::info!("'{path}': the skipped {movie} movie's soundtrack cut to one block ({block} bytes, {samples} samples; DS_SKIP_MOVIES)");
+    let d = std::sync::Arc::new(d);
+    CACHE.lock().push((lower, d.clone()));
+    Some(d)
+}
+
+/// A Bink 2 movie cut to its first frame: the header's frame counts (+8, +16) set to 1 and the
+/// file ended where its second frame starts (the frame index at +48 holds absolute offsets, the
+/// low bit a key frame mark; the movie's audio is a separate stream). None if the header is not
+/// one this understands.
+fn one_frame_movie(p: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = File::open(p).ok()?;
+    let mut head = vec![0u8; 64];
+    f.read_exact(&mut head).ok()?;
+    if &head[..3] != b"KB2" {
+        return None;
+    }
+    let u = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let frames = u(&head, 8);
+    if frames < 2 || u(&head, 16) != frames {
+        return None;
+    }
+    let second = (u(&head, 52) & !1) as usize;
+    let first = (u(&head, 48) & !1) as usize;
+    if first < 48 + 4 * (frames as usize + 1) || second <= first || second > 64 << 20 {
+        return None;
+    }
+    let mut d = head;
+    d.resize(second, 0);
+    f.read_exact(&mut d[64..]).ok()?;
+    d[4..8].copy_from_slice(&((second - 8) as u32).to_le_bytes());
+    d[8..12].copy_from_slice(&1u32.to_le_bytes());
+    d[16..20].copy_from_slice(&1u32.to_le_bytes());
+    Some(d)
 }
 
 /// Game files the game opened that its folder lacks (issues #56 and #57: a copy missing files,
@@ -402,9 +517,19 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         }
     }
     if !wants_write && !r.writable {
-        if let Some(d) = crate::pcsettings::generated(path) {
+        if let Some(d) = crate::platform::file_hooks::generated(path) {
             crate::info!("open '{path}': the port's extended copy ({} bytes)", d.len());
             return alloc_fd(Fd { kind: Kind::Mem(d), pos: Mutex::new(0), path: path.to_string() });
+        }
+    }
+    // `DS_SKIP_MOVIES=<name>,...` (e.g. `attract_movie,logo_intro`; `all` for every movie but
+    // the main menu's): those movies under /app0/movies are served as a one-frame copy of
+    // themselves (`one_frame_movie`), so the title plays them out at once and goes on. (A movie
+    // that is not found is asked for again every frame: the front end waits for it.)
+    if !wants_write && skipped_movie(path) {
+        if let Some(d) = r.candidates.iter().find(|p| p.is_file()).and_then(|p| one_frame_movie(p)) {
+            crate::info!("open '{path}': a one-frame copy ({} bytes; DS_SKIP_MOVIES)", d.len());
+            return alloc_fd(Fd { kind: Kind::Mem(std::sync::Arc::new(d)), pos: Mutex::new(0), path: path.to_string() });
         }
     }
     if wants_write && !r.writable {
@@ -508,10 +633,11 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
 pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;
-    let _w = crate::memhooks::host_write(base, len);
-    crate::gpu::exec::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
+    let _w = crate::platform::file_hooks::host_write(base, len);
+    crate::platform::file_hooks::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
     let what = || format!("read of '{path}' [{off:#x}] into {base:#x} (archive)");
     let r = crate::mem::kernel_io(&what, base, len, true, || a.read_at(node, off, &mut *buf));
+    crate::platform::file_hooks::note_kernel_read(base, len, off, &r, &what);
     if let Err(e) = &r {
         crate::warn!("read of '{path}' [{off:#x}+{len:#x}] from the archive failed: {e}");
     }
@@ -533,45 +659,7 @@ fn console_write(fd: i32, data: &[u8]) {
     let s = String::from_utf8_lossy(data);
     for line in s.trim_end_matches('\n').split('\n') {
         crate::info!("[guest fd{fd}] {line}");
-        // The title loads a world (its own line at every level load): `maskwait subload`'s window.
-        if let Some(rest) = line.split("Loading world ").nth(1) {
-            crate::cullread::note_level_load();
-            // (The world's name, "1-1", for the pipelines' use record: `pipeuse::note_world`.)
-            crate::gpu::pipeuse::note_world(rest.split([' ', '(']).next().unwrap_or(""));
-        }
-        // Developer automation (tools/tour.py) asks for a screenshot by
-        // printing `dsport-shot: <name>` (taken at the next flip).
-        if let Some(rest) = line.split("dsport-shot:").nth(1) {
-            let name: String = rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-            if !name.is_empty() {
-                *crate::hle::libs::videoout::SHOT_REQUEST.lock() = Some(name);
-            }
-        }
-        // `dsport-frames: reset` starts a frame-time window, `dsport-frames:
-        // <name>` logs it (tools/tour.py --frames: each location's frame
-        // rate at the developer camera).
-        if let Some(rest) = line.split("dsport-frames:").nth(1) {
-            let rest = rest.trim();
-            let report = crate::gpu::pacing::report_and_reset();
-            crate::native_rt::exec::window_mark(rest);
-            if rest != "reset" {
-                crate::info!("frames at {rest}: {report}");
-            }
-        }
-        // `dsport-textreset` forgets the title's strings logged so far
-        // (`text:` lines come once per string: tools/devscript.sh scripts
-        // checking several bosses' banners in one run).
-        if line.contains("dsport-textreset") {
-            crate::exception::text_reset();
-        }
-        // `dsport-control: <line>` runs a control command (`press cross
-        // 200ms`, `audio capture 30`, ...) at the script's point.
-        if let Some(rest) = line.split("dsport-control:").nth(1) {
-            let rest = rest.trim();
-            if !rest.is_empty() && !crate::input::control_now(rest) {
-                crate::INJECTED.lock().push(rest.to_string());
-            }
-        }
+        crate::platform::file_hooks::console_line(line);
     }
 }
 
@@ -581,34 +669,33 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
         Kind::File { file, .. } => {
             let t0 = std::time::Instant::now();
             // The kernel writes the buffer: write-tracked pages cannot fault.
-            let _w = crate::memhooks::host_write(buf.as_ptr() as u64, buf.len() as u64);
-            crate::gpu::exec::trace_writes(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
-            let mut done = 0;
+            let _w = crate::platform::file_hooks::host_write(buf.as_ptr() as u64, buf.len() as u64);
+            crate::platform::file_hooks::trace_writes(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
+            let setup_us = t0.elapsed().as_micros();
             let base = buf.as_ptr() as u64;
-            while done < buf.len() {
-                let what = || format!("read of '{}' [{:#x}] into {:#x}", f.path, off + done as u64, base + done as u64);
-                match crate::mem::kernel_io(&what, base + done as u64, (buf.len() - done) as u64, true, || file.seek_read(&mut buf[done..], off + done as u64)) {
-                    Ok(0) => break,
-                    Ok(n) => done += n,
-                    Err(e) => return Err(io_errno(&e)),
-                }
-            }
+            let what = |done| format!("read of '{}' [{:#x}] into {:#x}", f.path, off + done, base + done);
+            let done = crate::mem::kernel_read_at(&what, buf, off, |buf, at| file.seek_read(buf, at))
+                .map_err(|e| {
+                    crate::platform::file_hooks::note_since(t0, || format!("pread '{}' offset {off:#x}, requested {} bytes, failed: {e}", f.path, buf.len()));
+                    io_errno(&e)
+                })?;
             if crate::hle::iostat::note("kernel", &f.path, crate::hle::iostat::What::Read, done as u64) {
                 crate::info!("read '{}' [{off:#x}+{:#x}] -> {done:#x} bytes", f.path, buf.len());
             }
-            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("read '{}' {} KiB", f.path, done >> 10));
+            crate::platform::file_hooks::note_since(t0, || format!("pread '{}' offset {off:#x}, requested {} bytes, read {done}; setup {setup_us} us, kernel/retry {} us", f.path, buf.len(), t0.elapsed().as_micros().saturating_sub(setup_us)));
             Ok(done)
         }
         Kind::Mem(d) => {
             let start = (off as usize).min(d.len());
             let n = buf.len().min(d.len() - start);
             let what = || format!("read of '{}' [{off:#x}] (memory)", f.path);
-            let _w = crate::memhooks::host_write(buf.as_ptr() as u64, n as u64);
-            crate::mem::kernel_io(&what, buf.as_ptr() as u64, n as u64, true, || {
+            let _w = crate::platform::file_hooks::host_write(buf.as_ptr() as u64, n as u64);
+            let result = crate::mem::kernel_io(&what, buf.as_ptr() as u64, n as u64, true, || {
                 buf[..n].copy_from_slice(&d[start..start + n]);
                 Ok(n)
-            })
-            .map_err(|e| io_errno(&e))
+            });
+            crate::platform::file_hooks::note_kernel_read(buf.as_ptr() as u64, n as u64, off, &result, &what);
+            result.map_err(|e| io_errno(&e))
         }
         Kind::Zar { archive, node } => {
             let t0 = std::time::Instant::now();
@@ -660,7 +747,7 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
             if off.is_none() {
                 *pos = at + done as u64;
             }
-            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::File, t0, || format!("write '{}' {} KiB", f.path, done >> 10));
+            crate::platform::file_hooks::note_since(t0, || format!("write '{}' {} KiB", f.path, done >> 10));
             Ok(done)
         }
         Kind::Mem(_) | Kind::Zar { .. } => Err(EBADF),
@@ -994,4 +1081,69 @@ pub fn register(r: &mut Registry) {
 
 pub fn ensure_dir(p: &Path) {
     let _ = std::fs::create_dir_all(p);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    #[test]
+    fn read_only_mount_blocks_all_mutations_and_resolves_case() {
+        let dir = std::env::temp_dir().join(format!("regaliant-vfs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Asset.BIN"), b"untouched").unwrap();
+        mount("/test-read-only", vec![dir.clone()], false);
+        let path = "/test-read-only/asset.bin";
+        assert_eq!(vfs_open(path, O_WRONLY, 0), sce(EROFS));
+        assert_eq!(vfs_open(path, O_CREAT | O_TRUNC, 0), sce(EROFS));
+        assert_eq!(vfs_unlink(path), sce(EROFS));
+        assert_eq!(vfs_rename(path, "/test-read-only/other"), sce(EROFS));
+        let fd = vfs_open(path, 0, 0);
+        assert!(fd >= 3);
+        let mut data = [0u8; 9];
+        assert_eq!(pread_fd(fd, &mut data, 0), Ok(9));
+        assert_eq!(&data, b"untouched");
+        assert_eq!(vfs_close(fd), 0);
+        assert_eq!(std::fs::read(dir.join("Asset.BIN")).unwrap(), b"untouched");
+        unmount("/test-read-only");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod archive_tests {
+    #[test]
+    fn mounted_archive_reads_and_refuses_writes() {
+        // The VFS and tracking tables are process-wide; exercise them in an isolated test child.
+        if std::env::var_os("REGALIANT_ARCHIVE_VFS_TEST").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernel::fs::archive_tests::mounted_archive_reads_and_refuses_writes", "--nocapture"])
+                .env("REGALIANT_ARCHIVE_VFS_TEST", "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        use super::*;
+        const O_RDONLY: i32 = 0;
+        crate::hle::kernel::time::init();
+        let root = std::env::temp_dir().join(format!("regaliant-vfs-zar-{}", std::process::id()));
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("Textures")).unwrap();
+        let bytes: Vec<u8> = (0..160_000).map(|i| (i * 31) as u8).collect();
+        std::fs::write(source.join("Textures/Stone.bin"), &bytes).unwrap();
+        let archive = root.join("game.zar");
+        dsconfig::zar::write_folder(&source, &archive, 3, 2, &|_, _| true).unwrap();
+        mount_game("/archive-test", &Source::open(&archive).unwrap());
+        let path = "/archive-test/textures/stone.BIN";
+        assert_eq!(read_file(path).unwrap(), bytes);
+        assert_eq!(vfs_open(path, O_WRONLY, 0), sce(EROFS));
+        assert_eq!(vfs_open(path, O_RDONLY | O_TRUNC, 0), sce(EROFS));
+        assert_eq!(vfs_open("/archive-test/new", O_CREAT | O_RDWR, 0), sce(EROFS));
+        let fd = vfs_open(path, O_RDONLY, 0);
+        assert!(fd >= 0);
+        let mut data = vec![0u8; 70_000];
+        assert_eq!(pread_fd(fd, &mut data, 65_530).unwrap(), data.len());
+        assert_eq!(data, bytes[65_530..135_530]);
+        assert!(matches!(guest_meta(path), Some((Found::Zar(_, _), CachedMeta { size: 160_000, .. }))));
+        assert_eq!(vfs_close(fd), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

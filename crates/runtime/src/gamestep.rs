@@ -341,6 +341,7 @@ fn walk_flip_of_step(ring: i32) -> u64 {
 /// the display buffer, rbx the caller's submit object): the frame's flip in the walk's numbering
 /// (`LAST_WALK`), and with `DS_PACE_PAIR=1` in videoout's (diagnosis).
 pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
+    crate::framepath::note(crate::framepath::Kind::Submit);
     {
         let frame = unsafe { *regs.add(6) } as u32;
         crate::native_rt::framegen::note_submit(frame);
@@ -389,7 +390,10 @@ pub extern "sysv64" fn submit_hook(regs: *const u64, _arg: u32) {
 /// After the title's frame step returned (eboot+0xb27f7c: `mov rax,[rbx+28E8h]`; rbx the
 /// application object, r13b the title's own "one fixed step" request).
 pub extern "sysv64" fn after_step(regs: *const u64, _arg: u32) {
+    crate::framepath::note(crate::framepath::Kind::Step);
     let app = unsafe { *regs.add(3) };
+    // (The benchmark's camera path, `bench::frame`: inert unless recording.)
+    crate::bench::frame(app);
     // (Frame generation's and Reflex's markers: the end of this frame's simulation, Reflex's
     // sleep and the start of the next one's, numbered by the walk's flip that ends each.)
     if crate::native_rt::framegen::markers_on() {

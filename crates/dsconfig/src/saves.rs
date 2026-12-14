@@ -32,11 +32,11 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        if !p.is_dir() {
+        if !real_dir(&p) {
             continue;
         }
         let name = e.file_name().to_string_lossy().to_string();
-        if save_name(&name).is_some() && p.join("USR-DATA").is_file() {
+        if save_name(&name).is_some() && real_file(&p.join("USR-DATA")) {
             out.push(p);
         } else if depth > 0 && !name.starts_with('.') && !name.starts_with("sdimg_sce_bu_") && !name.starts_with("sce_") {
             walk(&p, depth - 1, out);
@@ -63,6 +63,15 @@ pub struct Report {
     pub notes: Vec<String>,
 }
 
+/// A directory or regular file itself, not through a symbolic link: an import never follows links
+/// (a link in a save folder could otherwise pull files from elsewhere into the saves).
+fn real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+fn real_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
     std::fs::create_dir_all(to)?;
     let mut n = 0;
@@ -73,9 +82,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
             continue;
         }
         let target = to.join(&name);
-        if e.file_type()?.is_dir() {
+        let ty = e.file_type()?;
+        if ty.is_dir() {
             n += copy_tree(&e.path(), &target)?;
-        } else {
+        } else if ty.is_file() {
             std::fs::copy(e.path(), &target)?;
             n += 1;
         }
@@ -88,7 +98,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
 /// `blocks.bin`); the PS5's `param.sfo` and the like are kept beside them.
 fn copy_meta(src: &Path, dst: &Path) -> std::io::Result<u64> {
     let (s, d) = (src.join("sce_sys"), dst.join("sce_sys"));
-    if !s.is_dir() {
+    if !real_dir(&s) {
         return Ok(0);
     }
     std::fs::create_dir_all(&d)?;
@@ -96,7 +106,7 @@ fn copy_meta(src: &Path, dst: &Path) -> std::io::Result<u64> {
     for e in std::fs::read_dir(&s)?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let p = e.path();
-        if name.ends_with(".tmp") || !p.is_file() {
+        if name.ends_with(".tmp") || !real_file(&p) {
             continue;
         }
         match name.as_str() {
@@ -177,7 +187,9 @@ pub fn import(from: &Path, saves: &Path, title: &str, stamp: &str) -> Report {
             if fname.to_string_lossy().ends_with(".tmp") {
                 continue;
             }
-            let res = if p.is_dir() {
+            let res = if !real_dir(&p) && !real_file(&p) {
+                continue;
+            } else if real_dir(&p) {
                 if fname == "sce_sys" {
                     if had { Ok(0) } else { copy_meta(src, &dst) }
                 } else {
@@ -253,6 +265,31 @@ mod tests {
     fn save(dir: &Path, data: &str) {
         std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
         std::fs::write(dir.join("USR-DATA"), data).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_import_follows_no_links() {
+        let base = tmp("links");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        let from = base.join("PS5 Saves");
+        let player = from.join("SAVEDATA0PlayerProfile0");
+        save(&player, "ps5");
+        std::os::unix::fs::symlink(outside.join("secret"), player.join("linked-file")).unwrap();
+        std::os::unix::fs::symlink(&outside, player.join("linked-dir")).unwrap();
+        // A save folder that is itself a link is not one.
+        std::os::unix::fs::symlink(&outside, from.join("SAVEDATA0OptionsProfile0")).unwrap();
+        let saves = base.join("saves");
+        let r = import(&from, &saves, "PPSA01341", "20261204-120000");
+        assert_eq!(r.imported.len(), 1, "{:?}", r.notes);
+        let cur = saves.join(USER).join("PPSA01341").join("SAVEDATA0PlayerProfile0");
+        assert_eq!(std::fs::read_to_string(cur.join("USR-DATA")).unwrap(), "ps5");
+        assert!(!cur.join("linked-file").exists());
+        assert!(!cur.join("linked-dir").exists());
+        assert!(!saves.join(USER).join("PPSA01341").join("SAVEDATA0OptionsProfile0").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

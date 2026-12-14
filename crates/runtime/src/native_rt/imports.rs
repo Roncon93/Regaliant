@@ -219,8 +219,8 @@ pub fn may_cover(base: u64, len: u64) -> bool {
 /// a page the CPU never touches the memory manager may trim from the working set, where the GPU's
 /// stores then fault (the lost devices' writes inside live imports, the lead of 2026-11-30 night).
 fn residency(pages: &[u64]) -> Vec<(bool, bool)> {
-    use windows_sys::Win32::System::ProcessStatus::{QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::ProcessStatus::{QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut v: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = pages.iter().map(|&a| {
         let mut e: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
         e.VirtualAddress = a as *mut core::ffi::c_void;
@@ -238,7 +238,7 @@ fn residency(pages: &[u64]) -> Vec<(bool, bool)> {
 
 /// The CPU protection of guest page `a` (VirtualQuery's), or None.
 fn protection(a: u64) -> Option<u32> {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let n = unsafe { VirtualQuery(a as *const core::ffi::c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
     (n != 0).then_some(info.Protect)
@@ -248,7 +248,7 @@ fn protection(a: u64) -> Option<u32> {
 /// an import pins its pages for the GPU, and a page the CPU may only read may be pinned read-only
 /// for the GPU too, where the gather's write-backs store (a lost device's lead, 2026-11-30 night).
 fn unwritable(a: u64, b: u64) -> Vec<(u64, u64, u32)> {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
     let mut out = Vec::new();
     let mut at = a;
     while at < b {
@@ -800,7 +800,7 @@ fn sample_residency() {
 /// for the executor's service, which installs them.
 fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
     crate::thread::pin_native();
-    IMPORT_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    IMPORT_TID.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     let align = imp.align.max(BLOCK);
     let mut sampled = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {

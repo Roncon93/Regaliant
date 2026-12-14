@@ -3368,7 +3368,7 @@ fn miss_ahead_on() -> bool {
 
 /// The calling thread below normal priority (`low`) or back to normal.
 fn set_priority(low: bool) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    use crate::platform::os::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
     unsafe { SetThreadPriority(GetCurrentThread(), if low { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
 }
 
@@ -3391,7 +3391,7 @@ impl Prebuild {
         for k in 0..n {
             let (rx, prx, claimed, done, f, bg, low) = (rx.clone(), prx.clone(), claimed.clone(), done.clone(), f.clone(), bg.clone(), low.clone());
             let _ = std::thread::Builder::new().name(format!("native-prebuild{k}")).spawn(move || {
-                use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
+                use crate::platform::os::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
                 // SAFETY: a handle to this thread, kept for its life (`take` raises its priority).
                 let me = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) } as usize;
                 // (The counter's rate measured here, not inside a build's timing.)
@@ -3522,9 +3522,9 @@ impl Prebuild {
         }
         let t = Instant::now();
         if let Some(&h) = self.low.lock().get(key) {
-            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            use crate::platform::os::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
             // SAFETY: the handle of a worker, open for the run.
-            unsafe { SetThreadPriority(h as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) };
+            unsafe { SetThreadPriority(h as crate::platform::os::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) };
             self.raised += 1;
         }
         let (m, cv) = &*self.done;
@@ -4203,7 +4203,7 @@ fn look_ahead(ranges: &[(u64, u64)], stamp: u64) {
 /// passed over; it never waits for the executor.
 fn look_thread(rx: std::sync::mpsc::Receiver<(Vec<(u64, u64)>, u64)>) {
     crate::thread::pin_native();
-    LOOK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    LOOK_TID.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     let l = looks();
     let sh = look_shift();
     let base = MARKS_BASE >> 12;
@@ -4408,7 +4408,7 @@ pub static AB_TAKE_RUNS: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 pub static AB_WW_TAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 fn ww_tax_start() {
-    use windows_sys::Win32::System::Memory::{GetWriteWatch, VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{GetWriteWatch, VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
     if std::env::var("DS_NATIVE_WW_TAX").ok().as_deref() != Some("1") {
         return;
     }
@@ -7763,7 +7763,7 @@ fn stencil_probe_on() -> bool {
 /// The machine's available physical memory and available commit in MiB
 /// (None if unknown).
 fn avail_mib() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use crate::platform::os::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPhys >> 20, m.ullAvailPageFile >> 20))
@@ -8032,9 +8032,9 @@ fn ws_census_on() -> bool {
 }
 
 fn ws_census() -> String {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE, MEM_MAPPED};
-    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSet;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE, MEM_MAPPED};
+    use crate::platform::os::Win32::System::ProcessStatus::K32QueryWorkingSet;
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let t0 = Instant::now();
     let mut buf: Vec<usize> = vec![0; 1 << 16];
     let mut tries = 0;
@@ -8112,10 +8112,10 @@ struct ThreadCensus {
 
 impl ThreadCensus {
     fn take(&mut self) -> Option<String> {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
-        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-        use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+        use crate::platform::os::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use crate::platform::os::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+        use crate::platform::os::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+        use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;
         let pid = unsafe { GetCurrentProcessId() };
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE {
@@ -8184,7 +8184,7 @@ impl ThreadCensus {
 /// memory (what counts against the PC's commit limit), the guest's span by the engine's owner of
 /// each MiB and the rest by allocation (`VirtualQuery` over the whole address space).
 fn commit_census() -> String {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE};
+    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE};
     let t0 = Instant::now();
     let (gb, ge) = (crate::mem::GUEST_BASE as usize, crate::mem::GUEST_END as usize);
     let mut by_owner = [0u64; 256];
@@ -8220,7 +8220,7 @@ fn commit_census() -> String {
             if outside > 0 {
                 other += outside;
                 *by_alloc.entry(m.AllocationBase as usize).or_insert(0) += outside;
-                by_prot[if m.Protect == windows_sys::Win32::System::Memory::PAGE_NOACCESS { 0 } else if m.Protect == windows_sys::Win32::System::Memory::PAGE_READWRITE { 1 } else { 2 }] += outside;
+                by_prot[if m.Protect == crate::platform::os::Win32::System::Memory::PAGE_NOACCESS { 0 } else if m.Protect == crate::platform::os::Win32::System::Memory::PAGE_READWRITE { 1 } else { 2 }] += outside;
                 let pv = prot_vals.entry(m.Protect).or_insert((0, 0));
                 pv.0 += outside;
                 pv.1 += 1;
@@ -8255,8 +8255,8 @@ fn commit_census() -> String {
 /// in memory until another program needs it, or compressed), not other programs'. The memory
 /// thread's governor (`WsGov`) lowers it while the PC is short of memory.
 fn set_ws_max(mib: u64) -> Result<(), String> {
-    use windows_sys::Win32::System::Memory::{SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::Memory::{SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), 256 << 20, (mib as usize) << 20, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE) };
     if ok != 0 {
         Ok(())
@@ -8274,8 +8274,8 @@ fn set_ws_max(mib: u64) -> Result<(), String> {
 /// the engine's owner, the rest by allocation), by the code that took them (the guest's own code
 /// or the module of the instruction) and by thread.
 fn start_fault_watch() {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetWsChangesEx, K32InitializeProcessForWsWatch, PSAPI_WS_WATCH_INFORMATION_EX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::ProcessStatus::{K32GetWsChangesEx, K32InitializeProcessForWsWatch, PSAPI_WS_WATCH_INFORMATION_EX};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     if std::env::var("DS_NATIVE_FAULT_WATCH").ok().as_deref() != Some("1") {
         return;
     }
@@ -8347,8 +8347,8 @@ fn start_fault_watch() {
             // base, size and protection.)
             let mut allocs: HashMap<usize, (u64, usize, u32)> = HashMap::default();
             for (&m, &n) in by_mib.iter() {
-                let mut mi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                let got = unsafe { windows_sys::Win32::System::Memory::VirtualQuery((m << 20) as *const core::ffi::c_void, &mut mi, std::mem::size_of::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>()) } != 0;
+                let mut mi: crate::platform::os::Win32::System::Memory::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let got = unsafe { crate::platform::os::Win32::System::Memory::VirtualQuery((m << 20) as *const core::ffi::c_void, &mut mi, std::mem::size_of::<crate::platform::os::Win32::System::Memory::MEMORY_BASIC_INFORMATION>()) } != 0;
                 let key = if got { mi.AllocationBase as usize } else { m << 20 };
                 let e = allocs.entry(key).or_insert((0, 0, if got { mi.Protect } else { 0 }));
                 e.0 += n;
@@ -8361,16 +8361,16 @@ fn start_fault_watch() {
             // (The code by its module: the file of the module holding the instruction, or none.)
             let mut mods: HashMap<String, u64> = HashMap::default();
             for (&k, &n) in by_pc.iter() {
-                let mut h: windows_sys::Win32::Foundation::HMODULE = std::ptr::null_mut();
+                let mut h: crate::platform::os::Win32::Foundation::HMODULE = std::ptr::null_mut();
                 let name = unsafe {
-                    if windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(
-                        windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | windows_sys::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    if crate::platform::os::Win32::System::LibraryLoader::GetModuleHandleExW(
+                        crate::platform::os::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | crate::platform::os::Win32::System::LibraryLoader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                         (k << 16) as *const u16,
                         &mut h,
                     ) != 0
                     {
                         let mut w = [0u16; 260];
-                        let l = windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(h, w.as_mut_ptr(), 260) as usize;
+                        let l = crate::platform::os::Win32::System::LibraryLoader::GetModuleFileNameW(h, w.as_mut_ptr(), 260) as usize;
                         let f = String::from_utf16_lossy(&w[..l]);
                         f.rsplit('\\').next().unwrap_or("?").to_string()
                     } else if k == 0 {
@@ -8494,8 +8494,8 @@ fn ws_cap_note() -> String {
 /// This process's page faults a second since the last call (soft and hard together), and those of
 /// them that read the disk, for the memory line: the second are a PC short of memory.
 fn fault_rate() -> String {
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     static LAST: parking_lot::Mutex<Option<(u32, Option<u32>, Instant)>> = parking_lot::Mutex::new(None);
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -8525,8 +8525,8 @@ fn fault_rate() -> String {
 /// aging on a PC with memory to spare, so its faults may overstate a real 16 GB PC's.)
 pub fn ws_probe() {
     let _ = std::thread::Builder::new().name("native-ws-probe".into()).spawn(|| {
-        use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use crate::platform::os::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
         let before = process_mib().1;
         let t0 = Instant::now();
         let ok = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) } != 0;
@@ -8547,8 +8547,8 @@ pub fn ws_probe() {
 
 /// This process's committed (private) and resident memory in MiB.
 fn process_mib() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use crate::platform::os::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
@@ -9143,8 +9143,8 @@ fn readable(a: u64, n: u64) -> bool {
 
 /// The process's page faults so far (a take's large copies log those during them).
     fn page_faults() -> u64 {
-        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use crate::platform::os::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
         // SAFETY: a counters struct of its own size, filled by the call.
         let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -10452,7 +10452,7 @@ impl Front {
         std::thread::Builder::new()
             .name("native-exec".into())
             .spawn(move || {
-                EXEC_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+                EXEC_TID.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
                 crate::thread::pin_native();
                 run(rx)
             })
@@ -16856,7 +16856,7 @@ impl Run {
     fn publish(&mut self) {
         let mut cyc = 0u64;
         // SAFETY: the current thread's pseudo-handle and a u64 for the count.
-        unsafe { windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut cyc) };
+        unsafe { crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime(crate::platform::os::Win32::System::Threading::GetCurrentThread(), &mut cyc) };
         // SAFETY: reads the time-stamp counter.
         let tsc = unsafe { core::arch::x86_64::_rdtsc() };
         let (gpu_ns, wait_ns) = if self.k.mode() == 1 {

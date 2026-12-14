@@ -17,11 +17,23 @@ pub const FOLDERS: [&str; 3] = ["Game Folder", "Documents", "Saved Games"];
 /// The folder the import reads (`import_dir`).
 pub const IMPORT_DIR: &str = "PS5 Saves";
 
-/// Where the import looks: the checkout's root in development, else the settings' folder.
+/// Where the import looks: the settings folder (Windows development uses the checkout root).
 pub fn import_dir(paths: &dsconfig::paths::Paths) -> PathBuf {
-    paths.root.as_ref().unwrap_or(&paths.user).join(IMPORT_DIR)
+    import_root(paths).join(IMPORT_DIR)
+}
+#[cfg(windows)]
+fn import_root(paths: &dsconfig::paths::Paths) -> &Path {
+    paths.root.as_deref().unwrap_or(&paths.user)
+}
+#[cfg(target_os = "linux")]
+fn import_root(paths: &dsconfig::paths::Paths) -> &Path { &paths.user }
+
+/// The login user's directory (`savedata`: saves/<user>/<title>/).
+fn user() -> String {
+    crate::hle::libs::app::USER_ID.to_string()
 }
 
+#[cfg(windows)]
 fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     unsafe {
@@ -34,6 +46,7 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 
 /// The saves' folder of a Save Folder option (0, or a known folder Windows does not give: the
 /// port's own, `port`).
+#[cfg(windows)]
 pub fn folder(option: u32, port: &Path) -> PathBuf {
     use windows::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_SavedGames};
     let port = port.to_path_buf();
@@ -49,14 +62,20 @@ fn has_saves(saves: &Path) -> bool {
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
+    if !crate::platform::files::import_file_type(from).is_some_and(|t| t.is_dir()) {
+        return Err(std::io::Error::other("save source is not a plain directory"));
+    }
+    crate::platform::files::save_output(to)?;
     std::fs::create_dir_all(to)?;
     let mut n = 0;
     for e in std::fs::read_dir(from)? {
         let e = e?;
+        let Some(ty) = crate::platform::files::import_file_type(&e.path()) else { continue };
         let target = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
+        crate::platform::files::save_output(&target)?;
+        if ty.is_dir() {
             n += copy_dir(&e.path(), &target)?;
-        } else {
+        } else if ty.is_file() {
             std::fs::copy(e.path(), &target)?;
             n += 1;
         }
@@ -68,7 +87,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<u64> {
 /// the saves of the folder used before copied in when it has none; then a pending import.
 pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
     let option = super::store::value("Setting_PC_SaveFolder").unwrap_or(0);
-    let dir = folder(option, &paths.saves());
+    let dir = crate::platform::file_hooks::save_root(folder(option, &paths.saves()));
     let record = paths.save_folder_record();
     let before = std::fs::read_to_string(&record).ok().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty());
     if let Some(prev) = before.filter(|p| *p != dir) {
@@ -84,7 +103,7 @@ pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
     if let Err(e) = std::fs::create_dir_all(&dir) {
         crate::warn!("saves: cannot make the save folder {}: {e}", dir.display());
     }
-    let _ = std::fs::write(&record, format!("{}\n", dir.display()));
+    let _ = crate::platform::files::save_output(&record).and_then(|_| std::fs::write(&record, format!("{}\n", dir.display())));
     // Saves a player copied into the save folder in another layout (2026-11-26 evening: saves
     // from another program put there by hand were not seen: the port reads
     // `<saves>\<user>\<title>\<save>`).
@@ -121,6 +140,14 @@ pub fn start(paths: &dsconfig::paths::Paths, title: &str) -> PathBuf {
 /// Imports the saves found in `from` into `saves` (`dsconfig::saves::import`: the current ones
 /// kept in save-backups first) and logs what it did (`why`: what asked for it). Returns how many.
 pub fn import(from: &Path, saves: &Path, title: &str, why: &str) -> usize {
+    // Nothing is written into a protected tree (`DS_READONLY_ROOTS`): the saves, their backups
+    // beside them, and the source (renamed after an import).
+    for path in [from, saves, saves.parent().unwrap_or(saves)] {
+        if let Err(e) = crate::platform::files::save_output(path) {
+            crate::warn!("saves: import ({why}): {} refused: {e}", path.display());
+            return 0;
+        }
+    }
     let r = dsconfig::saves::import(from, saves, title, &crate::utc_stamp());
     for k in &r.kept {
         crate::info!("saves: import ({why}): the current save kept in {}", k.display());
@@ -143,3 +170,6 @@ mod tests {
         assert_eq!(crate::hle::libs::app::USER_ID.to_string(), dsconfig::saves::USER);
     }
 }
+
+#[cfg(target_os = "linux")]
+pub fn folder(_option: u32, port: &Path) -> PathBuf { port.to_path_buf() }

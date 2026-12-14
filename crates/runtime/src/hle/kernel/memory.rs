@@ -47,6 +47,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     let len = mem::align_up(len, PAGE);
     let hint = unsafe { *addr_io };
     let mut st = MEM.lock();
+    let _held = mem::Held::new(mem::HOLD_MAP);
     let addr = match choose_addr(&st, hint, len, align, flags) {
         Ok(a) => a,
         Err(e) => return sce(e),
@@ -95,15 +96,15 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
         let r = match e.operation {
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
             1 => {
-                MEM.lock().unmap_range(e.start, e.start + e.length);
+                mem::held(mem::HOLD_UNMAP).unmap_range(e.start, e.start + e.length);
                 0
             }
-            2 => match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
+            2 => match mem::held(mem::HOLD_PROTECT).protect(e.start, e.start + e.length, e.protection as u32) {
                 Ok(()) => 0,
                 Err(_) => sce(EINVAL),
             },
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
-            4 => match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
+            4 => match mem::held(mem::HOLD_PROTECT).protect(e.start, e.start + e.length, e.protection as u32) {
                 Ok(()) => 0,
                 Err(_) => sce(EINVAL),
             },
@@ -155,11 +156,11 @@ sysv! {
         sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, len, align, mtype, out)
     }
     fn sceKernelReleaseDirectMemory(start: i64, len: u64) -> i32 {
-        MEM.lock().dmem_release(start as u64, len);
+        mem::held(mem::HOLD_DMEM_RELEASE).dmem_release(start as u64, len);
         0
     }
     fn sceKernelCheckedReleaseDirectMemory(start: i64, len: u64) -> i32 {
-        MEM.lock().dmem_release(start as u64, len);
+        mem::held(mem::HOLD_DMEM_RELEASE).dmem_release(start as u64, len);
         0
     }
     fn sceKernelAvailableDirectMemorySize(start: i64, end: i64, align: u64, out_start: *mut i64, out_size: *mut u64) -> i32 {
@@ -200,7 +201,7 @@ sysv! {
         flexible(addr, len, prot, flags, cstr(name))
     }
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
-        MEM.lock().unmap_range(addr, addr + mem::align_up(len, PAGE));
+        mem::held(mem::HOLD_UNMAP).unmap_range(addr, addr + mem::align_up(len, PAGE));
         0
     }
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
@@ -210,13 +211,13 @@ sysv! {
     }
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
-        MEM.lock().unmap_range(addr, addr + mem::align_up(len, PAGE));
+        mem::held(mem::HOLD_UNMAP).unmap_range(addr, addr + mem::align_up(len, PAGE));
         0
     }
     fn sceKernelMprotect(addr: u64, len: u64, prot: i32) -> i32 {
         let start = mem::align_down(addr, PAGE);
         let end = mem::align_up(addr + len, PAGE);
-        match MEM.lock().protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) }
+        match mem::held(mem::HOLD_PROTECT).protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) }
     }
     fn sceKernelMtypeprotect(addr: u64, len: u64, mtype: i32, prot: i32) -> i32 {
         sceKernelMprotect(addr, len, prot)

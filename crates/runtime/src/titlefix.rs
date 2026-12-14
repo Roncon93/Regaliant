@@ -131,6 +131,17 @@ const FIXES: &[Fix] = &[
         why: "the mouse aims the bow by its counts, not through the stick",
         only_with: None,
     },
+    // The replayable benchmark (`bench`): the area loader's update, after it took the active
+    // camera (eboot+0xF0B483: `mov rdi,rax; mov rbx,rax`; rax the camera, r13 the loader).
+    Fix {
+        name: "benchmark camera path (area loader update)",
+        offset: 0xf0b483,
+        from: (6, 0x92db398c73698f6d),
+        change: Change::Hook { at: 0, handler: crate::bench::area_hook },
+        kind: "benchmark",
+        why: "the camera path a benchmark replays, and the zones its streaming saw",
+        only_with: Some("DS_BENCH_RECORD|DS_BENCH_TRACE"),
+    },
     // Diagnosis (`DS_CAMDEBUG=1`): the camera rig update's entry
     // (eboot+0x181b00: `push rbp; mov rbp,rsp; push r15`), rdi the rig: the
     // rigs seen, for the `cam` control command.
@@ -802,5 +813,5 @@ pub fn status() -> String {
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };
-    fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
+    fixes + &crate::cullread::status() + &crate::cpudraw::status() + &crate::jobidle::status() + &crate::gamestep::status() + &crate::camhook::status() + &crate::bench::status() + &crate::vgdiag::status() + &crate::dispmode::status() + &crate::pcsettings::store::status()
 }

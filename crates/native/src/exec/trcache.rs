@@ -219,6 +219,8 @@ fn kind_code(k: BindingKind) -> (u32, u32) {
         K::LodStats => (13, 0),
         K::Address(i) => (14, i as u32),
         K::Marks => (15, 0),
+        // (The Linux port's cube faces as six 2D layers, `rdna` `BindingKind::CubeFaces`.)
+        K::CubeFaces(i) => (16, i as u32),
     }
 }
 
@@ -242,6 +244,7 @@ fn kind_of(c: u32, i: u32) -> Option<BindingKind> {
         13 => K::LodStats,
         14 => K::Address(i),
         15 => K::Marks,
+        16 => K::CubeFaces(i),
         _ => return None,
     })
 }

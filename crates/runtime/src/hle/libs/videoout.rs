@@ -166,6 +166,19 @@ pub fn flip_time(n: u64) -> Option<Instant> {
 static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
 
+/// The title's Bink movies' frame rate: all four (the PlayStation Studios logo, the attract
+/// movie, the title logo and the main menu's background) are 3840x2160 at 30/1 by their
+/// headers.
+const MOVIE_FPS: u64 = 30;
+
+/// `tune frame_cap`, except while a movie plays: then the movie's own rate whatever the frame
+/// rate limit (uncapped is left the same way, `period_now`), so on the display's grid each movie
+/// frame stays a whole number of refreshes (two at 60 Hz) instead of one or two as frames
+/// landed (the attract movie at ~44 uncapped, the logo at ~85).
+fn movie_cap() -> u64 {
+    if crate::thread::movie_playing() { MOVIE_FPS } else { crate::gpu::tune::frame_cap() }
+}
+
 fn vblank_thread() {
     crate::log::set_thread_name("vblank");
     // (`DS_SIM_HANG_AT=<s>`, a test: this thread stops that long after it began, no flip from
@@ -186,7 +199,8 @@ fn vblank_thread() {
     // The uncapped frame rate (`tune uncapped`): on the thread's own timer the vblanks come at
     // UNCAPPED_HZ while it is on (an explicit DS_VBLANK_HZ stays the rate).
     let uncapped_period = Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64);
-    let period_now = || if hz.is_none() && crate::gpu::tune::uncapped() { uncapped_period } else { base };
+    // (While a movie plays, the display's refresh whatever the limit: `movie_cap`.)
+    let period_now = || if hz.is_none() && crate::gpu::tune::uncapped() && !crate::thread::movie_playing() { uncapped_period } else { base };
     let mut period = period_now();
     if period != base {
         crate::info!("vblank at {:.2} Hz (the frame rate uncapped)", 1.0 / period.as_secs_f64());
@@ -272,17 +286,21 @@ fn vblank_thread() {
             None => {}
         }
         let grid = crate::gpu::tune::flip_grid() && !vrr;
+        #[cfg(target_os = "linux")]
+        let grid = grid && crate::displayclock::timer_grid();
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
         let limit_gap = |flip_rate: u32| -> Duration {
             if uncapped {
                 return Duration::ZERO;
             }
-            let cap = crate::gpu::tune::frame_cap();
+            let cap = movie_cap();
             let own = base * (flip_rate + 1);
             if cap > 0 { own.max(Duration::from_secs_f64(1.0 / cap as f64)) } else { own }
         };
         let now = Instant::now();
+        let pace_mark = crate::gpu::timeline::mark();
+        let ready_at_wait = pace_mark.is_some() && PORT.lock().as_ref().is_some_and(|p| p.pending.front().is_some_and(|f| f.ready));
         if grid {
             if next > now {
                 crate::thread::short_sleep(next - now);
@@ -302,6 +320,7 @@ fn vblank_thread() {
                 crate::thread::sleep_or_wake(next - now, &FLIP_READY);
             }
         }
+        crate::gpu::timeline::end("vblank", pace_mark, || if ready_at_wait { "wait: pacing (ready frame)".into() } else { "idle: no ready frame".into() });
         let now = Instant::now();
         let tick = now >= next;
         // The tick's own time: the flip shown at it counts from there, not from this wake. A
@@ -339,7 +358,7 @@ fn vblank_thread() {
                 p.vblank_time = crate::hle::kernel::time::process_time_us();
                 p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
             }
-            let cap = crate::gpu::tune::frame_cap();
+            let cap = movie_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
             let limit_fps: Option<f64> = (!uncapped).then(|| {
@@ -455,6 +474,7 @@ fn vblank_thread() {
                 }
                 crate::gpu::FRAMES.store(p.count, std::sync::atomic::Ordering::Relaxed);
                 crate::gpu::pacing::note_flip(p.count as u64, p.process_time);
+                crate::framepath::note(crate::framepath::Kind::Shown);
                 flipped = Some(p.count);
                 FLIP_CV.notify_all();
             }
@@ -469,14 +489,21 @@ fn vblank_thread() {
             crate::gpu::upscale::free_retired();
         }
         if let Some(b) = show {
+            let present_mark = crate::gpu::timeline::mark();
             let (n, attr) = PORT.lock().as_ref().map(|p| (p.count, p.sets.get(b.set as usize).copied().flatten())).unwrap_or((0, None));
             if let Some(a) = attr {
                 crate::gpu::capture::note_display_size(a.width, a.height);
             }
             maybe_screenshot(&b, n);
+            #[cfg(windows)]
             crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            if !crate::gpu::framegen::adaptive_mode() {
+                crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             crate::displayclock::note_present();
             present_buffer(&b, show_tag);
+            crate::gpu::timeline::end("vblank", present_mark, || "present/readback/overlay".into());
         }
     }
 }
@@ -931,6 +958,34 @@ fn half_rgba(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
 }
 pub static BURST: Mutex<Option<Burst>> = Mutex::new(None);
 
+/// The benchmark's frames (`bench frames start|stop`): every presented frame saved, reduced by
+/// a whole factor, as `bf_<flips since the start>.png` in the run directory (the replay is
+/// indexed by game frames, so frame N of two runs shows the same view): the start flip and
+/// the factor.
+pub static BENCH_FRAMES: Mutex<Option<(u64, u32)>> = Mutex::new(None);
+
+/// An RGBA8 frame reduced by a whole factor (each f x f block averaged).
+fn reduce_rgba(rgba: &[u8], w: u32, h: u32, f: u32) -> (Vec<u8>, u32, u32) {
+    let (rw, rh) = (w / f, h / f);
+    let mut out = Vec::with_capacity((rw * rh * 4) as usize);
+    for y in 0..rh {
+        for x in 0..rw {
+            let mut s = [0u32; 4];
+            for dy in 0..f {
+                let row = ((y * f + dy) * w + x * f) as usize * 4;
+                for dx in 0..f as usize {
+                    for c in 0..4 {
+                        s[c] += rgba[row + dx * 4 + c] as u32;
+                    }
+                }
+            }
+            let n = f * f;
+            out.extend(s.iter().map(|v| ((v + n / 2) / n) as u8));
+        }
+    }
+    (out, rw, rh)
+}
+
 /// A crop of an RGBA8 frame (clamped to it).
 fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, u32, u32) {
     let (x, y) = (c.0.min(w), c.1.min(h));
@@ -947,6 +1002,21 @@ fn crop_rgba(rgba: &[u8], w: u32, h: u32, c: (u32, u32, u32, u32)) -> (Vec<u8>, 
 /// (`maybe_screenshot`); `wait_shots` waits for them at shutdown.
 static SHOTS_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Covers GPU readback as well as conversion/encoding. Transfer this guard to the
+// writer; all error paths (including failure to spawn it) release the count.
+struct PendingShot;
+impl PendingShot {
+    fn new() -> Self { SHOTS_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel); Self }
+}
+impl Drop for PendingShot {
+    fn drop(&mut self) { SHOTS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+}
+
+#[cfg(target_os = "linux")]
+pub fn shots_idle() -> bool {
+    SHOT_REQUEST.lock().is_none() && SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0
+}
+
 /// Waits (at most 10 s) for the screenshots still being written, the native renderer's with them.
 pub fn wait_shots() {
     crate::native_rt::present::wait_shots();
@@ -959,6 +1029,26 @@ pub fn wait_shots() {
 /// `imgprobe <flips> <u> <v>` (diagnosis): flips left, and where every GPU-written image is read
 /// at each of them (`Images::probe_used`).
 pub static PROBE: Mutex<Option<(u32, f32, f32)>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+static RELATIVE_SHOTS: Mutex<Vec<(&'static str, u64, Vec<u64>)>> = Mutex::new(Vec::new());
+#[cfg(target_os = "linux")]
+static RELATIVE_SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+pub fn arm_relative_shots(kind: &'static str, variable: &str) {
+    let mut offsets: Vec<u64> = std::env::var(variable).unwrap_or_default().split(',')
+        .filter_map(|x| x.trim().parse().ok()).filter(|n| (1..=10000).contains(n)).take(8).collect();
+    offsets.sort_unstable(); offsets.dedup();
+    if offsets.is_empty() { return; }
+    let base = crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    crate::info!("relay {kind} captures: base flip {base}, offsets {offsets:?}");
+    let mut g = RELATIVE_SHOTS.lock(); g.retain(|(k,_,_)| *k != kind); g.push((kind, base, offsets));
+    RELATIVE_SHOTS_ON.store(true, std::sync::atomic::Ordering::Release);
+}
+#[cfg(target_os = "linux")]
+fn load_offset(base: u64, flip: u64, offsets: &[u64]) -> Option<u64> {
+    flip.checked_sub(base).filter(|n| offsets.contains(n))
+}
 
 fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     let probe = {
@@ -978,9 +1068,21 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
     }
-    let mut requested = SHOT_REQUEST.lock().take();
+    let (mut requested, pending) = {
+        let mut request = SHOT_REQUEST.lock();
+        let taken = request.take();
+        let pending = taken.as_ref().map(|_| PendingShot::new());
+        (taken, pending)
+    };
     let mut crop = None;
     let mut half = false;
+    let mut reduce = 1u32;
+    if requested.is_none() {
+        if let Some((start, f)) = *BENCH_FRAMES.lock() {
+            requested = Some(format!("bf_{:05}", flip.saturating_sub(start)));
+            reduce = f.max(1);
+        }
+    }
     if requested.is_none() {
         let mut g = BURST.lock();
         if let Some(b) = g.as_mut() {
@@ -994,10 +1096,26 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if RELATIVE_SHOTS_ON.load(std::sync::atomic::Ordering::Acquire) {
+        let g = RELATIVE_SHOTS.lock();
+        for (kind, base, offsets) in g.iter() {
+            if let Some(offset) = load_offset(*base, flip, offsets) {
+                crate::info!("relay {kind} checkpoint: +{offset} at flip {flip}");
+                if requested.is_none() { requested = Some(format!("after-{kind}-{offset:04}")); }
+                crate::gpu::framegen::request_dump();
+                if *kind == "measure" && Some(&offset) == offsets.first()
+                    && std::env::var("DS_CAPTURE_MEASURE").ok().as_deref() == Some("1") {
+                    crate::gpu::capture::arm_next();
+                }
+            }
+        }
+    }
     let listed = std::env::var("DS_SCREENSHOT").is_ok_and(|list| list.split(',').any(|s| s.trim().parse::<u64>().ok() == Some(flip)));
     if requested.is_none() && !listed {
         return;
     }
+    let pending = pending.unwrap_or_else(PendingShot::new);
     // The buffer is read back here (as flipped); its conversion, PNG encoding
     // and write run on a thread of their own: on this thread they held the
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
@@ -1034,27 +1152,50 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
     match read() {
         Ok((raw, format, w, h, path)) => {
-            SHOTS_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let write = move || {
+                let _pending = pending;
                 let r = crate::gpu::images::to_rgba8(format, &raw).ok_or_else(|| format!("no RGBA8 conversion for {format:?}")).and_then(|rgba| {
                     let (rgba, w, h) = match crop {
                         Some(c) => crop_rgba(&rgba, w, h, c),
                         None => (rgba, w, h),
                     };
                     let (rgba, w, h) = if half { half_rgba(&rgba, w, h) } else { (rgba, w, h) };
+                    let (rgba, w, h) = if reduce > 1 { reduce_rgba(&rgba, w, h, reduce) } else { (rgba, w, h) };
                     std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).map_err(|e| e.to_string())
                 });
                 match r {
                     Ok(()) => crate::info!("screenshot of flip {flip} (buffer {addr:#x}): {}", path.display()),
                     Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
                 }
-                SHOTS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             };
             if let Err(e) = std::thread::Builder::new().name("shot-write".into()).spawn(write) {
-                SHOTS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: no writer thread ({e})");
             }
         }
         Err(e) => crate::warn!("screenshot of flip {flip} (buffer {addr:#x}) unavailable: {e}"),
+    }
+}
+
+
+#[cfg(all(test, target_os = "linux"))]
+mod shot_lifetime_tests {
+    #[test]
+    fn readback_and_failed_writer_remain_pending_until_drop() {
+        let pending = super::PendingShot::new();
+        assert!(!super::shots_idle()); // request already consumed, still reading GPU data
+        let writer = move || { let _guard = pending; };
+        assert!(!super::shots_idle()); // writer queued but has not started
+        drop(writer); // spawn failure also drops its closure
+        assert!(super::shots_idle());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod load_shot_tests {
+    #[test]
+    fn checkpoints_are_relative_to_observed_gameplay_not_startup() {
+        assert_eq!(super::load_offset(2400, 2700, &[300, 600]), Some(300));
+        assert_eq!(super::load_offset(2400, 300, &[300, 600]), None);
+        assert_eq!(super::load_offset(2400, 2701, &[300, 600]), None);
     }
 }

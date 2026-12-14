@@ -208,7 +208,10 @@ fn note(m: String) {
 
 fn thread_said() -> String {
     // SAFETY: no arguments.
+    #[cfg(windows)]
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    #[cfg(not(windows))]
+    let id = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
     match std::thread::current().name() {
         Some(n) => format!("on {n}, thread {id}"),
         None => format!("on a thread of XeSS's own, {id}"),
@@ -442,6 +445,7 @@ impl XessLib {
         let lib = Lib::load(&dir.join("libxess.dll"), &[INTEL])?;
         // (Its Vulkan functions through native's, before it takes any: "XeSS's Vulkan functions
         // through native's" above.)
+        #[cfg(windows)]
         REAL_GPA.store(windows_sys::Win32::System::LibraryLoader::GetProcAddress as *const () as usize, Relaxed);
         // SAFETY: `x_gpa` has GetProcAddress's signature; no thread of the library runs yet.
         match unsafe { lib.patch_import("KERNEL32.dll", "GetProcAddress", x_gpa as *const () as usize) } {

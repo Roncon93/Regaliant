@@ -1060,7 +1060,7 @@ fn walk_writes() -> Option<(u64, u64, Vec<PreCmd>, bool)> {
 fn rec_thread(worker: usize) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
-    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let tid = unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() };
     if worker == 0 {
         REC_TID.store(tid, Ordering::Relaxed);
     } else {
@@ -2100,7 +2100,7 @@ pub(crate) fn created(addr: u64, kind: u8, rsrc2: u32) {
         std::thread::Builder::new()
             .name("native-decode-ahead".into())
             .spawn(move || {
-                unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
+                unsafe { crate::platform::os::Win32::System::Threading::SetThreadPriority(crate::platform::os::Win32::System::Threading::GetCurrentThread(), crate::platform::os::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
                 use std::sync::atomic::Ordering::Relaxed;
                 for key in rx {
                     if MET.lock().as_ref().is_some_and(|m| m.contains(&key)) || AHEAD.lock().as_ref().is_some_and(|m| m.contains_key(&key)) {
@@ -3909,7 +3909,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
     if records {
-        PREWALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+        PREWALK_TID.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     }
     let mut ps = PreState { ranges, records, list_on: records && walk_list_on(), ..Default::default() };
     if records && rec_census_on() {
@@ -4788,7 +4788,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             std::thread::Builder::new()
                 .name("native-walk".into())
                 .spawn(move || {
-                    WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
+                    WALK_TID.store(unsafe { crate::platform::os::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
                     crate::thread::pin_native();
                     let mut core_on = false;
                     while let Ok((q, b, h, at)) = rx.recv() {

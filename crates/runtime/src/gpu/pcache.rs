@@ -29,6 +29,10 @@
 //! alone did not spare a compile once the driver's cache was reset
 //! (FINDINGS.md 2026-11-08 evening).
 
+#[cfg(target_os = "linux")]
+#[path = "compile_journal.rs"]
+mod compile_journal;
+
 use super::vk::ctx;
 use ash::vk;
 use std::path::{Path, PathBuf};
@@ -44,10 +48,14 @@ const BIN_BUDGET: u64 = 4 << 30;
 /// Pipeline binary files: magic, the global key, the fingerprint of the
 /// pipeline's SPIR-V (`fingerprint`: the store's keys name translations, not
 /// their code, and binaries of other code must never be used), the binaries
-/// (key, data; data of SHARED_MIN bytes or more kept once, in `<key>.shared`,
-/// and marked u64::MAX here), an FNV-1a hash of all before it.
-const PB_MAGIC: &[u8; 8] = b"DSPBIN03";
+/// (key, data; data of SHARED_MIN bytes or more kept once for each content, in
+/// `<key>-<hash>.shared`, and marked SHARED_BY_HASH and its hash here), an FNV-1a hash of all
+/// before it.
+const PB_MAGIC: &[u8; 8] = b"DSPBIN04";
 const SHARED_MIN: usize = 1 << 20;
+/// A record's length field for a shared binary named by the hash of its data (the hash
+/// follows); u64::MAX: one named by its key alone (records before 2026-11-29).
+const SHARED_BY_HASH: u64 = u64::MAX - 1;
 /// [pipelines made from binaries, their ns, binaries refused or failed,
 /// pipelines whose binaries were captured, their bytes, capture ns, captures
 /// failed, ns reading and decoding the files, making the binary objects,
@@ -63,6 +71,63 @@ pub fn binary_counts() -> (u64, u64) {
 static PB_STALE: AtomicU64 = AtomicU64::new(0);
 /// Stored binaries made under another global key (the driver's: a store it no longer takes).
 static PB_OTHER_KEY: AtomicU64 = AtomicU64::new(0);
+// Source creation includes internal-driver/cache hits; it is not proof of a compiler run.
+static SOURCE_CALLS: AtomicU64 = AtomicU64::new(0);
+static SOURCE_STARTED: AtomicU64 = AtomicU64::new(0);
+static SOURCE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static SOURCE_NS: AtomicU64 = AtomicU64::new(0);
+static PB_MISSING: AtomicU64 = AtomicU64::new(0);
+static PB_SCHEMA: AtomicU64 = AtomicU64::new(0);
+static PB_INVALID: AtomicU64 = AtomicU64::new(0);
+static PB_EVENTS: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+static PB_LEDGER: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+static PB_LEDGER_DROPPED: AtomicU64 = AtomicU64::new(0);
+static PB_FRESH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Variants of a key (`variant_name`): [made from one, captured into one].
+static STATS_VARIANT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The file of a pipeline binary made from other code than the one its key's file holds
+/// (`create_with`): `<kind><key>.<fingerprint>.pb`, pruned with the others (`prune` goes by
+/// the extension).
+fn variant_name(kind: char, key: u64, fp: u64) -> String {
+    format!("{kind}{key:016x}.{fp:016x}.pb")
+}
+fn reuse_record(kind: char, key: u64, fp: u64, outcome: &str, ms: f64) {
+    let mut rows = PB_LEDGER.lock();
+    if rows.len() < 32768 {
+        rows.push(serde_json::json!({"key":format!("{kind}{key:016x}"), "fingerprint":format!("{fp:016x}"), "outcome":outcome, "ms":ms}));
+    } else { PB_LEDGER_DROPPED.fetch_add(1, Ordering::Relaxed); }
+}
+
+fn reuse_event(kind: char, key: u64, fp: u64, reason: &str) {
+    let mut events = PB_EVENTS.lock();
+    if events.len() < 256 { events.push(serde_json::json!({"key":format!("{kind}{key:016x}"), "fingerprint":format!("{fp:016x}"), "reason":reason})); }
+}
+/// Cheap cumulative counters for Linux's per-second play telemetry; no ledger lock/copy.
+#[cfg(target_os = "linux")]
+pub fn play_counters() -> [u64; 6] {
+    [PB[0].load(Ordering::Relaxed), PB[2].load(Ordering::Relaxed), PB_MISSING.load(Ordering::Relaxed),
+        SOURCE_CALLS.load(Ordering::Relaxed), SOURCE_NS.load(Ordering::Relaxed), SOURCE_ACTIVE.load(Ordering::Relaxed)]
+}
+/// Machine-readable actual binary reuse, independent of asynchronous scheduling counters.
+#[cfg(target_os = "linux")]
+pub fn reuse_report() -> serde_json::Value {
+    serde_json::json!({"binary_mode":super::vk::try_ctx().is_some_and(|c| c.pbin.is_some()), "binary_hits":PB[0].load(Ordering::Relaxed), "binary_refused":PB[2].load(Ordering::Relaxed),
+        "missing":PB_MISSING.load(Ordering::Relaxed), "invalid":PB_INVALID.load(Ordering::Relaxed),
+        "old_schema":PB_SCHEMA.load(Ordering::Relaxed), "other_driver":PB_OTHER_KEY.load(Ordering::Relaxed), "other_code":PB_STALE.load(Ordering::Relaxed),
+        "captured":PB[3].load(Ordering::Relaxed), "capture_failed":PB[6].load(Ordering::Relaxed),
+        "source_create_calls":SOURCE_CALLS.load(Ordering::Relaxed), "source_create_ms":SOURCE_NS.load(Ordering::Relaxed) as f64/1e6,
+        "source_create_started":SOURCE_STARTED.load(Ordering::SeqCst), "source_create_active":SOURCE_ACTIVE.load(Ordering::SeqCst),
+        "binary_total_ms":PB[1].load(Ordering::Relaxed) as f64/1e6,
+        "cache_create_calls":LAPS[7].load(Ordering::Relaxed), "cache_create_ms":LAPS[2].load(Ordering::Relaxed) as f64/1e6,
+        "cache_file_hits":STATS[0].load(Ordering::Relaxed), "cache_files_written":STATS[1].load(Ordering::Relaxed),
+        "store":DIR.get(), "identity":IDENTITY.get(), "events":&*PB_EVENTS.lock(),
+        "schema":"DSPBIN04/creation-contract-1", "ledger":&*PB_LEDGER.lock(), "ledger_dropped":PB_LEDGER_DROPPED.load(Ordering::Relaxed),
+        "store_write_failures":WRITE_FAILS.load(Ordering::Relaxed), "variant_hits":STATS_VARIANT[0].load(Ordering::Relaxed), "variants_captured":STATS_VARIANT[1].load(Ordering::Relaxed), "fresh_replay_ok":PB_FRESH[0].load(Ordering::Relaxed), "fresh_replay_failed":PB_FRESH[1].load(Ordering::Relaxed),
+        "driver_cache_env": (["__GL_SHADER_DISK_CACHE", "__GL_SHADER_DISK_CACHE_PATH", "__GL_SHADER_DISK_CACHE_SIZE", "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "DS_PB_NO_INTERNAL"].map(|k| (k, std::env::var(k).ok()))),
+        "note":"Source creates may hit driver caches. Binary hits bypass shader compilation but still instantiate Vulkan objects. Events capped at256."})
+}
+
 
 /// File header of data stored without its shared block: the magic, the
 /// block's offset and length (u32 each) and its hash (u64), then the data
@@ -295,7 +360,7 @@ fn write_file(p: &Path, bytes: &[u8]) -> bool {
     if READ_ONLY.load(Ordering::Relaxed) {
         return false;
     }
-    let tmp = p.with_extension(format!("{:x}.tmp", std::thread::current().id().as_u64_compat()));
+    let tmp = p.with_extension(format!("{}-{:x}.tmp", std::process::id(), std::thread::current().id().as_u64_compat()));
     let write = || {
         if sim_disk_full() {
             Err(std::io::Error::other("there is not enough space on the disk (DS_SIM_DISK_FULL, a test)"))
@@ -352,14 +417,14 @@ fn sim_disk_full() -> bool {
 
 /// The free bytes on the store's drive (None: no store, or unknown).
 pub fn store_free_bytes() -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
+    use crate::platform::os::OsStrExt;
     let dir = DIR.get()?;
     if sim_disk_full() {
         return Some(100 << 20);
     }
     let w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut free = 0u64;
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let ok = unsafe { crate::platform::os::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
     (ok != 0).then_some(free)
 }
 
@@ -451,6 +516,7 @@ pub fn set_dir(dir: PathBuf) {
         prune(&dir, "bin", BUDGET);
         if bins {
             prune(&bin, "pb", BIN_BUDGET);
+            prune_shared(&bin, std::time::SystemTime::now());
         }
     });
 }
@@ -500,6 +566,10 @@ fn prune(dir: &Path, ext: &str, budget: u64) {
 pub static CREATING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache) -> T) -> T {
+    with_cache_mode(kind, key, false, create)
+}
+
+fn with_cache_mode<T>(kind: char, key: u64, probe: bool, create: impl FnOnce(vk::PipelineCache) -> T) -> T {
     let d = &ctx().device;
     let t = std::time::Instant::now();
     let lap = |k: usize, t: &mut std::time::Instant| {
@@ -528,7 +598,7 @@ pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache
     lap(1, &mut t);
     CREATING.fetch_add(1, Ordering::Relaxed);
     let tc = std::time::Instant::now();
-    if file.is_empty() {
+    if !probe && file.is_empty() {
         sim_compile_delay();
     }
     let r = create(cache);
@@ -539,7 +609,7 @@ pub fn with_cache<T>(kind: char, key: u64, create: impl FnOnce(vk::PipelineCache
         DATA.with(|b| *b.borrow_mut() = decoded);
         return r;
     }
-    if let Some(p) = &path {
+    if let Some(p) = path.as_ref().filter(|_| !probe) {
         // The creation added nothing when the cache's size is unchanged
         // (the data itself, ~2 MB, is read back only when it grew).
         let mut size = 0usize;
@@ -608,6 +678,30 @@ pub fn stored_cheap(kind: char, key: u64) -> bool {
     }
 }
 
+/// Preparation can refresh binaries left by another driver before the first draw or dispatch.
+pub(super) fn stored_for_precompile(kind: char, key: u64) -> bool {
+    static CHECK_HEADER: OnceLock<bool> = OnceLock::new();
+    if *CHECK_HEADER.get_or_init(|| std::env::var("DS_PRECOMPILE_CHECK_HEADER").as_deref() == Ok("1")) {
+        if let Some(pb) = &ctx().pbin {
+            let Some(dir) = BIN_DIR.get() else { return false };
+            let path = dir.join(format!("{kind}{key:016x}.pb"));
+            return std::fs::File::open(path).is_ok_and(|file| compatible_pb_header(file, &pb.global));
+        }
+    }
+    stored_cheap(kind, key)
+}
+
+/// A preparation hint only. Replay still validates the fingerprint, checksum and binary parts.
+fn compatible_pb_header(mut reader: impl std::io::Read, global: &[u8]) -> bool {
+    // Pipeline cache UUID, three device identity words and creation contract (vk::pbin).
+    let mut prefix = [0u8; 12 + vk::UUID_SIZE + 3 * 4 + 8];
+    let Some(header) = prefix.get_mut(..12 + global.len()) else { return false };
+    reader.read_exact(header).is_ok()
+        && header[..8] == PB_MAGIC[..]
+        && header[8..12] == (global.len() as u32).to_le_bytes()
+        && &header[12..] == global
+}
+
 /// How `create_with` has a pipeline made: through `cache`, with its
 /// binaries captured (VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR in a
 /// VkPipelineCreateFlags2CreateInfoKHR with the create info's own flags),
@@ -630,9 +724,12 @@ pub const COMPILE_REQUIRED: &str = "compile required";
 /// first, without its binaries and without a compile (0.78 MiB of the driver's host memory while
 /// it lives on driver 621.40 and 0.47 on 621.24, against 1.31 and 2.65 made from binaries, and no
 /// file read), and made from its binaries only when the driver's cache lacks it.
+/// (Linux: default off. NVIDIA's Linux driver answered these asks in ~27 ms each against ~6 ms
+/// from the stored binaries, 2026-12-04 merge A/B: the game crawled at a scene change.
+/// `DS_PIPE_CHEAP=1` turns it on.)
 fn cheap_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_PIPE_CHEAP").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("DS_PIPE_CHEAP").map_or(cfg!(windows), |v| v.trim() != "0"))
 }
 
 /// [made from the driver's cache, asked and not there, ns spent on the hits, ns on the misses].
@@ -669,7 +766,10 @@ pub fn stepped_in_compile() -> bool {
 }
 
 /// A pipeline compile's note (`CRUMB`) for as long as it lives.
-pub struct Crumb;
+pub struct Crumb {
+    #[cfg(target_os = "linux")]
+    _signal: crate::platform::signals::CompileNote,
+}
 
 impl Crumb {
     pub fn set(what: impl FnOnce() -> String, code: impl FnOnce() -> Vec<(&'static str, Vec<u32>)>) -> Crumb {
@@ -677,6 +777,31 @@ impl Crumb {
         let keep = *KEEP.get_or_init(|| std::env::var("DS_PIPELINE_CRUMBS").ok().as_deref() == Some("1"));
         let code = if keep { code() } else { Vec::new() };
         let what = what();
+        // Opt-in capture is written before entering the driver, never by a signal handler.
+        #[cfg(target_os = "linux")]
+        let signal = {
+            if keep {
+                if let Some(dir) = crate::run_dir() {
+                    for (stage, words) in &code {
+                        let path = dir.join(format!("fault-{stage}-{:016x}.spv", fingerprint(&[words])));
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        if std::fs::write(&path, bytes).is_ok() {
+                            crate::info!("pipeline compile input: {what}; {stage}={}", path.display());
+                        }
+                    }
+                }
+            }
+            let mut line = match (crumb_key(&what), crash_identity()) {
+                (Some((kind, key)), Some(id)) => format!("{kind}{key:016x} {id} {}", what.replace(['\n', '\r'], " ")),
+                _ => what.clone(),
+            };
+            if keep {
+                for (stage, words) in &code {
+                    line.push_str(&format!(" {stage}=fault-{stage}-{:016x}.spv", fingerprint(&[words])));
+                }
+            }
+            crate::platform::signals::CompileNote::new(&line)
+        };
         inflight_mark(crumb_key(&what));
         STEPPED.with(|s| s.set(false));
         CRUMB.with(|c| {
@@ -684,7 +809,10 @@ impl Crumb {
                 *g = Some((what, code));
             }
         });
-        Crumb
+        Crumb {
+            #[cfg(target_os = "linux")]
+            _signal: signal,
+        }
     }
 }
 
@@ -736,11 +864,11 @@ fn inflight_file(pid: u32) -> Option<PathBuf> {
 fn inflight() -> Option<&'static Inflight> {
     INFLIGHT
         .get_or_init(|| {
-            use std::os::windows::fs::FileExt;
+            use crate::platform::files::FileExt;
             if READ_ONLY.load(Ordering::Relaxed) {
                 return None;
             }
-            let (_, id) = IDENTITY.get()?;
+            let id = crash_identity()?;
             std::fs::create_dir_all(inflight_dir()?).ok()?;
             let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(inflight_file(std::process::id())?).ok()?;
             let mut header = [0u8; INFLIGHT_HEADER as usize];
@@ -755,7 +883,7 @@ fn inflight() -> Option<&'static Inflight> {
 
 /// This thread's compile in flight (`Crumb`): `Some` as it begins, `None` as it ends.
 fn inflight_mark(what: Option<(char, u64)>) {
-    use std::os::windows::fs::FileExt;
+    use crate::platform::files::FileExt;
     let Some(f) = inflight() else { return };
     let slot = INFLIGHT_SLOT_OF.with(|s| {
         s.get().unwrap_or_else(|| {
@@ -881,8 +1009,19 @@ fn crashed_file() -> Option<PathBuf> {
     DIR.get().map(|d| d.join("crashed.txt"))
 }
 
-fn crashed_set() -> Option<&'static parking_lot::RwLock<Crashed>> {
+fn crash_identity() -> Option<&'static str> {
     let (_, id) = IDENTITY.get()?;
+    #[cfg(target_os = "linux")]
+    {
+        static SCOPE: OnceLock<String> = OnceLock::new();
+        Some(SCOPE.get_or_init(|| format!("{id}/{}", rdna::SOURCE_HASH)).as_str())
+    }
+    #[cfg(windows)]
+    Some(id.as_str())
+}
+
+fn crashed_set() -> Option<&'static parking_lot::RwLock<Crashed>> {
+    let id = crash_identity()?;
     Some(CRASHED.get_or_init(|| {
         confirm_left_suspects();
         let mut s = Crashed::default();
@@ -976,6 +1115,49 @@ fn crumb_key(what: &str) -> Option<(char, u64)> {
 
 #[cfg(test)]
 mod crash_tests {
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inflight_preserves_linux_scope_and_counts_a_dead_session_once() {
+        const NAME: &str = "gpu::pcache::crash_tests::inflight_preserves_linux_scope_and_counts_a_dead_session_once";
+        if std::env::var_os("REGALIANT_INFLIGHT_CHILD").is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"]).env("REGALIANT_INFLIGHT_CHILD", "1").status().unwrap().success());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("regaliant-inflight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::DIR.set(dir.clone()).unwrap();
+        super::IDENTITY.set(("test-driver".into(), "test-cache".into())).unwrap();
+        let crumb = super::Crumb::set(|| "compute pipeline c00000000deadbeef".into(), Vec::new);
+        let path = super::inflight_file(std::process::id()).unwrap();
+        let (scope, entries) = super::inflight_left(&path).unwrap();
+        assert_eq!(scope, format!("test-cache/{}", rdna::SOURCE_HASH));
+        assert_eq!(entries, [('c', 0xdeadbeef)]);
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let dead_path = super::inflight_file(dead).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Two worker slots for the same pipeline must still count as one session.
+        let slot = bytes[128..144].to_vec();
+        bytes[144..160].copy_from_slice(&slot);
+        std::fs::write(&dead_path, bytes).unwrap();
+        super::confirm_left_suspects();
+        super::confirm_left_suspects();
+        let history = std::fs::read_to_string(dir.join("crashed.txt")).unwrap();
+        assert_eq!(history.lines().count(), 1);
+        assert!(history.contains(&scope));
+        assert!(!dead_path.exists());
+        assert!(path.exists()); // The live session is never claimed.
+        drop(crumb);
+        assert!(super::inflight_left(&path).unwrap().1.is_empty());
+        super::clear_crash_suspects_keep_inflight();
+        assert!(path.exists());
+        super::clear_crash_suspects();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn crumb_keys() {
         let g = "graphics pipeline g317775312c680825: vs 0x100a276d00 (translation e7560359797a10f9), ps 0x100c8bb500";
@@ -1117,7 +1299,7 @@ fn confirm_left_suspects() {
 
 /// Whether process `pid` still runs (a suspect's session beside this one).
 fn process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use crate::platform::os::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     if pid == 0 {
         return false;
     }
@@ -1128,7 +1310,7 @@ fn process_alive(pid: u32) -> bool {
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code) != 0;
-        windows_sys::Win32::Foundation::CloseHandle(h);
+        crate::platform::os::Win32::Foundation::CloseHandle(h);
         ok && code == 259 // STILL_ACTIVE
     }
 }
@@ -1138,7 +1320,58 @@ fn process_alive(pid: u32) -> bool {
 /// stored binaries when it has them (and they were made from the same code,
 /// `fp`), else made anew with its binaries captured into the store; without
 /// them through its cache file (`with_cache`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    Stored,
+    // Replay binaries normally. Source callbacks must set FAIL_ON_PIPELINE_COMPILE_REQUIRED.
+    Probe,
+    // Journal the source compile but never store the temporary pipeline.
+    Temporary,
+}
+
 pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
+    create_with_mode(kind, key, fp, CreateMode::Stored, create)
+}
+
+pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
+    let create = |via: Via<'_>| {
+        // (An ask of the driver's own cache, `fail_on_compile`, compiles nothing: its
+        // PIPELINE_COMPILE_REQUIRED is no compile failure. Until the 0.1.10 merge's fix every
+        // such miss was journaled as a failed compile, and the pipeline never made again.)
+        if mode == CreateMode::Probe || via.fail_on_compile {
+            return create(via);
+        }
+        let source = via.binaries.is_none();
+        let t = std::time::Instant::now();
+        #[cfg(target_os = "linux")]
+        let pending = if source && !READ_ONLY.load(Ordering::Relaxed) {
+            match (DIR.get(), crash_identity()) {
+                (Some(dir), Some(id)) => Some(compile_journal::Pending::begin(dir, id, kind, key, fp)?),
+                _ => None,
+            }
+        } else { None };
+        struct Active(bool);
+        impl Drop for Active {
+            fn drop(&mut self) { if self.0 { SOURCE_ACTIVE.fetch_sub(1, Ordering::SeqCst); } }
+        }
+        let active = Active(source);
+        if source {
+            SOURCE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+            SOURCE_STARTED.fetch_add(1, Ordering::SeqCst);
+        }
+        let result = create(via);
+        #[cfg(target_os = "linux")]
+        if let Some(pending) = pending {
+            if let Err(e) = pending.finish(result.is_ok()) { crate::warn!("{e}"); }
+        }
+        if source {
+            reuse_record(kind, key, fp, if result.is_ok() { "source" } else { "source_failed" }, t.elapsed().as_secs_f64() * 1000.0);
+            SOURCE_CALLS.fetch_add(1, Ordering::Relaxed);
+            SOURCE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        drop(active);
+        result
+    };
     // (A pipeline whose compile crashed this driver before (`crashed.txt`) is not made again,
     // however it is asked for: its draw or dispatch goes without it. Until 2026-11-21 night only
     // background compiles left it out, so a draw needing it crashed every session that reached
@@ -1165,7 +1398,10 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
             // a debugger it ends the process.)
             if std::env::var("DS_SIM_COMPILER_CRASH_MODE").ok().as_deref() == Some("breakpoint") {
                 // SAFETY: a deliberate breakpoint exception, as the driver's own.
+                #[cfg(windows)]
                 unsafe { windows_sys::Win32::System::Diagnostics::Debug::DebugBreak() };
+                #[cfg(target_os = "linux")]
+                unsafe { libc::raise(libc::SIGTRAP) };
             } else {
                 SIM_CRASHING.with(|c| c.set(true));
                 // SAFETY: none; a deliberate access violation, as the driver's own crash.
@@ -1173,8 +1409,12 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
             }
         }
     }
+    if mode == CreateMode::Temporary {
+        return create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: false });
+    }
+    let probe = mode == CreateMode::Probe;
     let Some(pb) = ctx().pbin.as_ref() else {
-        return with_cache(kind, key, |cache| create(Via { cache, capture: false, binaries: None, fail_on_compile: false }));
+        return with_cache_mode(kind, key, probe, |cache| create(Via { cache, capture: false, binaries: None, fail_on_compile: false }));
     };
     let path = BIN_DIR.get().map(|dir| dir.join(format!("{kind}{key:016x}.pb")));
     // The cheaper live form first, for a pipeline the store holds (`cheap_first`).
@@ -1204,15 +1444,64 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     // night): such a boot keeps the files as they are.)
     // (Nor does the launcher's probe change them: a refused binary stays, the pipeline made without
     // capturing.)
-    let keep = ctx().validation || READ_ONLY.load(Ordering::Relaxed);
+    let keep = probe || ctx().validation || READ_ONLY.load(Ordering::Relaxed);
+    // Another variant of the key (the same pipeline key made from other code: the precompile's
+    // guessed bindings against a session's own, 49 particle programs in a session of
+    // 2026-11-26, up to 6.9 s each) lives beside the key's file, named by its fingerprint,
+    // instead of replacing it: each kind of session found the other's file and compiled again.
+    let variant = BIN_DIR.get().map(|dir| dir.join(variant_name(kind, key, fp)));
+    // (The file the stored binaries came from, and whether the key's file holds another
+    // variant: a capture goes to `variant` then.)
+    let mut used = path.clone();
+    let mut collided = false;
     if let Some(p) = &path {
         let t = std::time::Instant::now();
-        let stored = std::fs::read(p).ok().and_then(|b| decode_pb(&b, &pb.global, fp));
+        let from_variant = |reason: &str| -> Option<Vec<super::vk::pbin::Part>> {
+            let v = variant.as_ref()?;
+            let b = std::fs::read(v).ok()?;
+            let d = decode_pb(&b, &pb.global, fp);
+            if d.is_none() && reason == "other_code_or_contract" {
+                // (Damaged or older than the driver: made again below.)
+                reuse_event(kind, key, fp, &format!("variant: {}", pb_rejection(&b, &pb.global, fp)));
+            }
+            d
+        };
+        let stored = match std::fs::read(p) {
+            Ok(b) => {
+                let mut decoded = decode_pb(&b, &pb.global, fp);
+                if decoded.is_none() && pb_rejection(&b, &pb.global, fp) == "other_code_or_contract" {
+                    collided = true;
+                    decoded = from_variant("other_code_or_contract");
+                    if decoded.is_some() {
+                        used = variant.clone();
+                        STATS_VARIANT[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if decoded.is_none() {
+                    let reason = pb_rejection(&b, &pb.global, fp);
+                    match reason {
+                        "old_schema" => &PB_SCHEMA, "other_driver" | "other_device_contract" => &PB_OTHER_KEY,
+                        "other_code_or_contract" => &PB_STALE, _ => &PB_INVALID,
+                    }.fetch_add(1, Ordering::Relaxed);
+                    reuse_record(kind, key, fp, reason, 0.0);
+                    reuse_event(kind, key, fp, reason);
+                    if matches!(reason, "other_driver" | "other_device_contract") && PB_OTHER_KEY.load(Ordering::Relaxed) <= 4 {
+                        crate::warn!("pipeline {kind}{key:016x}: {reason}, current compatibility {}; binaries not replayed", hex(&pb.global));
+                    }
+                }
+                decoded
+            }
+            // (A key's file pruned before its variant's: the variant still serves.)
+            Err(e) => match from_variant("") {
+                Some(d) => { used = variant.clone(); STATS_VARIANT[0].fetch_add(1, Ordering::Relaxed); Some(d) }
+                None => { PB_MISSING.fetch_add(1, Ordering::Relaxed); reuse_event(kind, key, fp, &format!("read: {e}")); None }
+            },
+        };
         PB[7].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let Some(stored) = stored {
             let tb = std::time::Instant::now();
             let shared_ok = stored.iter().all(|part| match part {
-                super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(k).is_some_and(|d| pb.share(k, &d).is_ok()),
+                super::vk::pbin::Part::Shared(k, h) => pb.has_shared(k, *h) || load_shared(k, *h).is_some_and(|d| pb.share(k, *h, &d).is_ok()),
                 super::vk::pbin::Part::Own(..) => true,
             });
             // (`DS_SIM_PB_REFUSE=1`, a test: every stored binary refused, as the other PC's
@@ -1239,13 +1528,17 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                 Ok(pipe) => {
                     PB[0].fetch_add(1, Ordering::Relaxed);
                     PB[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    touch_later(p);
+                    reuse_record(kind, key, fp, "hit", t.elapsed().as_secs_f64() * 1000.0);
+                    if let Some(u) = &used { touch_later(u); }
                     return Ok(pipe);
                 }
                 Err(e) => {
+                    reuse_record(kind, key, fp, "refused", t.elapsed().as_secs_f64() * 1000.0);
+                    reuse_event(kind, key, fp, &e);
                     if PB[2].fetch_add(1, Ordering::Relaxed) < 8 {
                         crate::warn!("pipeline cache: the binaries of {kind}{key:016x} were not used ({e}); made anew");
                     }
+                    #[cfg(windows)]
                     if !keep {
                         note_refusal();
                     }
@@ -1255,10 +1548,13 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                         CREATING.fetch_sub(1, Ordering::Relaxed);
                         return r;
                     }
-                    let _ = std::fs::remove_file(p);
+                    if let Some(u) = &used { let _ = std::fs::remove_file(u); }
                 }
             }
         }
+    }
+    if probe {
+        return create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None, fail_on_compile: false });
     }
     // (Made with CAPTURE_DATA, without a cache object (VUID 09617), its
     // binaries then captured from it: what the driver's internal cache holds,
@@ -1273,12 +1569,46 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     if stepped {
         crate::warn!("pipeline cache: {kind}{key:016x}'s binaries not kept: its compile had a driver debug break stepped over");
     }
-    if let (Ok(pipe), Some(p), false) = (&r, &path, stepped) {
+    let target = if collided { &variant } else { &path };
+    if let (Ok(pipe), Some(p), false) = (&r, target, stepped) {
         let t = std::time::Instant::now();
-        match pb.capture(*pipe, &|k| shared_path(k).is_some_and(|p| p.exists())) {
+        // (Every capture fetches its shared binaries' data: their key does not name their
+        // content, `pbin::Part`; the record names the hash of the data it was captured with.)
+        match pb.capture(*pipe, &|_| false) {
             Ok(bins) => {
-                let enc = encode_pb(&pb.global, fp, &bins);
+                let enc = match encode_pb(&pb.global, fp, &bins) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        reuse_record(kind, key, fp, "storage_failed", 0.0);
+                        reuse_event(kind, key, fp, &e);
+                        PB[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        return r;
+                    }
+                };
+                // Explicit relay diagnostic: reconstruct from exactly the serialized parts and
+                // replay while the original create-info, layouts and modules are still alive.
+                // No internal-cache lookup is involved. Do not count these as ordinary hits.
+                if std::env::var("DS_PB_VERIFY_CAPTURE").ok().as_deref() == Some("1") {
+                    let started = std::time::Instant::now();
+                    let parts = decode_pb(&enc, &pb.global, fp).expect("just encoded pipeline binary");
+                    let ready = parts.iter().all(|p| match p {
+                        super::vk::pbin::Part::Shared(k, h) => pb.has_shared(k, *h) || load_shared(k, *h).is_some_and(|d| pb.share(k, *h, &d).is_ok()),
+                        _ => true,
+                    });
+                    let result = if ready { pb.from_parts(&parts).map_err(|e| e.to_string()).and_then(|(all, own)| {
+                        let result = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: Some(&all), fail_on_compile: false });
+                        pb.destroy(&own);
+                        result
+                    }) } else { Err("shared data unavailable".into()) };
+                    let outcome = match result {
+                        Ok(replay) => { unsafe { ctx().device.destroy_pipeline(replay, None) }; PB_FRESH[0].fetch_add(1, Ordering::Relaxed); "fresh_hit" }
+                        Err(e) => { PB_FRESH[1].fetch_add(1, Ordering::Relaxed); reuse_event(kind, key, fp, &format!("fresh replay: {e}")); "fresh_refused" }
+                    };
+                    reuse_record(kind, key, fp, outcome, started.elapsed().as_secs_f64() * 1000.0);
+                }
                 if write_file(p, &enc) {
+                    reuse_record(kind, key, fp, if collided { "captured_variant" } else { "captured" }, 0.0);
+                    if collided { STATS_VARIANT[1].fetch_add(1, Ordering::Relaxed); }
                     PB[3].fetch_add(1, Ordering::Relaxed);
                     PB[4].fetch_add(enc.len() as u64, Ordering::Relaxed);
                 }
@@ -1304,6 +1634,17 @@ pub fn translated_fingerprint(parts: &[&[u32]]) -> u64 {
     if super::vk::nan_preserve() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4e50_5631, super::vk::nan_preserve_widths()]]) } else { h }
 }
 
+/// The variable create-info fields not covered by shader code or the graphics state key.
+/// No handles, pointers or padding enter this fingerprint. Fixed state/chain changes bump
+/// this schema. Viewport/scissor extents are dynamic and are deliberately absent.
+pub fn creation_fingerprint(code: u64, bindings: &[vk::DescriptorSetLayoutBinding], ranges: &[vk::PushConstantRange], layout_flags: vk::DescriptorSetLayoutCreateFlags, flags: vk::PipelineCreateFlags, subgroups: vk::ShaderStageFlags) -> u64 {
+    let mut words = vec![1, code as u32, (code >> 32) as u32, layout_flags.as_raw(), flags.as_raw(), subgroups.as_raw(), bindings.len() as u32];
+    for b in bindings { words.extend([b.binding, b.descriptor_type.as_raw() as u32, b.descriptor_count, b.stage_flags.as_raw()]); }
+    words.push(ranges.len() as u32);
+    for r in ranges { words.extend([r.stage_flags.as_raw(), r.offset, r.size]); }
+    fingerprint(&[&words])
+}
+
 /// A pipeline's code fingerprint (`create_with`): its stages' SPIR-V words
 /// and any other words that shape it.
 pub fn fingerprint(parts: &[&[u32]]) -> u64 {
@@ -1325,24 +1666,109 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A shared binary's file (`<key>.shared`): its data and an FNV-1a hash.
-fn shared_path(key: &[u8]) -> Option<PathBuf> {
-    BIN_DIR.get().map(|d| d.join(format!("{}.shared", hex(key))))
+/// Shared data is valid only within its device compatibility namespace, just like
+/// the parent pipeline file. A matching binary key alone cannot validate old data.
+/// A shared binary's file: by its key and the hash of its data (None: a record from before,
+/// `pbin::Part`, whose file is named by the key alone).
+fn shared_name(global: &[u8], key: &[u8], hash: Option<u64>) -> String {
+    match hash {
+        Some(h) => format!("{}-{}-{h:016x}.shared", hex(global), hex(key)),
+        None => format!("{}-{}.shared", hex(global), hex(key)),
+    }
+}
+fn shared_path(key: &[u8], hash: Option<u64>) -> Option<PathBuf> {
+    let dir = BIN_DIR.get()?;
+    let pb = ctx().pbin.as_ref()?;
+    Some(dir.join(shared_name(&pb.global, key, hash)))
 }
 
-/// Stores a shared binary's data once (`SHARED_MIN`).
-fn store_shared(key: &[u8], data: &[u8]) {
-    let Some(p) = shared_path(key) else { return };
-    if p.exists() {
-        return;
-    }
+/// Stores a shared binary's data once for each content (`SHARED_MIN`); one stored before is
+/// marked used (`prune_shared`).
+fn store_shared(key: &[u8], data: &[u8]) -> bool {
+    let Some(p) = shared_path(key, Some(fnv64(data))) else { return false };
+    let had = p.exists();
+    let ok = store_shared_at(&p, data);
+    if ok && had { touch_later(&p); }
+    ok
+}
+fn store_shared_at(p: &Path, data: &[u8]) -> bool {
+    if load_shared_at(p).is_some() { return true; }
+    if data.is_empty() { return false; }
     let mut w = data.to_vec();
     w.extend_from_slice(&fnv64(data).to_le_bytes());
-    write_file(&p, &w);
+    write_file(p, &w)
 }
 
-fn load_shared(key: &[u8]) -> Option<Vec<u8>> {
-    let mut b = std::fs::read(shared_path(key)?).ok()?;
+fn load_shared(key: &[u8], hash: Option<u64>) -> Option<Vec<u8>> {
+    let p = shared_path(key, hash)?;
+    let d = load_shared_at(&p)?;
+    let d = hash.is_none_or(|h| fnv64(&d) == h).then_some(d)?;
+    touch_later(&p);
+    Some(d)
+}
+
+/// Shared binaries kept for each driver and key whatever their age (`prune_shared`).
+const SHARED_KEEP: usize = 4;
+/// A shared binary unused this long, past the `SHARED_KEEP` newest of its key, is removed.
+const SHARED_IDLE: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
+
+/// Removes shared binaries no session has used for `SHARED_IDLE` (their last use is their
+/// modification time: `load_shared`, `store_shared`), past the `SHARED_KEEP` used last of each
+/// driver and key. NVIDIA's dictionary has other data in sessions that compile other things
+/// (`pbin::Part`), 2 MiB each; a record naming a removed one is refused once and captured
+/// again.
+fn prune_shared(dir: &Path, now: std::time::SystemTime) {
+    if READ_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let files: Vec<(String, std::time::SystemTime)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.ends_with(".shared").then_some(())?;
+            Some((name, e.metadata().ok()?.modified().ok()?))
+        })
+        .collect();
+    let gone = shared_to_remove(&files, now);
+    let mut removed = 0;
+    for name in &gone {
+        if std::fs::remove_file(dir.join(name)).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        crate::info!("pipeline cache: {removed} of {} shared binaries unused for {} days removed", files.len(), SHARED_IDLE.as_secs() / 86400);
+    }
+}
+
+/// `prune_shared`'s choice: names `<global>-<key>[-<hash>].shared` (or `<key>.shared`, the
+/// oldest records) grouped by their global and key, the `SHARED_KEEP` used last of each kept,
+/// the rest removed once unused for `SHARED_IDLE`.
+fn shared_to_remove(files: &[(String, std::time::SystemTime)], now: std::time::SystemTime) -> Vec<String> {
+    let mut groups: std::collections::HashMap<&str, Vec<&(String, std::time::SystemTime)>> = std::collections::HashMap::new();
+    for f in files {
+        let stem = f.0.strip_suffix(".shared").unwrap_or(&f.0);
+        let group = match stem.match_indices('-').nth(1) {
+            Some((i, _)) => &stem[..i],
+            None => stem,
+        };
+        groups.entry(group).or_default().push(f);
+    }
+    let mut out = Vec::new();
+    for mut g in groups.into_values() {
+        g.sort_by(|a, b| b.1.cmp(&a.1));
+        for f in g.into_iter().skip(SHARED_KEEP) {
+            if now.duration_since(f.1).is_ok_and(|age| age >= SHARED_IDLE) {
+                out.push(f.0.clone());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+fn load_shared_at(path: &Path) -> Option<Vec<u8>> {
+    let mut b = std::fs::read(path).ok()?;
     if b.len() < 8 {
         return None;
     }
@@ -1350,7 +1776,7 @@ fn load_shared(key: &[u8]) -> Option<Vec<u8>> {
     if fnv64(&b) != u64::from_le_bytes(tail.try_into().ok()?) {
         // (Damaged: removed, so the next capture stores it again; not by the launcher's probe.)
         if !READ_ONLY.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(shared_path(key)?);
+            let _ = std::fs::remove_file(path);
         }
         return None;
     }
@@ -1358,7 +1784,10 @@ fn load_shared(key: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A pipeline binary file (`PB_MAGIC`); shared data stored once apart.
-fn encode_pb(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+fn encode_pb(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    encode_pb_with(global, fp, bins, store_shared)
+}
+fn encode_pb_with(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)], store: impl Fn(&[u8], &[u8]) -> bool) -> Result<Vec<u8>, String> {
     let mut w = Vec::with_capacity(64 + bins.iter().map(|b| b.0.len() + b.1.len().min(SHARED_MIN) + 12).sum::<usize>());
     w.extend_from_slice(PB_MAGIC);
     w.extend_from_slice(&(global.len() as u32).to_le_bytes());
@@ -1368,12 +1797,13 @@ fn encode_pb(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     for (k, d) in bins {
         w.extend_from_slice(&(k.len() as u32).to_le_bytes());
         w.extend_from_slice(k);
-        if d.is_empty() || d.len() >= SHARED_MIN {
-            // (Empty: a shared binary stored before, `pbin::Fns::capture`.)
-            if !d.is_empty() {
-                store_shared(k, d);
-            }
-            w.extend_from_slice(&u64::MAX.to_le_bytes());
+        if d.is_empty() {
+            // (A capture that skipped the data: its content cannot be named.)
+            return Err(format!("shared binary {} captured without its data; pipeline record not written", hex(k)));
+        } else if d.len() >= SHARED_MIN {
+            if !store(k, d) { return Err(format!("shared binary {} could not be stored/read; pipeline record not written", hex(k))); }
+            w.extend_from_slice(&SHARED_BY_HASH.to_le_bytes());
+            w.extend_from_slice(&fnv64(d).to_le_bytes());
         } else {
             w.extend_from_slice(&(d.len() as u64).to_le_bytes());
             w.extend_from_slice(d);
@@ -1381,11 +1811,28 @@ fn encode_pb(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     }
     let h = fnv64(&w);
     w.extend_from_slice(&h.to_le_bytes());
-    w
+    Ok(w)
 }
 
 /// `encode_pb`'s inverse; None for another global key, other code (`fp`)
 /// or a damaged file.
+fn pb_rejection(b: &[u8], global: &[u8], fp: u64) -> &'static str {
+    if b.get(..8).is_some_and(|v| v == b"DSPBIN03") { return "old_schema"; }
+    if b.len() < 28 || b.get(..8) != Some(PB_MAGIC) { return "invalid"; }
+    let (body, tail) = b.split_at(b.len() - 8);
+    if fnv64(body) != u64::from_le_bytes(tail.try_into().unwrap()) { return "invalid"; }
+    let n = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+    let Some(g) = body.get(12..12usize.saturating_add(n)) else { return "invalid" };
+    if g != global {
+        return if g.len() == 36 && global.len() == 36 && g[..28] == global[..28] {
+            "other_device_contract"
+        } else { "other_driver" };
+    }
+    let Some(f) = body.get(12+n..20+n) else { return "invalid" };
+    if u64::from_le_bytes(f.try_into().unwrap()) != fp { return "other_code_or_contract"; }
+    "invalid"
+}
+
 fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Part>> {
     if b.len() < 8 + 4 + 4 + 8 || &b[..8] != PB_MAGIC {
         return None;
@@ -1402,11 +1849,9 @@ fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Pa
     };
     let gl = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
     if take(gl)? != global {
-        PB_OTHER_KEY.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     if u64::from_le_bytes(take(8)?.try_into().ok()?) != fp {
-        PB_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
@@ -1416,15 +1861,20 @@ fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Pa
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let kl = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        if kl == 0 || kl > super::vk::pbin::MAX_KEY { return None; }
         let k = take(kl)?.to_vec();
         let dl = u64::from_le_bytes(take(8)?.try_into().ok()?);
         if dl == u64::MAX {
-            out.push(super::vk::pbin::Part::Shared(k));
+            out.push(super::vk::pbin::Part::Shared(k, None));
+        } else if dl == SHARED_BY_HASH {
+            let h = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            out.push(super::vk::pbin::Part::Shared(k, Some(h)));
         } else {
             let d = take(dl as usize)?.to_vec();
             out.push(super::vk::pbin::Part::Own(k, d));
         }
     }
+    if at != body.len() { return None; }
     Some(out)
 }
 
@@ -1504,6 +1954,149 @@ impl ThreadIdNumber for std::thread::ThreadId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precompile_checks_binary_compatibility_prefix() {
+        let global = [7; 36];
+        let record = encode_pb(&global, 42, &[(vec![1], vec![2])]).unwrap();
+        assert!(compatible_pb_header(&record[..], &global));
+        assert!(!compatible_pb_header(&record[..], &[8; 36]));
+        assert!(!compatible_pb_header(&record[..], &[7; 28]));
+        assert!(!compatible_pb_header(&record[..47], &global));
+        let mut old = record;
+        old[..8].copy_from_slice(b"DSPBIN03");
+        assert!(!compatible_pb_header(&old[..], &global));
+    }
+
+    #[test]
+    fn variants_sit_beside_their_key_and_are_pruned_with_it() {
+        let v = variant_name('c', 0x5621aff4786e5be5, 0x511f94b333b57ffd);
+        assert_eq!(v, "c5621aff4786e5be5.511f94b333b57ffd.pb");
+        let p = std::path::Path::new(&v);
+        assert_eq!(p.extension().and_then(|x| x.to_str()), Some("pb"));
+        assert_ne!(v, format!("c{:016x}.pb", 0x5621aff4786e5be5u64));
+        // (`write_file`'s temporary name keeps the variant apart from the key's own.)
+        assert!(p.with_extension("1-2.tmp").to_string_lossy().starts_with("c5621aff4786e5be5.511f94b333b57ffd."));
+    }
+
+    #[test]
+    fn fake_driver_capture_store_load_replay() {
+        // Fake driver's ordered capture: private code plus a large shared dictionary.
+        // Exercise the production serializer, atomic writer and shared-data reader on disk.
+        let root = std::env::temp_dir().join(format!("regaliant-pb-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let global = [1; 36];
+        let bins = vec![(vec![2; 8], vec![5; 32]), (vec![3; 8], vec![7; SHARED_MIN])];
+        let store = |key: &[u8], bytes: &[u8]| store_shared_at(&root.join(shared_name(&global, key, Some(fnv64(bytes)))), bytes);
+        let load = |k: &[u8], h: Option<u64>| load_shared_at(&root.join(shared_name(&global, k, h))).unwrap();
+        let replay = |encoded: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+            decode_pb(encoded, &global, 123).unwrap().into_iter().map(|p| match p {
+                super::super::vk::pbin::Part::Own(k, d) => (k, d),
+                super::super::vk::pbin::Part::Shared(k, h) => { let d = load(&k, h); (k, d) }
+            }).collect()
+        };
+        let encoded = encode_pb_with(&global, 123, &bins, store).unwrap();
+        let path = root.join("c123.pb");
+        assert!(write_file(&path, &encoded));
+        assert_eq!(replay(&std::fs::read(&path).unwrap()), bins, "fake driver accepts only its original ordered keys/data");
+        // Another session's dictionary under the same key (NVIDIA's `_NVDICT_`): each record
+        // replays with the data it was captured with, not the first one stored.
+        let mut later = bins.clone(); later[1].1 = vec![9; SHARED_MIN];
+        let encoded_later = encode_pb_with(&global, 123, &later, store).unwrap();
+        assert_eq!(replay(&encoded_later), later);
+        assert_eq!(replay(&encoded), bins);
+        // A capture without the shared data cannot name it, and a failed shared write may not
+        // publish a dangling record.
+        let mut known = bins.clone(); known[1].1.clear();
+        assert!(encode_pb_with(&global, 123, &known, store).is_err());
+        assert!(encode_pb_with(&global, 123, &bins, |_, _| false).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_binaries_pruned_past_the_newest_once_idle() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 * 86400);
+        let days = |d: u64| now - std::time::Duration::from_secs(d * 86400);
+        let f = |n: &str, d: u64| (n.to_string(), days(d));
+        let files = vec![
+            // One driver's dictionary key: six contents, two legacy-named.
+            f("g1-dict-0000000000000001.shared", 1), f("g1-dict-0000000000000002.shared", 30),
+            f("g1-dict-0000000000000003.shared", 40), f("g1-dict-0000000000000004.shared", 50),
+            f("g1-dict-0000000000000005.shared", 60), f("g1-dict.shared", 70),
+            // Another key of the same driver, and another driver's same key: under SHARED_KEEP.
+            f("g1-other-0000000000000009.shared", 90), f("g2-dict.shared", 90),
+            // The oldest naming, no driver in it.
+            f("dict.shared", 90),
+        ];
+        assert_eq!(shared_to_remove(&files, now), vec!["g1-dict-0000000000000005.shared".to_string(), "g1-dict.shared".to_string()]);
+        // Nothing idle long enough: nothing removed, however many.
+        let fresh: Vec<_> = (0..9).map(|i| f(&format!("g1-dict-{i:016x}.shared"), 2)).collect();
+        assert!(shared_to_remove(&fresh, now).is_empty());
+    }
+
+    #[test]
+    fn legacy_shared_records_still_decode() {
+        // A record from before 2026-11-29: the shared binary named by its key alone.
+        let global = [4; 12];
+        let (k, d) = (vec![6; 8], vec![1; 16]);
+        let mut w = Vec::new();
+        w.extend_from_slice(PB_MAGIC);
+        w.extend_from_slice(&(global.len() as u32).to_le_bytes());
+        w.extend_from_slice(&global);
+        w.extend_from_slice(&5u64.to_le_bytes());
+        w.extend_from_slice(&2u32.to_le_bytes());
+        w.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        w.extend_from_slice(&k);
+        w.extend_from_slice(&u64::MAX.to_le_bytes());
+        w.extend_from_slice(&(k.len() as u32).to_le_bytes());
+        w.extend_from_slice(&k);
+        w.extend_from_slice(&(d.len() as u64).to_le_bytes());
+        w.extend_from_slice(&d);
+        let h = fnv64(&w);
+        w.extend_from_slice(&h.to_le_bytes());
+        let parts = decode_pb(&w, &global, 5).unwrap();
+        assert!(matches!(&parts[0], super::super::vk::pbin::Part::Shared(key, None) if *key == k));
+        assert!(matches!(&parts[1], super::super::vk::pbin::Part::Own(key, data) if *key == k && *data == d));
+    }
+
+    #[test]
+    fn shared_data_is_scoped_to_device_contract_and_content() {
+        assert_ne!(shared_name(&[1, 2], &[3, 4], Some(1)), shared_name(&[1, 5], &[3, 4], Some(1)));
+        assert_ne!(shared_name(&[1, 2], &[3, 4], Some(1)), shared_name(&[1, 2], &[3, 5], Some(1)));
+        assert_ne!(shared_name(&[1, 2], &[3, 4], Some(1)), shared_name(&[1, 2], &[3, 4], Some(2)));
+        assert_eq!(shared_name(&[1, 2], &[3, 4], None), "0102-0304.shared");
+        assert_eq!(shared_name(&[1, 2], &[3, 4], Some(0xab)), "0102-0304-00000000000000ab.shared");
+    }
+
+    #[test]
+    fn binary_file_preserves_order_and_rejects_stale_contracts() {
+        let bins = vec![(vec![7; 4], vec![1; 40]), (vec![3; 8], vec![2; 20])];
+        let bytes = encode_pb(&[9; 28], 42, &bins).unwrap();
+        let parts = decode_pb(&bytes, &[9; 28], 42).unwrap();
+        for (part, (key, data)) in parts.iter().zip(&bins) {
+            match part { super::super::vk::pbin::Part::Own(k, d) => { assert_eq!(k, key); assert_eq!(d, data); }, _ => panic!("not shared") }
+        }
+        assert!(decode_pb(&bytes, &[9; 28], 43).is_none());
+        assert_eq!(pb_rejection(&bytes, &[9; 28], 43), "other_code_or_contract");
+        assert_eq!(pb_rejection(&bytes, &[8; 28], 42), "other_driver");
+        let mut old = bytes.clone(); old[..8].copy_from_slice(b"DSPBIN03");
+        assert_eq!(pb_rejection(&old, &[9; 28], 42), "old_schema");
+        let mut corrupt = bytes; corrupt[30] ^= 1;
+        assert_eq!(pb_rejection(&corrupt, &[9; 28], 42), "invalid");
+    }
+
+    #[test]
+    fn pipeline_contract_includes_layout_flags_and_subgroup_size() {
+        let b = [vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_count(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let f = |flags, sg, binding: &[vk::DescriptorSetLayoutBinding]| creation_fingerprint(7, binding, &[], vk::DescriptorSetLayoutCreateFlags::empty(), flags, sg);
+        let flags = vk::PipelineCreateFlags::DISPATCH_BASE;
+        let h = f(flags, vk::ShaderStageFlags::COMPUTE, &b);
+        assert_ne!(h, f(flags, vk::ShaderStageFlags::empty(), &b));
+        assert_ne!(h, f(vk::PipelineCreateFlags::empty(), vk::ShaderStageFlags::COMPUTE, &b));
+        let mut other = b; other[0].descriptor_count = 2;
+        assert_ne!(h, f(flags, vk::ShaderStageFlags::COMPUTE, &other));
+        assert_eq!(h, f(flags, vk::ShaderStageFlags::COMPUTE, &b));
+    }
 
     /// Files decoded one after another into one buffer (the block kept in
     /// place when the offset repeats) come back as decoded fresh.
@@ -1599,7 +2192,12 @@ fn sim_refuse() -> bool {
 static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
 
 pub fn set_identity(device: &str, cache_id: &str) {
+    crate::info!("pipeline store identity: {device}; {cache_id}; {:?}", DIR.get());
     let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
+    #[cfg(target_os = "linux")]
+    if !READ_ONLY.load(Ordering::Relaxed) {
+        if let Some(path) = crashed_file() { crate::platform::signals::compiler_crash_file(&path); }
+    }
 }
 
 /// The store's pipeline-binary mode (`binaries-mode.txt` in the store, 2026-11-20): `binaries =
@@ -1614,8 +2212,27 @@ fn mode_file() -> Option<PathBuf> {
 /// Why the store's binaries are off for this device and cache id (None: they are not).
 pub fn binaries_off_for(device: &str, cache_id: &str) -> Option<String> {
     let t = std::fs::read_to_string(mode_file()?).ok()?;
+    binary_override(&t, device, cache_id)
+}
+
+fn binary_override(t: &str, device: &str, cache_id: &str) -> Option<String> {
     let get = |k: &str| t.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, b)| b.trim().to_string()));
+    // An old store can contain stale entries alongside freshly rebuilt binaries.
+    // Let each entry be replaced independently and keep explicit device overrides.
+    #[cfg(target_os = "linux")]
+    if get("why").is_some_and(|why| why.starts_with("a session's driver refused ")) {
+        return None;
+    }
     (get("binaries").as_deref() == Some("off") && get("device").as_deref() == Some(device) && get("cache_id").as_deref() == Some(cache_id)).then(|| get("why").unwrap_or_default())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn legacy_session_refusals_do_not_disable_fresh_binaries() {
+    let header = "binaries = off\ndevice = gpu\ncache_id = id\n";
+    assert_eq!(binary_override(&format!("{header}why = a session's driver refused 24 of its stored binaries and took 0"), "gpu", "id"), None);
+    assert_eq!(binary_override(&format!("{header}why = explicit probe"), "gpu", "id").as_deref(), Some("explicit probe"));
+    assert_eq!(binary_override(header, "gpu", "different"), None);
 }
 
 /// Writes the mode file: binaries off for this device and cache id, and why.
@@ -1627,6 +2244,7 @@ pub fn turn_binaries_off(why: &str) -> bool {
 
 /// A session's own count of refused binaries: once 24 were refused and at most a quarter as many
 /// used, the next sessions keep cache data (`turn_binaries_off`).
+#[cfg(windows)]
 fn note_refusal() {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let (made, refused) = (PB[0].load(Ordering::Relaxed), PB[2].load(Ordering::Relaxed));
@@ -1654,6 +2272,12 @@ pub fn pb_check(phase: &str) -> i32 {
         return crate::EXIT_NO_GPU as i32;
     }
     let c = ctx();
+    // Linux's supervisor captures stdout, not the runtime's info-only log sink.
+    // This accompanies the existing stdout result protocol and keeps driver changes visible.
+    #[cfg(target_os = "linux")]
+    if let Some((device, id)) = IDENTITY.get() {
+        println!("pipeline store identity: {device}; {id}");
+    }
     NO_CHEAP.store(true, Ordering::Relaxed);
     // (`probe`, the launcher's at its start once a store is prepared: a read that changes nothing,
     // to find a store whose pipelines the driver no longer takes; 2026-11-20 night: this PC's
@@ -1675,7 +2299,10 @@ pub fn pb_check(phase: &str) -> i32 {
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * (4 + 2 * rdna::kernels::TS_MANY) }];
         let Ok(layout) = (unsafe { c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None) }) else { return 1 };
         let key = 0x5042_4348_4b00_0000u64 | k as u64;
-        let fp = fingerprint(&[&code, &[k]]);
+        // (`DS_PB_CHECK_SALT=<n>`, a test: other code under the same keys, as two sessions that
+        // translate a program differently: the second keeps its own variant, `variant_name`.)
+        let salt = std::env::var("DS_PB_CHECK_SALT").ok().and_then(|v| v.parse::<u32>().ok());
+        let fp = match salt { Some(n) => fingerprint(&[&code, &[k, n]]), None => fingerprint(&[&code, &[k]]) };
         // (This mode's file only: one the other mode left says nothing about this one.)
         let stored_before = stored_cheap('q', key);
         let pb = [PB[0].load(Ordering::Relaxed), PB[2].load(Ordering::Relaxed), PB_OTHER_KEY.load(Ordering::Relaxed)];
@@ -1687,10 +2314,8 @@ pub fn pb_check(phase: &str) -> i32 {
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(flags);
         let make = |via: Via| -> Result<vk::Pipeline, String> {
             let mut ci = ci;
-            let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(ci.flags.as_raw() as u64 | super::vk::pbin::CAPTURE_DATA));
-            if via.capture {
-                ci = ci.push_next(&mut f2);
-            }
+            let mut f2 = super::vk::pbin::creation_flags(ci.flags, via.capture);
+            if via.capture || via.binaries.is_some() { ci = ci.push_next(&mut f2); }
             let bi;
             if let Some(b) = via.binaries {
                 bi = super::vk::pbin::BinaryInfo { s_type: super::vk::pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: b.len() as u32, p_binaries: b.as_ptr() };
@@ -1828,4 +2453,19 @@ pub fn pb_test() -> i32 {
     }
     crate::info!("pb-test: done");
     0
+}
+
+#[cfg(test)]
+mod compatibility_rejection_tests {
+    #[test]
+    fn shader_contract_mismatch_is_not_reported_as_a_driver_upgrade() {
+        let global = vec![7; 36];
+        let bytes = super::encode_pb_with(&global, 123, &[(vec![1], vec![2])], |_,_| true).unwrap();
+        let mut changed = global.clone(); changed[35] ^= 1;
+        assert!(super::decode_pb(&bytes, &changed, 123).is_none());
+        assert_eq!(super::pb_rejection(&bytes, &changed, 123), "other_device_contract");
+        changed[0] ^= 1;
+        assert_eq!(super::pb_rejection(&bytes, &changed, 123), "other_driver");
+        assert_eq!(super::pb_rejection(&bytes, &global, 124), "other_code_or_contract");
+    }
 }

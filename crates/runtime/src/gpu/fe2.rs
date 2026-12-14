@@ -142,6 +142,10 @@ struct Chunk {
     /// Armings of the page that ended in a write (each doubles the quiet
     /// time before the next).
     level: Box<[AtomicU8]>,
+    /// Diagnosis (`DS_FE2_AUDIT`): the flip, plus one, of the page's last
+    /// validation, invalidation, take that found it clean, arming, upload
+    /// recorded and upload left to an earlier part's copy (`STAMP_*`).
+    stamps: Box<[[AtomicU32; STAMPS]]>,
     /// Epochs a take looked at the word in since a write to one of its pages
     /// was last found (at most ARM_USES), and the last epoch counted. (Per
     /// page until 2026-10-27 late night: every take over a pool of ~113 MB
@@ -361,6 +365,7 @@ fn snapshot(lo: u64, hi: u64) -> Option<([u32; FINE_CHUNKS], [u64; FINE_LEAVES])
 /// changed there since.
 #[inline]
 fn range_fine(lo: u64, hi: u64, want: u32, marked: bool) -> bool {
+        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Versions);
     // The exact range first.
     let mut exact_why = None;
     if exact_on() {
@@ -434,6 +439,7 @@ fn range_fine(lo: u64, hi: u64, want: u32, marked: bool) -> bool {
 /// was found fine, compared as read (None: nothing).
 #[inline]
 fn changed(f: &Fine) -> Option<usize> {
+        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Versions);
     let (c0, c1) = (((f.lo - MIRROR_BASE) >> CHUNK_SHIFT) as usize, ((f.hi - 1 - MIRROR_BASE) >> CHUNK_SHIFT) as usize);
     for (k, &g) in (c0..=c1).zip(f.gens.iter()) {
         let p = TABLE[k].load(Ordering::Acquire);
@@ -513,6 +519,7 @@ pub fn wrote_flip(a: u64) -> u32 {
 /// `ensure` runs (pages its caller's batch uploaded are current too, which only it knows).
 #[inline]
 pub fn quick_fine(lo: u64, hi: u64, want: u32) -> bool {
+        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Versions);
     let mut a = lo;
     while a < hi {
         let e = word_end(a, hi);
@@ -984,6 +991,7 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
             push(p, p + PAGE);
         } else {
             left += 1;
+            stamp(p, p + PAGE, STAMP_LEFT);
         }
         if traced(p, p + PAGE).is_some() {
             trace_event(p, &format!("run {r:#x} part {chunk}: {} (page generation {g})", if won { "claimed for this part's copy" } else { "left to an earlier part's copy" }));
@@ -1210,10 +1218,18 @@ pub fn wanted() -> bool {
 /// the graphics CP's takes with the host's bit. `DS_FE2_ARM_GPU=0`: never
 /// armed (the fallback; they are the pages the GPU writes through their
 /// imports); `=2`: protected but kept unarmed in front end 2's records
-/// (`arm_gpu_os`, diagnosis).
+/// (`arm_gpu_os`, diagnosis). On Linux they are never armed unless
+/// `DS_FE2_ARM_GPU=1`: armed there, textures flickered for the first ~30 s of
+/// a level (2026-11-26, watched; not seen in two watched runs without them,
+/// 2026-11-28). Cause open: a GPU write to such a page does not fault, so a
+/// page found clean can be served from a stale copy.
 fn arm_gpu() -> bool {
     static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| !matches!(std::env::var("DS_FE2_ARM_GPU").ok().as_deref(), Some("0") | Some("2")))
+    *W.get_or_init(|| match std::env::var("DS_FE2_ARM_GPU").ok().as_deref() {
+        Some("0") | Some("2") => false,
+        Some("1") => true,
+        _ => !cfg!(target_os = "linux"),
+    })
 }
 
 /// `DS_FE2_ARM_GPU=2` (diagnosis of the device losses): the pages
@@ -1311,6 +1327,7 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         wrote: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
         pgen: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
         level: (0..CHUNK_PAGES).map(|_| AtomicU8::new(0)).collect(),
+        stamps: (0..if audit_wanted() { CHUNK_PAGES } else { 0 }).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect(),
         uses: std::array::from_fn(|_| AtomicU8::new(0)),
         use_ep: std::array::from_fn(|_| AtomicU32::new(0)),
         seen: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1330,6 +1347,43 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
 }
 
 const CHUNK_BYTES: u64 = 1 << CHUNK_SHIFT;
+
+const STAMPS: usize = 6;
+const STAMP_VALID: usize = 0;
+const STAMP_INVAL: usize = 1;
+const STAMP_CLEAN: usize = 2;
+const STAMP_ARM: usize = 3;
+const STAMP_REC: usize = 4;
+const STAMP_LEFT: usize = 5;
+const STAMP_NAMES: [&str; STAMPS] = ["validated", "invalidated", "found clean", "armed", "upload recorded", "upload left to another"];
+
+/// Stamps event `k` on the pages of [a, b) (diagnosis: `DS_FE2_AUDIT`).
+#[inline]
+fn stamp(a: u64, b: u64, k: usize) {
+    if !audit_on() {
+        return;
+    }
+    let f = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
+    let mut x = a & !(PAGE - 1);
+    while x < b {
+        if let Some(c) = chunk(x, false) {
+            if let Some(s) = c.stamps.get(idx(x)) {
+                s[k].store(f, Ordering::Relaxed);
+            }
+        }
+        x += PAGE;
+    }
+}
+
+/// Stamps from outside (`exec`: an upload recorded into the mirror).
+pub fn stamp_upload(a: u64, b: u64) {
+    stamp(a, b, STAMP_REC);
+}
+
+fn audit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(audit_wanted)
+}
 
 /// Whether chunk `c` (at `a`) has a summary that meets `want`.
 #[inline]
@@ -1646,8 +1700,8 @@ pub fn slow_place_us() -> u64 {
 
 /// What this thread's checks did since `probe_take` (`DS_SLOW_PLACE`):
 /// `PROBE_NAMES`.
-pub const PROBE_N: usize = 16;
-pub const PROBE_NAMES: [&str; PROBE_N] = ["checks", "range-cache hits", "words scanned", "chunks by summary", "runs to check", "their pages", "hot runs uploaded", "their pages", "runs after another's take", "runs taken", "their pages", "scan us", "runs us", "arming us", "takes us", "uploads and clean marks us"];
+pub const PROBE_N: usize = 28;
+pub const PROBE_NAMES: [&str; PROBE_N] = ["checks", "range-cache hits", "words scanned", "chunks by summary", "runs to check", "their pages", "hot runs uploaded", "their pages", "runs after another's take", "runs taken", "their pages", "scan us", "runs us", "arming us", "takes us", "uploads and clean marks us", "span us", "backing us", "batch begin us", "import us", "check us", "arming ended us", "hot uploads us", "following others us", "check_run us", "widen us", "take_run us", "memory map lock us"];
 const P_CHECKS: usize = 0;
 const P_HITS: usize = 1;
 const P_WORDS: usize = 2;
@@ -1667,6 +1721,27 @@ const P_FIX_NS: usize = 15;
 
 thread_local! {
     static PROBE: std::cell::Cell<[u64; PROBE_N]> = const { std::cell::Cell::new([0; PROBE_N]) };
+}
+
+/// Placement phases timed in `exec` for `DS_SLOW_PLACE` (`PROBE_NAMES` 16..21).
+pub const P_SPAN_NS: usize = 16;
+pub const P_BACK_NS: usize = 17;
+pub const P_BEGIN_NS: usize = 18;
+pub const P_IMPORT_NS: usize = 19;
+pub const P_ENSURE_NS: usize = 20;
+const P_ENDED_NS: usize = 21;
+const P_HOTUP_NS: usize = 22;
+const P_FOLLOW_NS: usize = 23;
+const P_CHECKRUN_NS: usize = 24;
+const P_WIDEN_NS: usize = 25;
+const P_TAKERUN_NS: usize = 26;
+pub const P_MEMLOCK_NS: usize = 27;
+
+/// `probe_add` from outside (`exec`'s placement phases).
+pub fn probe_ns(k: usize, t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        probe_add(k, t.elapsed().as_nanos() as u64);
+    }
 }
 
 #[inline]
@@ -1705,6 +1780,7 @@ thread_local! {
 /// any take (what takes stamp their pages with).
 #[allow(clippy::too_many_arguments)]
 pub fn ensure(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &dyn Fn(u64) -> bool, mine_any: bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable) -> Result<(), &'static str> {
+        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Ensure);
     if !callers_on() {
         return ensure_inner(lo, hi, want, ep, gpu_writes, mine, mine_any, upload, armable);
     }
@@ -1997,10 +2073,20 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
         let rd = || if wl { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let w0 = rd();
         let frame = super::FRAMES.load(Ordering::Relaxed);
+        let pon = slow_place_us() != 0;
+        let pt = || pon.then(std::time::Instant::now);
+        let pdone = |k: usize, t: Option<std::time::Instant>| {
+            if let Some(t) = t {
+                probe_add(k, t.elapsed().as_nanos() as u64);
+            }
+        };
         for &(a, b) in bad.iter() {
             let wr = rd();
+            let pe = pt();
             note_arming_ended(a, b);
+            pdone(P_ENDED_NS, pe);
             // Every page written lately: uploaded as it is, without a take.
+            let ph = pt();
             if hot_run(a, b, frame) {
                 probe_add(P_HOT, 1);
                 probe_add(P_HOT_PAGES, (b - a) / PAGE);
@@ -2028,6 +2114,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     x = y;
                 }
                 caller_since(C_UPLOAD, tu);
+                pdone(P_HOTUP_NS, ph);
                 if wl {
                     work_part(0, rd().wrapping_sub(wr), (b - a) / PAGE);
                 }
@@ -2036,6 +2123,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             // Another thread's take around this run, for a requirement at
             // least ours, instead of one of our own (`follow_take`).
             let tf = tsc();
+            let pf = pt();
             if follow_take(a, b, want) {
                 probe_add(P_FOLLOW, 1);
                 let r = {
@@ -2043,6 +2131,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     followed(a, b, want, mine, upload)
                 };
                 caller_since(C_FOLLOW, tf);
+                pdone(P_FOLLOW_NS, pf);
                 match r {
                     Ok(true) => {
                         if wl {
@@ -2067,7 +2156,10 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             let reasons = (callers_on() && CALLER.with(|c| c.get()) == 0).then(|| take_reasons(a, b, want));
             probe_add(P_TAKES, 1);
             probe_add(P_TAKE_PAGES, (b - a) / PAGE);
-            if let Err(e) = check_run(a, b, ep, frame, !gpu_writes, mine, upload, armable, written, class) {
+            let pc = pt();
+            let checked = check_run(a, b, ep, frame, !gpu_writes, mine, upload, armable, written, class);
+            pdone(P_CHECKRUN_NS, pc);
+            if let Err(e) = checked {
                 STATS[S_SLOW_NS].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return Err(e);
             }
@@ -2108,10 +2200,14 @@ impl Drop for ProbeRuns {
 /// M lacks (not `mine`), and marks its valid pages clean in epoch `ep`.
 #[allow(clippy::too_many_arguments)]
 fn check_run(a: u64, b: u64, ep: u32, frame: u64, arm: bool, mine: &dyn Fn(u64) -> bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable, written: &mut Vec<u64>, class: &[AtomicU64; 4]) -> Result<(), &'static str> {
+    let pw = (slow_place_us() != 0).then(std::time::Instant::now);
     let (ta, tb) = widen(a, b);
+    probe_ns(P_WIDEN_NS, pw);
     // (Until its pages are stamped: `follow_take`.)
     let _taking = Taking::new(ta, tb, ep);
+    let pr = (slow_place_us() != 0).then(std::time::Instant::now);
     take_run(a, b, ta, tb, frame, arm, armable, written, class);
+    probe_ns(P_TAKERUN_NS, pr);
     let t = tsc();
     let tp = (slow_place_us() != 0).then(std::time::Instant::now);
     let r = fix_run(a, b, ep, mine, upload);
@@ -2155,11 +2251,21 @@ fn widen(a: u64, b: u64) -> (u64, u64) {
     // (`tune fe2_wide_pages`: the window in pages, whole words.)
     let w = super::tune::fe2_wide_pages().max(64).next_multiple_of(64) * PAGE;
     let (wa, wb) = (a - a % w, b.next_multiple_of(w));
-    let Some((s, e)) = crate::mem::readable_span(a).filter(|&(s, e)| s <= a && b <= e) else { return (a, b) };
+    // (Without waiting for a mapping change in progress: the run alone then.)
+    let Some((s, e)) = crate::mem::readable_span_nowait(a).filter(|&(s, e)| s <= a && b <= e) else { return (a, b) };
     let (lo, hi) = (wa.max(s.next_multiple_of(PAGE)), wb.min(e & !(PAGE - 1)));
     // (Past one word only pages a take saw before: a first look at a page
     // counts as a write, `set_clean`, and its next checks would upload it.)
     let seen_only = w > 64 * PAGE;
+    static WORD_SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WORD_SCAN.get_or_init(|| std::env::var("DS_FE2_WIDEN_WORDS").as_deref() == Ok("1")) {
+        return widen_words(a, b, lo, hi, |p| {
+            let Some(c) = chunk(p, false) else { return 0 };
+            let word = idx(p) / 64;
+            let gpu = c.gpu[word].load(Ordering::Relaxed);
+            if seen_only { gpu & c.seen[word].load(Ordering::Relaxed) } else { gpu }
+        });
+    }
     let gpu = |p: u64| chunk(p, false).is_some_and(|c| (c.gpu[idx(p) / 64].load(Ordering::Relaxed) & if seen_only { c.seen[idx(p) / 64].load(Ordering::Relaxed) } else { u64::MAX }) >> (idx(p) % 64) & 1 != 0);
     let (mut ta, mut tb) = (a, b);
     while ta > lo && gpu(ta - PAGE) {
@@ -2169,6 +2275,56 @@ fn widen(a: u64, b: u64) -> (u64, u64) {
         tb += PAGE;
     }
     (ta, tb)
+}
+
+/// Extend across contiguous eligible neighbours within the readable window.
+fn widen_words(mut a: u64, mut b: u64, lo: u64, hi: u64, eligible: impl Fn(u64) -> u64) -> (u64, u64) {
+    while a > lo {
+        let last = a - PAGE;
+        let bit = idx(last) % 64;
+        let pages = (eligible(last) << (63 - bit)).leading_ones() as u64;
+        let limit = ((a - lo) / PAGE).min(bit as u64 + 1);
+        a -= pages.min(limit) * PAGE;
+        if pages < limit {
+            break;
+        }
+    }
+    while b < hi {
+        let bit = idx(b) % 64;
+        let pages = (eligible(b) >> bit).trailing_ones() as u64;
+        let limit = ((hi - b) / PAGE).min(64 - bit as u64);
+        b += pages.min(limit) * PAGE;
+        if pages < limit {
+            break;
+        }
+    }
+    (a, b)
+}
+
+#[test]
+fn widen_words_matches_page_walk() {
+    // Exercise word and chunk crossings, clipped windows, and holes on either side.
+    let base = CHUNK_BYTES - 64 * PAGE;
+    for words in [[0; 3], [u64::MAX; 3], [u64::MAX, !1, !8], [!(1 << 63), !0x180, 0x55]] {
+        let word = |p| words[((p - base) / (64 * PAGE)) as usize];
+        let page = |p| word(p) & (1 << (idx(p) % 64)) != 0;
+        for (lo, hi) in [(0, 192), (3, 177), (64, 128), (60, 69)] {
+            let (lo, hi) = (base + lo * PAGE, base + hi * PAGE);
+            for a in (lo..hi).step_by(PAGE as usize) {
+                for len in 1..=WIDE_TAKE {
+                    let b = (a + len * PAGE).min(hi);
+                    let (mut left, mut right) = (a, b);
+                    while left > lo && page(left - PAGE) {
+                        left -= PAGE;
+                    }
+                    while right < hi && page(right) {
+                        right += PAGE;
+                    }
+                    assert_eq!(widen_words(a, b, lo, hi, word), (left, right));
+                }
+            }
+        }
+    }
 }
 
 /// `DS_FE2_TAKE_CENSUS=1` (diagnosis): the takes of the threads that take
@@ -2487,7 +2643,7 @@ fn hole_check(written: &[u64]) {
 /// pages, so what it reports was written since their last take).
 /// (runs, pages queried, pages reported written, failed queries, ns.)
 pub fn fe3_scan_dry() -> (u64, u64, u64, u64, u64) {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    use crate::platform::os::Win32::System::Memory::GetWriteWatch;
     let t = std::time::Instant::now();
     let (mut runs, mut queried, mut written, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 512];
@@ -2562,7 +2718,7 @@ pub fn fe3_scan_dry() -> (u64, u64, u64, u64, u64) {
 /// rings' spans of pages written within 2 flips summed, those pages, rings
 /// holding any, the spans by 64 MiB window summed].
 pub fn fe3_scan_dry2() -> [u64; 22] {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    use crate::platform::os::Win32::System::Memory::GetWriteWatch;
     let t = std::time::Instant::now();
     let frame = super::FRAMES.load(Ordering::Relaxed);
     let mut out = [0u64; 22];
@@ -3104,6 +3260,7 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
         if validate {
             c.valid[w].fetch_or(mask, Ordering::AcqRel);
         }
+        stamp(x, e, if validate { STAMP_VALID } else { STAMP_CLEAN });
         if whole {
             c.wclean[w].store(ep, Ordering::Release);
         }
@@ -3175,6 +3332,7 @@ pub fn host_write_end(base: u64, len: u64) {
     }
     hold_end(base, len);
     invalidate(base, len);
+    super::resident::back_ahead_for(base, len);
 }
 
 /// Guest [base, base+len) armed by none until `hold_end` (`HOST_WRITES`).
@@ -3548,7 +3706,7 @@ fn behind_thread() {
     BEHIND_ARMING.with(|f| f.set(true));
     // (Below the recording threads: its work is never on their path.)
     unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+        crate::platform::os::Win32::System::Threading::SetThreadPriority(crate::platform::os::Win32::System::Threading::GetCurrentThread(), crate::platform::os::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
     }
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -3649,7 +3807,7 @@ fn behind_note_armed(x: u64, y: u64) {
 /// bit and the host's), held pages apart: `armbehind off`.
 fn behind_disarm_all() -> u64 {
     let m = behind_map();
-    let _readers = crate::mem::GUEST_READERS.read_recursive();
+    let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
     // (No arming between a page's bit cleared and its protection gone: an
     // arming in between would leave the bit clear over a protected page, or
@@ -3954,7 +4112,7 @@ fn burst(k: usize, n: u32, total: u32, frame: u64, rip: u64) {
         // No mapping change meanwhile, no arming between our bits and the
         // host's (ours go first: a take seeing the host's gone and ours set
         // would count the arming as ended by a write).
-        let _readers = crate::mem::GUEST_READERS.read_recursive();
+        let _readers = crate::mem::guest_readers_recursive();
         let _arming = super::resident::arm_guard();
         let _lock = crate::hosted::arm_lock();
         let mut pend: Option<(u64, u64)> = None;
@@ -4047,7 +4205,7 @@ fn arm_part(x: u64, y: u64, frame: u64) {
     // No mapping change meanwhile (`resident::remap_guard`), and no other
     // arm or disarm between the checks and the arming (`hosted::arm_lock`:
     // a file read beginning now waits, then disarms what is armed).
-    let _readers = crate::mem::GUEST_READERS.read_recursive();
+    let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
     let _lock = crate::hosted::arm_lock();
     if host_writing(x, y) || !plain_rw(x, y - x) {
@@ -4160,6 +4318,7 @@ fn hold_part(x: u64, y: u64) {
             if let Some(c) = chunk(a, false) {
                 c.varmed[idx(a) / 64].fetch_and(!word_mask(a, e), Ordering::AcqRel);
                 c.armed[idx(a) / 64].fetch_or(word_mask(a, e), Ordering::AcqRel);
+                stamp(a, e, STAMP_ARM);
                 if let Some(t) = traced(a, e) {
                     trace_event(t, "armed (a run)");
                 }
@@ -4197,7 +4356,7 @@ fn held(x: u64, y: u64, frame: u64) -> bool {
 }
 
 fn plain_rw(a: u64, n: u64) -> bool {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READWRITE};
     let mut p = a;
     while p < a + n {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -4378,6 +4537,7 @@ pub fn invalidate(base: u64, len: u64) {
             x = ((x >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT;
         }
     }
+    stamp(lo, hi, STAMP_INVAL);
     if let Some(p) = traced(lo, hi) {
         trace_event(p, &format!("invalidated with {base:#x}+{len:#x}"));
     }
@@ -4445,7 +4605,10 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
                 Err(e) => crate::warn!("fe2: hold census off: {e}"),
             }
         }
-        let code = if wb_buckets() {
+        let split_census = wb_buckets() && std::env::var("DS_WB_BUCKETS_SPLIT").ok().as_deref() == Some("1");
+        let code = if split_census {
+            rdna::kernels::mirror_scatter_split_counting()
+        } else if wb_buckets() {
             rdna::kernels::mirror_scatter_counting()
         } else if wb_same_mode() == 1 {
             rdna::kernels::mirror_scatter_same_census()
@@ -4474,7 +4637,7 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
             c.device.destroy_shader_module(module, None);
             Ok(pipeline?[0])
         };
-        let pipeline = make(&code, if wb_buckets() { 27 } else if wb_same_mode() == 1 { 34 } else if c4_wanted() && HELD_MAP.get().is_some() { 44 } else if HELD_MAP.get().is_some() { 28 } else if std::env::var("DS_WB_OLD").ok().as_deref() == Some("1") { 20 } else { 42 })?;
+        let pipeline = make(&code, if split_census { 0xfe210001 } else if wb_buckets() { 27 } else if wb_same_mode() == 1 { 34 } else if c4_wanted() && HELD_MAP.get().is_some() { 44 } else if HELD_MAP.get().is_some() { 28 } else if std::env::var("DS_WB_OLD").ok().as_deref() == Some("1") { 20 } else { 42 })?;
         if wb_same_mode() == 2 && SAME_SKIP.get().is_none() {
             // (The tables first: zeroed, and the buffer of zeros.)
             let mut tables = Vec::new();
@@ -5166,7 +5329,7 @@ pub fn note_wb_reads(reads: &[(u64, u64)]) {
 /// class (the counts read back from both written-bit maps' aux regions,
 /// which are cleared; a write-back racing the read-back may be lost to it),
 /// the largest buckets nothing else touched by mapping.
-fn wb_buckets_line() -> String {
+pub fn wb_buckets_line() -> String {
     if !wb_buckets() {
         return String::new();
     }
@@ -5637,6 +5800,9 @@ pub fn init() {
                     crate::info!("fe2: front end 4's held pages on (`DS_C4=0` turns them off): GPU-written pages of the GPU page allocator's and heaps' records held in the mirror, released on a CPU access");
                 }
                 let _ = std::thread::Builder::new().name("fe2-faults".into()).spawn(watch);
+                if audit_wanted() {
+                    let _ = std::thread::Builder::new().name("fe2-audit".into()).spawn(audit_thread);
+                }
                 if arm_behind_wanted() {
                     let _ = std::thread::Builder::new().name("fe2-armer".into()).spawn(behind_thread);
                 }
@@ -5663,7 +5829,7 @@ pub fn init() {
 /// page made read-write again and checked (FRONTEND4.md C4: a held page is
 /// no-access while GPU work may still reach it).
 fn protection_test() -> String {
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
     let c = ctx();
     let mut out = Vec::new();
     // (Also: a page made no-access before its import.)
@@ -5736,7 +5902,7 @@ fn protection_test() -> String {
 /// the others keep what the CPU wrote, and the marks and the touched bit
 /// must be cleared.
 fn self_test() -> Result<String, String> {
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     let c = ctx();
     let marks = super::resident::marks().ok_or("no written-bit map")?;
     let table = super::pagetable::buffer().ok_or("no page table")?;
@@ -5827,7 +5993,7 @@ fn self_test() -> Result<String, String> {
 /// from the mirror into the import and the import filled (each between the
 /// same barriers). Its pages and marks are cleared again after.
 fn scatter_bench() -> Result<String, String> {
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     let want: u64 = std::env::var("DS_FE2_SCATTER_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let bench_pages: u64 = if want <= 1 { 64 } else { want.clamp(64, 16384).next_multiple_of(32) };
     const BENCH_REPS: usize = 15;
@@ -6017,6 +6183,14 @@ fn scatter_bench() -> Result<String, String> {
 }
 
 /// One status line ("" when off).
+/// Scheduled upload bytes and completed write-back bytes (different pipeline stages).
+/// Read atomics only: unlike status(), safe to sample without GPU counter readbacks.
+#[cfg(target_os = "linux")]
+pub fn traffic_counters() -> [u64; 3] {
+    [STATS[S_UPLOAD_PAGES].load(Ordering::Relaxed) * PAGE,
+     WB64[1].load(Ordering::Relaxed) * 4, STATS[S_UPLOADS].load(Ordering::Relaxed)]
+}
+
 pub fn status() -> String {
     if !on() {
         return String::new();
@@ -6320,7 +6494,15 @@ pub fn c4_on() -> bool {
 /// before it turns on, and the first callers may come before that).
 fn c4_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_C4").ok().as_deref() != Some("0") && !wb_buckets() && wb_same_mode() != 2 && std::env::var("DS_FE2_HOLD").ok().as_deref() != Some("1")) && (crate::hosted::on() || SPECS_AS_HOSTED.load(Ordering::Acquire))
+    *ON.get_or_init(|| std::env::var("DS_C4").ok().as_deref() != Some("0") && !wb_buckets() && wb_same_mode() != 2 && std::env::var("DS_FE2_HOLD").ok().as_deref() != Some("1")) && (hosted_c4() || SPECS_AS_HOSTED.load(Ordering::Acquire))
+}
+
+/// The host serves C4's held pages: Windows' debugger host. Linux's in-process arming
+/// (on by default) serves no held pages, so C4 stays off there: its translations
+/// (`Spec::marks_held`) stay the ones the pipeline store holds (turned on with arming, every
+/// affected pipeline was made anew in play, 3,412 of them in a 2.5-minute session).
+fn hosted_c4() -> bool {
+    cfg!(windows) && crate::hosted::on()
 }
 
 /// This process only makes translations for the game's sessions (`--precompile-all`, the
@@ -7151,7 +7333,7 @@ fn c4_hold_runs(runs: &[(u64, u64)]) {
 
 fn c4_hold_parts(runs: &[(u64, u64)], c5_pages: &mut Vec<u64>) {
     for part in runs.chunks(crate::hosted::HOLD_RUNS) {
-        let _readers = crate::mem::GUEST_READERS.read_recursive();
+        let _readers = crate::mem::guest_readers_recursive();
         let _arming = super::resident::arm_guard();
         let _lock = crate::hosted::arm_lock();
         if C4_OFF.load(Ordering::Acquire) {
@@ -7294,7 +7476,7 @@ fn c4_release_thread() {
 /// (`mem::GUEST_READERS`, `resident::arm_guard`): a page committed again
 /// would take the old words.
 fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
-    let _readers = crate::mem::GUEST_READERS.read_recursive();
+    let _readers = crate::mem::guest_readers_recursive();
     let _arming = super::resident::arm_guard();
     let c = ctx();
     let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -7415,7 +7597,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         }
     };
     let lock = crate::hosted::arm_lock();
-    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
     let mut old = 0u32;
     // The pages with a window: their guest copy is current; read-write now.
     for (i, &p) in pages.iter().enumerate() {
@@ -7427,7 +7609,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     }
     // The others through host memory, every other thread suspended.
     if let Some((sbuf, smem, sptr)) = staged {
-        let mut handles: Vec<windows_sys::Win32::Foundation::HANDLE> = Vec::with_capacity(4096);
+        let mut handles: Vec<crate::platform::os::Win32::Foundation::HANDLE> = Vec::with_capacity(4096);
         let mut tids: Vec<u32> = Vec::with_capacity(4096);
         let t1 = std::time::Instant::now();
         suspend_others(&mut handles, &mut tids);
@@ -7446,7 +7628,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         C4X[X_SUSPEND_US].fetch_add(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
         C4X[X_CPU_PAGES].fetch_add(cpu.len() as u64, Ordering::Relaxed);
         for h in handles {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+            unsafe { crate::platform::os::Win32::Foundation::CloseHandle(h) };
         }
         unsafe {
             c.device.destroy_buffer(sbuf, None);
@@ -7784,7 +7966,7 @@ fn late_worker() {
         };
         let Some(f) = f else { continue };
         if !super::exec::DEVICE_LOST.load(Ordering::Relaxed) {
-            let _readers = crate::mem::GUEST_READERS.read_recursive();
+            let _readers = crate::mem::guest_readers_recursive();
             let _arming = super::resident::arm_guard();
             let lock = crate::hosted::arm_lock();
             store_pages(&f, lock);
@@ -7794,7 +7976,7 @@ fn late_worker() {
 
 /// `store_fallback`'s stores, its locks held (`lock`, the host's arm lock, released here).
 fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>) {
-    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
+    use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
     let (mut n_pg, mut n_dw, mut left, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let hosted = crate::hosted::on();
     for (k, &(p, since)) in f.pages.iter().enumerate() {
@@ -7851,13 +8033,13 @@ fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>
 /// Suspends every other thread of the process (handles and thread IDs into
 /// the caller's vectors, whose capacity must suffice: nothing allocates
 /// once a thread is suspended), snapshots taken until none is new.
-fn suspend_others(handles: &mut Vec<windows_sys::Win32::Foundation::HANDLE>, tids: &mut Vec<u32>) {
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+fn suspend_others(handles: &mut Vec<crate::platform::os::Win32::Foundation::HANDLE>, tids: &mut Vec<u32>) {
+    use crate::platform::os::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use crate::platform::os::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
     let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
     for _ in 0..4 {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        if snap == crate::platform::os::Win32::Foundation::INVALID_HANDLE_VALUE {
             return;
         }
         let mut new = 0;
@@ -7873,31 +8055,31 @@ fn suspend_others(handles: &mut Vec<windows_sys::Win32::Foundation::HANDLE>, tid
                         tids.push(te.th32ThreadID);
                         new += 1;
                     } else {
-                        unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+                        unsafe { crate::platform::os::Win32::Foundation::CloseHandle(h) };
                     }
                 }
             }
             ok = unsafe { Thread32Next(snap, &mut te) } != 0;
         }
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(snap) };
+        unsafe { crate::platform::os::Win32::Foundation::CloseHandle(snap) };
         if new == 0 {
             break;
         }
     }
     // (A suspension takes effect asynchronously: a context read waits for it.)
     #[repr(C, align(16))]
-    struct Ctx16(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+    struct Ctx16(crate::platform::os::Win32::System::Diagnostics::Debug::CONTEXT);
     for &h in handles.iter() {
         let mut ctx: Ctx16 = unsafe { std::mem::zeroed() };
         // (CONTEXT_CONTROL for AMD64.)
         ctx.0.ContextFlags = 0x0010_0001;
-        unsafe { windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(h, &mut ctx.0) };
+        unsafe { crate::platform::os::Win32::System::Diagnostics::Debug::GetThreadContext(h, &mut ctx.0) };
     }
 }
 
-fn resume_others(handles: &[windows_sys::Win32::Foundation::HANDLE]) {
+fn resume_others(handles: &[crate::platform::os::Win32::Foundation::HANDLE]) {
     for &h in handles {
-        unsafe { windows_sys::Win32::System::Threading::ResumeThread(h) };
+        unsafe { crate::platform::os::Win32::System::Threading::ResumeThread(h) };
     }
 }
 
@@ -8038,4 +8220,152 @@ fn c4_line() -> String {
     }
     let top: Vec<String> = rips.iter().take(8).map(|&((rip, w), n)| format!("{n} {} at {}", if w { "writes" } else { "reads" }, describe_code(rip))).collect();
     line + &format!("    front end 4's held pages: releases by code: {} ({} places)\n", top.join(", "), rips.len())
+}
+
+/// `DS_FE2_AUDIT=1` (diagnosis): a thread compares the pages front end 2
+/// trusts without a check (valid, armed by us with the host's bit still set,
+/// not GPU-written) against guest memory, a sample each round. Such a
+/// page's mirror copy must equal guest memory: a write to it ends its arming
+/// (a fault) before it lands. A difference seen twice, a second apart, with
+/// the page's state unchanged meanwhile, is a write the protection missed
+/// (the black geometry after deaths and returns with arming on, 2026-11-30):
+/// logged with its mapping and the other direct mappings of its physical
+/// pages. `DS_FE2_AUDIT_PAGES` sets the pages compared a round (default 512).
+fn audit_wanted() -> bool {
+    std::env::var("DS_FE2_AUDIT").ok().as_deref() == Some("1")
+}
+
+static AUDIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The audit's counters: [pages compared, differences seen once, confirmed
+/// holes, rounds].
+pub fn audit_counts() -> [u64; 4] {
+    std::array::from_fn(|i| AUDIT[i].load(Ordering::Relaxed))
+}
+
+/// A page front end 2 trusts unchecked, and its state's generations (any
+/// change between two looks voids the comparison).
+fn audit_trusted(p: u64) -> Option<(u32, u32)> {
+    let c = chunk(p, false)?;
+    let (w, b) = (idx(p) / 64, 1u64 << (idx(p) % 64));
+    let ok = c.valid[w].load(Ordering::Acquire) & b != 0
+        && c.armed[w].load(Ordering::Acquire) & b != 0
+        && c.gpu[w].load(Ordering::Acquire) & b == 0
+        && crate::hosted::armed_word(p & !(64 * PAGE - 1)) & b != 0;
+    ok.then(|| (c.wgen[w].load(Ordering::Acquire), c.pgen[idx(p)].load(Ordering::Acquire)))
+}
+
+fn audit_thread() {
+    let per_round: usize = std::env::var("DS_FE2_AUDIT_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+    crate::info!("fe2 audit: on ({per_round} trusted pages compared with guest memory a round, one readback each)");
+    let mut cursor = MIRROR_BASE;
+    let mut suspects: Vec<(u64, u32, u32, u64)> = Vec::new();
+    let mut last_note = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        AUDIT[3].fetch_add(1, Ordering::Relaxed);
+        // Suspects from the last round first, then a sample of trusted
+        // pages, round-robin over the mirror's chunks.
+        let mut batch: Vec<(u64, u32, u32, u64, bool)> = std::mem::take(&mut suspects).into_iter().map(|(p, g, pg, f)| (p, g, pg, f, true)).collect();
+        let mut scanned_chunks = 0;
+        while batch.len() < per_round && scanned_chunks < CHUNKS {
+            let next_chunk = (cursor & !(CHUNK_BYTES - 1)) + CHUNK_BYTES;
+            if chunk(cursor, false).is_none() {
+                cursor = if next_chunk >= MIRROR_END { MIRROR_BASE } else { next_chunk };
+                scanned_chunks += 1;
+                continue;
+            }
+            let mut p = cursor;
+            while p < next_chunk && batch.len() < per_round {
+                if let Some((g, pg)) = audit_trusted(p) {
+                    batch.push((p, g, pg, super::FRAMES.load(Ordering::Relaxed), false));
+                }
+                p += PAGE;
+            }
+            if p >= next_chunk {
+                cursor = if next_chunk >= MIRROR_END { MIRROR_BASE } else { next_chunk };
+                scanned_chunks += 1;
+            } else {
+                cursor = p;
+            }
+        }
+        // Guest copies first, then the mirror's in one readback, then the
+        // states again: a page whose state changed meanwhile is left out.
+        batch.retain(|b| super::cp::guest_readable(b.0, PAGE));
+        let mut guest = vec![0u8; batch.len() * PAGE as usize];
+        for (i, b) in batch.iter().enumerate() {
+            unsafe { std::ptr::copy_nonoverlapping(b.0 as *const u8, guest.as_mut_ptr().add(i * PAGE as usize), PAGE as usize) };
+        }
+        let pages: Vec<u64> = batch.iter().map(|b| b.0).collect();
+        let Ok(mirror) = super::resident::readback_pages(&pages) else { continue };
+        for (i, &(p, g, pg, flip, again)) in batch.iter().enumerate() {
+            let r = i * PAGE as usize..(i + 1) * PAGE as usize;
+            let Some(off) = guest[r.clone()].iter().zip(&mirror[r]).position(|(a, b)| a != b) else {
+                if !again {
+                    AUDIT[0].fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            };
+            if audit_trusted(p) != Some((g, pg)) {
+                continue;
+            }
+            if again {
+                let n = AUDIT[2].fetch_add(1, Ordering::Relaxed);
+                if n < 40 {
+                    let r = i * PAGE as usize..(i + 1) * PAGE as usize;
+                    let at = off & !15;
+                    let hex = |b: &[u8]| b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ");
+                    let words = format!("at +{at:#x} guest {} mirror {}; bytes differing in the page {}", hex(&guest[r.start + at..r.start + at + 16]), hex(&mirror[r.start + at..r.start + at + 16]), guest[r.clone()].iter().zip(&mirror[r]).filter(|(a, b)| a != b).count());
+                    audit_report(p, off, flip, &words);
+                }
+            } else {
+                AUDIT[0].fetch_add(1, Ordering::Relaxed);
+                AUDIT[1].fetch_add(1, Ordering::Relaxed);
+                suspects.push((p, g, pg, flip));
+            }
+        }
+        if last_note.elapsed() >= std::time::Duration::from_secs(60) {
+            last_note = std::time::Instant::now();
+            let a = audit_counts();
+            crate::info!("fe2 audit: {} trusted pages compared, {} differed once, {} confirmed holes, {} rounds (flip {})", a[0], a[1], a[2], a[3], super::FRAMES.load(Ordering::Relaxed));
+        }
+    }
+}
+
+fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
+    let (map, others) = match crate::mem::MEM.try_lock() {
+        Some(m) => {
+            let v = m.find(p);
+            let map = v.map_or_else(|| "none".into(), |v| format!("{:#x}+{:#x} {:?} prot {:#x} phys {:#x} '{}' born flip {}", v.start, v.size, v.kind, v.prot, v.phys, v.name, v.born));
+            // Other direct mappings of the same physical page.
+            let others: Vec<String> = match v.filter(|v| matches!(v.kind, crate::mem::VmaKind::Direct)) {
+                Some(v) => {
+                    let ph = v.phys + (p - v.start);
+                    m.vmas
+                        .values()
+                        .filter(|o| matches!(o.kind, crate::mem::VmaKind::Direct) && o.start != v.start && o.phys <= ph && ph < o.phys + o.size)
+                        .map(|o| format!("{:#x} (in {:#x}+{:#x} '{}' born flip {})", o.start + (ph - o.phys), o.start, o.size, o.name, o.born))
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            (map, others)
+        }
+        None => ("busy".into(), Vec::new()),
+    };
+    let c = chunk(p, false);
+    let wrote = c.map_or(0, |c| c.wrote[idx(p)].load(Ordering::Relaxed));
+    let stamps = c.and_then(|c| c.stamps.get(idx(p))).map_or_else(String::new, |s| {
+        STAMP_NAMES.iter().enumerate().map(|(k, n)| format!("{n} {}", s[k].load(Ordering::Relaxed) as i64 - 1)).collect::<Vec<_>>().join(", ")
+    });
+    crate::warn!(
+        "fe2 audit: page {p:#x} trusted (armed, valid) but guest memory differs from the mirror at +{off:#x} (first seen flip {flip}, now {}; last CPU write found at flip {}); {words}; last flips: {stamps}; mapping {map}; other direct mappings of its physical page: [{}]; {}; file reads into it, newest first: [{}]; imports: {}",
+        super::FRAMES.load(Ordering::Relaxed),
+        wrote.saturating_sub(1),
+        others.join("; "),
+        page_state(p, 0),
+        crate::platform::file_hooks::read_history(p).join(" | "),
+        super::exec::import_diag(p)
+    );
+    crate::warn!("fe2 audit: page {p:#x} through its imports: {}", super::exec::import_contents(p));
 }

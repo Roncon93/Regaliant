@@ -94,7 +94,7 @@ fn set_options() {
         mi_option_set(15, 100);
         mi_option_set(40, 1);
     }
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    use crate::platform::os::Win32::System::Environment::GetEnvironmentVariableW;
     let name: [u16; 13] = [68, 83, 95, 72, 69, 65, 80, 95, 79, 80, 84, 83, 0];
     let mut buf = [0u16; 128];
     let len = unsafe { GetEnvironmentVariableW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;

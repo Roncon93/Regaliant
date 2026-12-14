@@ -30,6 +30,28 @@ pub const MAX_KEY: usize = 32;
 /// VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR.
 pub const CAPTURE_DATA: u64 = 0x8000_0000;
 
+/// Keep the flags2 node on both capture and replay. Only CAPTURE_DATA may differ;
+/// dropping the entire node changes the pNext chain recorded by the driver.
+pub fn creation_flags(flags: vk::PipelineCreateFlags, capture: bool) -> vk::PipelineCreateFlags2CreateInfoKHR<'static> {
+    vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(flags.as_raw() as u64 | if capture { CAPTURE_DATA } else { 0 }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capture_and_replay_flags_differ_only_by_capture_bit() {
+        for flags in [vk::PipelineCreateFlags::empty(), vk::PipelineCreateFlags::DISPATCH_BASE] {
+            let a = creation_flags(flags, true);
+            let b = creation_flags(flags, false);
+            assert_eq!(a.s_type, b.s_type);
+            assert_eq!(a.flags.as_raw() ^ b.flags.as_raw(), CAPTURE_DATA);
+            assert_eq!(b.flags.as_raw(), flags.as_raw() as u64);
+            assert!(!b.flags.intersects(vk::PipelineCreateFlags2KHR::FAIL_ON_PIPELINE_COMPILE_REQUIRED));
+        }
+    }
+}
+
 /// VkPipelineBinaryKHR (a non-dispatchable handle).
 pub type Binary = u64;
 
@@ -144,7 +166,7 @@ type ReleaseFn = unsafe extern "system" fn(vk::Device, *const ReleaseInfo, *cons
 
 /// The extension's commands on the device, and the store's compatibility
 /// key (binaries stored under another one are not used): the device's
-/// pipeline cache UUID, driver version, vendor and device ids.
+/// pipeline cache UUID, driver version, vendor/device ids and enabled device contract.
 pub struct Fns {
     device: vk::Device,
     create: CreateFn,
@@ -154,14 +176,21 @@ pub struct Fns {
     pub global: Vec<u8>,
     /// Binaries every pipeline shares (the driver's 2 MB dictionary), made
     /// once a session from their stored data, by key.
-    shared: parking_lot::Mutex<Vec<(Vec<u8>, Binary)>>,
+    /// Shared binaries made this session: key, content hash (None: a legacy record), handle.
+    shared: parking_lot::Mutex<Vec<(Vec<u8>, Option<u64>, Binary)>>,
 }
 
-/// A pipeline's binary as stored: its own key and data, or the key of a
-/// shared one (`Fns::share`).
+/// A pipeline's binary as stored: its own key and data, or a shared one
+/// (`Fns::share`) by its key and the hash of its data. NVIDIA's shared binary
+/// (its compression dictionary, key `<uuid>_NVDICT_ffffffff`) has one key but
+/// other data in every session, and a pipeline's own parts decode only against
+/// the dictionary they were captured with (2026-11-29: 1,736 of 2,512 stored
+/// pipelines refused in every later session while the store kept the first
+/// session's dictionary under the key alone). None: a record from before,
+/// naming the key only.
 pub enum Part {
     Own(Vec<u8>, Vec<u8>),
-    Shared(Vec<u8>),
+    Shared(Vec<u8>, Option<u64>),
 }
 
 /// Whether the device has the extension and its feature, by the structures
@@ -196,7 +225,7 @@ pub unsafe fn supported(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> b
 
 impl Fns {
     /// The commands (None: not all found) and the global key.
-    pub unsafe fn load(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: vk::Device) -> Option<Fns> {
+    pub unsafe fn load(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: vk::Device, compatibility: &[u8]) -> Option<Fns> {
         let get = |n: &CStr| unsafe { instance.get_device_proc_addr(device, n.as_ptr()) };
         let create = get(c"vkCreatePipelineBinariesKHR")?;
         let destroy = get(c"vkDestroyPipelineBinaryKHR")?;
@@ -210,25 +239,28 @@ impl Fns {
         for v in [props.driver_version, props.vendor_id, props.device_id] {
             global.extend_from_slice(&v.to_le_bytes());
         }
+        let contract = compatibility.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        global.extend_from_slice(&contract.to_le_bytes());
         Some(Fns { device, create, destroy, data, release, global, shared: parking_lot::Mutex::new(Vec::new()) })
     }
 
-    /// Whether the shared binary of `key` is made this session.
-    pub fn has_shared(&self, key: &[u8]) -> bool {
-        self.shared.lock().iter().any(|e| e.0 == key)
+    /// Whether the shared binary of `key` with data of `hash` is made this session.
+    pub fn has_shared(&self, key: &[u8], hash: Option<u64>) -> bool {
+        self.shared.lock().iter().any(|e| e.0 == key && e.1 == hash)
     }
 
-    /// Makes the shared binary of `key` from its data (once a session).
-    pub fn share(&self, key: &[u8], data: &[u8]) -> Result<(), vk::Result> {
-        if self.has_shared(key) {
+    /// Makes the shared binary of `key` from its data (once a session for each
+    /// content: records captured in other sessions name other data under the key).
+    pub fn share(&self, key: &[u8], hash: Option<u64>, data: &[u8]) -> Result<(), vk::Result> {
+        if self.has_shared(key, hash) {
             return Ok(());
         }
         let h = self.make(&[(key, data)])?;
         let mut g = self.shared.lock();
-        if g.iter().any(|e| e.0 == key) {
+        if g.iter().any(|e| e.0 == key && e.1 == hash) {
             self.destroy(&h);
         } else {
-            g.push((key.to_vec(), h[0]));
+            g.push((key.to_vec(), hash, h[0]));
         }
         Ok(())
     }
@@ -313,7 +345,7 @@ impl Fns {
             .iter()
             .filter_map(|p| match p {
                 Part::Own(k, d) => Some((k.as_slice(), d.as_slice())),
-                Part::Shared(_) => None,
+                Part::Shared(..) => None,
             })
             .collect();
         let made = if own.is_empty() { Vec::new() } else { self.make(&own)? };
@@ -323,8 +355,8 @@ impl Fns {
         for p in parts {
             match p {
                 Part::Own(..) => all.push(*it.next().unwrap_or(&0)),
-                Part::Shared(k) => match shared.iter().find(|e| &e.0 == k) {
-                    Some(e) => all.push(e.1),
+                Part::Shared(k, hash) => match shared.iter().find(|e| &e.0 == k && e.1 == *hash) {
+                    Some(e) => all.push(e.2),
                     None => {
                         drop(shared);
                         self.destroy(&made);

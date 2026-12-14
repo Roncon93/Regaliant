@@ -34,6 +34,16 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// Whole synchronization-free graphics runs on workers, including their first chunk.
+/// Experimental and incorrect: reviewer saw flicker, green geometry and black pops.
+/// Keep off; whole-run resource/state handoff needs investigation before another A/B.
+pub fn whole_run() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAR_WHOLE_RUN").ok().as_deref() == Some("1"))
+}
+pub static WHOLE_RUNS: AtomicU64 = AtomicU64::new(0);
+pub static WHOLE_COMMANDS: AtomicU64 = AtomicU64::new(0);
+
 /// Chunk workers wanted (`tune par`; 0: runs are recorded by the command
 /// processor alone). By default half the logical CPUs, 2 to 8: on 24 logical
 /// CPUs 6, 7 and 8 workers recorded +2.0%, +2.2% and +2.4% against 5
@@ -41,10 +51,11 @@ use std::sync::Arc;
 /// workers +6% against 2 and 8 none more (2026-10-21, with the title's idle
 /// job workers asleep: a third was for CPUs shared with their polling).
 pub fn workers() -> usize {
+    if super::nan_probe::early_on() { return 0; }
     match super::tune::par() {
         1000 => {
             static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *AUTO.get_or_init(|| std::thread::available_parallelism().map_or(5, |n| (n.get() / 2).clamp(2, 8)))
+            *AUTO.get_or_init(|| super::prio::logical_cpus().map_or(5, |n| (n / 2).clamp(2, 8)))
         }
         v => (v as usize).min(16),
     }
@@ -502,7 +513,7 @@ impl Pool {
     /// Wakes the idle workers to the runs given them (`Worker::give`).
     pub fn wake(&self) {
         self.wake.fetch_add(1, Ordering::AcqRel);
-        unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(Arc::as_ptr(&self.wake) as *const core::ffi::c_void) };
+        unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(Arc::as_ptr(&self.wake) as *const core::ffi::c_void) };
     }
 
     /// Worker `i` of the command processor `name` (started on first use);
@@ -534,7 +545,11 @@ impl Pool {
                     } else if let Some(id) = qname.strip_prefix("gpu-acb").and_then(|h| u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {
                         super::prio::set_compute_worker(id);
                     }
-                    run_worker(&w2, &tname, compute);
+                    #[cfg(target_os = "linux")]
+                    if let Some(watch) = crate::platform::hang::slow_chunk::register(&tname) {
+                        return run_worker(&w2, &tname, compute, |run, chunk| watch.enter(run, chunk));
+                    }
+                    run_worker(&w2, &tname, compute, |_, _| ());
                 }),
             );
             if let Err(e) = r {
@@ -565,7 +580,7 @@ impl Pool {
     }
 }
 
-fn run_worker(w: &Worker, name: &str, compute: bool) {
+fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usize) -> G) {
     let k = compute as usize;
     let census = super::threadcpu::idle_census();
     loop {
@@ -586,11 +601,11 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
                 IDLE[k][1].fetch_add(1, Ordering::Relaxed);
             }
             unsafe {
-                windows_sys::Win32::System::Threading::WaitOnAddress(
+                crate::platform::os::Win32::System::Threading::WaitOnAddress(
                     Arc::as_ptr(&w.wake) as *const core::ffi::c_void,
                     &seen as *const u64 as *const core::ffi::c_void,
                     8,
-                    windows_sys::Win32::System::Threading::INFINITE,
+                    crate::platform::os::Win32::System::Threading::INFINITE,
                 )
             };
             IDLE[k][0].fetch_add(1, Ordering::Relaxed);
@@ -601,7 +616,7 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
         // recording or committing its chunks, not for those given it that
         // are still busy with earlier runs.)
         run.active.fetch_add(1, Ordering::SeqCst);
-        take_chunks(w, &run, name, k, census);
+        take_chunks(w, &run, name, k, census, &enter);
         run.leave();
         if census {
             IDLE[k][2].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
@@ -611,7 +626,7 @@ fn run_worker(w: &Worker, name: &str, compute: bool) {
 
 /// Records, submits and posts chunks of `run` until none is left or the run
 /// is cancelled.
-fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
+fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, enter: &impl Fn(u64, usize) -> G) {
     let mut first = true;
     let lap = |k: usize, t: &mut std::time::Instant| {
         let now = std::time::Instant::now();
@@ -624,6 +639,7 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         }
         let i = run.next.fetch_add(1, Ordering::AcqRel);
         let Some((state, from, to)) = run.chunks.get(i) else { return };
+        let recording = enter(run.id, i);
         let Some(state) = state.lock().take() else { return };
         let (from, to) = (*from, *to);
         let mut t = std::time::Instant::now();
@@ -653,10 +669,12 @@ fn take_chunks(w: &Worker, run: &Run, name: &str, k: usize, census: bool) {
         if run.held {
             let held = cp.held_chunk_end();
             lap(3, &mut t);
+            drop(recording);
             post_held(run, i, cp, stopped, failed, state, held, w.idx);
             continue;
         }
         lap(3, &mut t);
+        drop(recording);
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tl = super::timeline::mark();
@@ -863,7 +881,9 @@ pub fn status() -> String {
     } else {
         String::new()
     };
-    past + &format!(
+    let whole = format!("    whole-run recording: enabled {}, runs {}, commands {} (first chunk handed to workers; ordered primary batches)\n",
+        whole_run(), WHOLE_RUNS.load(Ordering::Relaxed), WHOLE_COMMANDS.load(Ordering::Relaxed));
+    past + &whole + &format!(
         "    parallel runs: {runs} runs ({} split at equal recording cost), {} chunks to workers ({} commands; {} per recorder), {} stopped early ({}), {} cancelled; main waited {} ms for workers (its chunk {:.2}x a worker's), workers {} ms for their turns ({} batch slots added), per chunk: start latency {:.0} us (first chunks), setup {:.1} us, recording {:.0} us ({:.0} commands), closing {:.0} us, submitting and posting {:.1} us; runs seen by length (runs/commands) {}; by end {}; runs under 32 commands by end {}; compute queues' runs by length {}; by end {}{}\n",
         super::cp::PAR_COSTED.load(Ordering::Relaxed),
         CHUNKS.load(Ordering::Relaxed),

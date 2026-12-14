@@ -3,6 +3,7 @@
 //! signer is its vendor (`signer`). `DS_UPSCALER_UNSIGNED=1` skips the check, for development
 //! copies only.
 
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::HMODULE;
@@ -21,14 +22,30 @@ pub struct Lib {
 unsafe impl Send for Lib {}
 unsafe impl Sync for Lib {}
 
+#[cfg(windows)]
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
+#[cfg(not(windows))]
+fn wide(p: &Path) -> Vec<u16> {
+    p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// (Linux: the vendors' libraries here are Windows DLLs; none is loaded.)
+#[cfg(not(windows))]
+const NOT_ON_LINUX: &str = "the upscalers' vendor libraries are Windows DLLs: not loaded on Linux";
 
 impl Lib {
     /// `path` loaded if its signer's name holds one of `vendors` (each a part of the name, as
     /// "NVIDIA Corporation" holds "NVIDIA").
     pub fn load(path: &Path, vendors: &[&str]) -> Result<Lib, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = vendors;
+            return Err(format!("{}: {NOT_ON_LINUX}", path.display()));
+        }
+        #[cfg(windows)]
+        {
         if !path.is_file() {
             return Err(format!("{} is not there", path.display()));
         }
@@ -51,6 +68,7 @@ impl Lib {
             return Err(format!("{} could not be loaded (Windows error {e})", path.display()));
         }
         Ok(Lib { h, path: path.to_path_buf(), signer })
+        }
     }
 
     /// The library's import of `name` from `dll` (the slot in its import address table) pointed
@@ -60,13 +78,28 @@ impl Lib {
     /// `with` is a function with the import's signature; the slot is changed by one aligned store
     /// (a call through it meanwhile takes the old address or the new).
     pub unsafe fn patch_import(&self, dll: &str, name: &str, with: usize) -> Result<usize, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (dll, name, with);
+            Err(NOT_ON_LINUX.to_string())
+        }
+        #[cfg(windows)]
+        {
         // SAFETY: the caller's promise; the module is loaded for the run.
         unsafe { patch_module_import(self.h, &self.path, dll, name, with) }
+    }
     }
 
     /// The function `name` as the function pointer type `F` (the caller's declaration must be
     /// the library's).
     pub fn sym<F: Copy>(&self, name: &str) -> Result<F, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            Err(NOT_ON_LINUX.to_string())
+        }
+        #[cfg(windows)]
+        {
         assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<usize>());
         let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
         // SAFETY: a NUL-terminated name in a loaded module.
@@ -76,6 +109,7 @@ impl Lib {
             Some(f) => Ok(unsafe { std::mem::transmute_copy::<_, F>(&f) }),
             None => Err(format!("{} has no {name}", self.path.display())),
         }
+    }
     }
 }
 
@@ -87,6 +121,13 @@ impl Lib {
 /// signature; the slot is changed by one aligned store (a call through it meanwhile takes the old
 /// address or the new).
 pub unsafe fn patch_module_import(h: HMODULE, path: &Path, dll: &str, name: &str, with: usize) -> Result<usize, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (h, path, dll, name, with);
+            Err(NOT_ON_LINUX.to_string())
+        }
+        #[cfg(windows)]
+        {
     use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
     let base = h as *const u8;
     // SAFETY: reads inside the loaded image's headers and import tables, whose offsets the
@@ -136,12 +177,20 @@ pub unsafe fn patch_module_import(h: HMODULE, path: &Path, dll: &str, name: &str
     }
     Err(format!("{} imports nothing from {dll}", path.display()))
 }
+    }
 
 /// The module `name` loaded in this process from `dir` (a library a vendor's library loaded from
 /// the upscalers folder): its handle, or why not.
 pub fn module_in(dir: &Path, name: &str) -> Result<HMODULE, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (dir, name);
+            Err(NOT_ON_LINUX.to_string())
+        }
+        #[cfg(windows)]
+        {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-    let w: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().chain(std::iter::once(0)).collect();
+    let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: a NUL-terminated wide name; the handle is not freed by this call.
     let h = unsafe { GetModuleHandleW(w.as_ptr()) };
     if h.is_null() {
@@ -158,10 +207,18 @@ pub fn module_in(dir: &Path, name: &str) -> Result<HMODULE, String> {
     }
     Ok(h)
 }
+    }
 
 /// The name of the signer of `path`'s Authenticode signature, once WinVerifyTrust finds the
 /// signature valid and its chain trusted (no revocation check: offline PCs play too).
 pub fn signer(path: &Path) -> Result<String, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(NOT_ON_LINUX.to_string())
+        }
+        #[cfg(windows)]
+        {
     use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
     use windows_sys::Win32::Security::WinTrust::{
         WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
@@ -209,3 +266,4 @@ pub fn signer(path: &Path) -> Result<String, String> {
     }
     name.ok_or_else(|| format!("{}: its signer's name could not be read", path.display()))
 }
+    }

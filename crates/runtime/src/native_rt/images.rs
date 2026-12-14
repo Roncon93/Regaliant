@@ -206,8 +206,8 @@ struct ViewCensus {
 
 /// The calling thread's time on a CPU so far, in time-stamp counter cycles (the view census's).
 fn own_cycles() -> u64 {
-    use windows_sys::Win32::System::Threading::GetCurrentThread;
-    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    use crate::platform::os::Win32::System::Threading::GetCurrentThread;
+    use crate::platform::os::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut c = 0u64;
     unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
     c
@@ -1862,7 +1862,7 @@ impl Reg {
                     }
                 };
                 let r = ex.import_memory(id, h, src.block_size, src.mem_type);
-                unsafe { windows_sys::Win32::Foundation::CloseHandle(h as _) };
+                unsafe { crate::platform::os::Win32::Foundation::CloseHandle(h as _) };
                 match r {
                     Ok(m) => m,
                     Err(e) => {

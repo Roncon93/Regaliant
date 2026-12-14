@@ -17,7 +17,7 @@
 
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use windows_sys::Win32::System::Memory::*;
+use crate::platform::os::Win32::System::Memory::*;
 
 pub const GUEST_BASE: u64 = 0x4_0000_0000; // 16 GiB
 pub const GUEST_END: u64 = 0x800_0000_0000; // 8 TiB (the title reserves ~1 TiB for virtual textures)
@@ -284,7 +284,7 @@ pub fn remap_status() -> String {
         String::new()
     };
     format!(
-        "    direct memory remaps: {} in place ({} MiB, zeroed here), {} of pages last mapped elsewhere ({} MiB, contents not carried); mapping changes {}; readable-range checks {} ({} cache misses, {} with the cache full, {} served by the shared runs); decommits deferred under GPU imports {} ({} MiB; {} done later, {} mapped again first, {} waiting)\n",
+        "    direct memory remaps: {} in place ({} MiB, zeroed here), {} of pages last mapped elsewhere ({} MiB, contents not carried); mapping changes {}; readable-range checks {} ({} cache misses, {} with the cache full, {} served by the shared runs); mapping bounds looked up {} times from the threads' caches, {} under the table's lock (`DS_VMA_REVALIDATE`: {}); decommits deferred under GPU imports {} ({} MiB; {} done later, {} mapped again first, {} waiting)\n",
         r.in_place,
         r.in_place_bytes >> 20,
         r.moved,
@@ -294,6 +294,9 @@ pub fn remap_status() -> String {
         SPAN_MISSES.load(o),
         SPAN_FULL.load(o),
         SPAN_SHARED_HITS.load(o),
+        VMA_STATS[0].load(o),
+        VMA_STATS[1].load(o),
+        if vma_revalidate() { "kept over changes" } else { "emptied at each change" },
         DEFERRED_STATS[0].load(o),
         DEFERRED_STATS[3].load(o) >> 20,
         DEFERRED_STATS[1].load(o),
@@ -368,13 +371,23 @@ fn revalidate(runs: &mut Vec<(u64, u64, bool)>, from: u64, to: u64) -> bool {
 }
 
 thread_local! {
-    /// This thread's recently found mappings (`vma_bounds`): [start, end),
-    /// sorted and disjoint, valid for one MAP_GEN value.
-    static VMAS: std::cell::RefCell<(u64, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    /// This thread's recently found mappings (`vma_bounds`): [start, end, unused),
+    /// sorted and disjoint, valid for one MAP_GEN value (carried over changes by `revalidate`).
+    static VMAS: std::cell::RefCell<(u64, Vec<(u64, u64, bool)>)> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
 }
 
 /// Mappings cached per thread (`vma_bounds`).
 const VMA_CACHED: usize = 256;
+
+/// `vma_bounds`' cache carried over mapping changes (`tune map_ranges`; `DS_VMA_REVALIDATE=0`:
+/// emptied at every change, as before 2026-12-03).
+fn vma_revalidate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_VMA_REVALIDATE").ok().as_deref() != Some("0")) && crate::gpu::tune::map_ranges()
+}
+
+/// `vma_bounds`: [cache hits, lookups under the mapping table's lock].
+pub static VMA_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The guest mapping holding `a`: start, size, name (diagnostics: takes the
 /// mapping table's lock).
@@ -392,16 +405,25 @@ pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
     let hit = VMAS.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation {
+            // Only the mappings the changes since touched leave the cache (`revalidate`, as the
+            // readable runs'): emptied at every change, the cache missed through the title's
+            // texture streaming, and each miss took the mapping table's lock, which the title's
+            // threads hold through their mapping changes: 37% of the recording workers' blocked
+            // samples in three tours were here (DS_SLOW_CHUNK_MS, 2026-12-03).
+            let from = c.0;
+            if !vma_revalidate() || !revalidate(&mut c.1, from, generation) {
+                c.1.clear();
+            }
             c.0 = generation;
-            c.1.clear();
-            return None;
         }
         let i = c.1.partition_point(|r| r.0 <= a);
-        i.checked_sub(1).map(|i| c.1[i]).filter(|r| a < r.1)
+        i.checked_sub(1).map(|i| c.1[i]).filter(|r| a < r.1).map(|r| (r.0, r.1))
     });
     if hit.is_some() {
+        VMA_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return hit;
     }
+    VMA_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let found = {
         let st = MEM.lock();
         st.find(a).filter(|v| v.kind != VmaKind::Reserved).map(|v| (v.start, v.end()))
@@ -418,7 +440,7 @@ pub fn vma_bounds(a: u64) -> Option<(u64, u64)> {
                 c.1.clear();
             }
             let i = c.1.partition_point(|r| r.0 < s);
-            c.1.insert(i, (s, e));
+            c.1.insert(i, (s, e, true));
         });
     }
     found
@@ -496,13 +518,15 @@ const RG_LEAVES: usize = (GUEST_END >> RG_LEAF_SHIFT) as usize;
 struct RgLeaf {
     ok: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
     mixed: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
+    /// `ok` granules whose mapping the CPU may read (`rg_cpu_readable`).
+    cpu: [std::sync::atomic::AtomicU64; RG_LEAF_WORDS],
 }
 
 static RG: [std::sync::atomic::AtomicPtr<RgLeaf>; RG_LEAVES] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; RG_LEAVES];
 
 /// Sets granules [g0, g1) to (`ok`, `mixed`) (under the MEM lock). Leaves are
 /// made only to hold set bits: a missing leaf reads as nothing usable.
-fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
+fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool, cpu: bool) {
     use std::sync::atomic::Ordering;
     let per = RG_LEAF_GRANULES as u64;
     let mut g = g0;
@@ -518,7 +542,7 @@ fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
                 g = lend;
                 continue;
             }
-            let leaf = Box::new(RgLeaf { ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS] });
+            let leaf = Box::new(RgLeaf { ok: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], mixed: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS], cpu: [const { std::sync::atomic::AtomicU64::new(0) }; RG_LEAF_WORDS] });
             p = Box::into_raw(leaf);
             RG[li].store(p, Ordering::Release);
         }
@@ -530,6 +554,11 @@ fn rg_set_range(g0: u64, g1: u64, ok: bool, mixed: bool) {
             let b0 = i % 64;
             let n = (iend - i).min(64 - b0);
             let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << b0 };
+            if cpu && ok && !mixed {
+                leaf.cpu[w].fetch_or(m, Ordering::AcqRel);
+            } else {
+                leaf.cpu[w].fetch_and(!m, Ordering::AcqRel);
+            }
             if ok {
                 leaf.ok[w].fetch_or(m, Ordering::AcqRel);
             } else {
@@ -574,6 +603,7 @@ fn rg_clear(start: u64, end: u64) {
                 let b0 = i % 64;
                 let n = (iend - i).min(64 - b0);
                 let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << b0 };
+                leaf.cpu[w].fetch_and(!m, Ordering::AcqRel);
                 let ok = leaf.ok[w].load(Ordering::Acquire) & m;
                 if ok != 0 {
                     leaf.mixed[w].fetch_or(ok, Ordering::AcqRel);
@@ -660,7 +690,7 @@ impl MemState {
                 // Granules wholly inside one mapping: by its kind.
                 Some(v) if v.end() >= ge => {
                     let last = (v.end() >> RG_SHIFT).min(g1).max(g + 1);
-                    rg_set_range(g, last, usable(v), false);
+                    rg_set_range(g, last, usable(v), false, usable(v) && v.prot & PROT_CPU_READ != 0);
                     g = last;
                     continue;
                 }
@@ -669,7 +699,7 @@ impl MemState {
                     let next = self.vmas.range(gs..).next().map(|(&k, _)| k).unwrap_or(u64::MAX);
                     if next >= ge {
                         let last = (next >> RG_SHIFT).min(g1).max(g + 1);
-                        rg_set_range(g, last, false, false);
+                        rg_set_range(g, last, false, false, false);
                         g = last;
                         continue;
                     }
@@ -699,7 +729,7 @@ impl MemState {
                 }
             }
             let _ = any_bad;
-            rg_set_range(g, g + 1, false, any_ok);
+            rg_set_range(g, g + 1, false, any_ok, false);
             g += 1;
         }
     }
@@ -722,6 +752,19 @@ thread_local! {
 /// descriptor and buffer they read, ~2.3 million times per second in the
 /// courtyard; the mapping table lock is shared with the title's threads).
 pub fn readable_span(a: u64) -> Option<(u64, u64)> {
+    readable_span_with(a, true)
+}
+
+/// `readable_span` without waiting for the memory map's lock: None as well when a
+/// change holds it and the answer is not cached (`fe2::widen`, an optimization:
+/// a mapping change held the lock across its kernel call, 5-68 ms, and every
+/// small take's widening waited for it; 0.48 of 0.54 s of slow checks' runs,
+/// 2026-12-01).
+pub fn readable_span_nowait(a: u64) -> Option<(u64, u64)> {
+    readable_span_with(a, false)
+}
+
+fn readable_span_with(a: u64, wait: bool) -> Option<(u64, u64)> {
     SPAN_CALLS_LOCAL.with(|n| {
         let k = n.get() + 1;
         if k == SPAN_CALLS_BATCH {
@@ -752,8 +795,17 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
     if found.is_some() {
         SPAN_SHARED_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let (start, end, ok) = found.unwrap_or_else(|| {
-        let st = MEM.lock();
+    let (start, end, ok) = match found { Some(r) => r, None => {
+        let pl = (crate::gpu::fe2::slow_place_us() != 0).then(std::time::Instant::now);
+        let st = if wait {
+            MEM.lock()
+        } else {
+            match MEM.try_lock() {
+                Some(g) => g,
+                None => return None,
+            }
+        };
+        crate::gpu::fe2::probe_ns(crate::gpu::fe2::P_MEMLOCK_NS, pl);
         // (Unchanged while the lock is held: changes bump it inside.)
         let now = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let usable = |v: &Vma| v.kind != VmaKind::Reserved && v.prot != 0;
@@ -785,7 +837,7 @@ pub fn readable_span(a: u64) -> Option<(u64, u64)> {
         };
         share_run(run, now);
         run
-    });
+    } };
     READABLE.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation {
@@ -903,7 +955,7 @@ pub fn mapped(a: u64, len: u64) -> bool {
 /// `os_readable` asks the operating system, from the table (bulk readers
 /// under `GUEST_READERS` use it from before the lock: `table_view_held`).
 pub fn host_readable(a: u64, len: u64) -> bool {
-    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+    use crate::platform::os::Win32::System::Memory::PAGE_NOACCESS;
     let st = MEM.lock();
     let end = a.saturating_add(len.max(1));
     let mut p = a;
@@ -960,7 +1012,7 @@ pub fn win_prot(prot: u32) -> u32 {
 }
 
 fn last_error() -> u32 {
-    unsafe { windows_sys::Win32::Foundation::GetLastError() }
+    unsafe { crate::platform::os::Win32::Foundation::GetLastError() }
 }
 
 static RESERVED_EARLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -972,7 +1024,7 @@ static WRITE_WATCH_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 /// Whether environment variable `name` (ASCII) equals `value`, read without
 /// allocating (the heap may not be set up yet).
 pub fn env_is(name: &str, value: &str) -> bool {
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    use crate::platform::os::Win32::System::Environment::GetEnvironmentVariableW;
     let mut n = [0u16; 64];
     if name.len() >= n.len() {
         return false;
@@ -1205,7 +1257,7 @@ fn reserve_guest_range_once() {
     };
     if let Some((a, n)) = sim {
         unsafe { VirtualAlloc(a as _, n as usize, MEM_RESERVE, PAGE_NOACCESS) };
-        sim_module();
+        crate::platform::memory_diagnostics::sim_module();
     }
     // Section-backed guest memory (no write watching: views have none).
     if env_is("DS_SECTIONS", "1") && crate::sections::reserve(GUEST_BASE, size as u64, DMEM_SIZE, ANON_SIZE).is_ok() {
@@ -1315,6 +1367,16 @@ pub fn note_address_space() {
 /// then the committed pages by kind and place: private ones inside the guest range, below it and
 /// above it (the heap's segments, the drivers' and the port's own allocations), mapped sections and
 /// modules. A line every two minutes (`start_commit_census`) and in the end's summary.
+#[cfg(target_os = "linux")]
+pub fn commit_census() -> String {
+    // (Linux: the kernel's own account of the process, `/proc/self/status`.)
+    let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)).and_then(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()).unwrap_or(0);
+    let gib = |k: u64| k as f64 / (1u64 << 20) as f64;
+    format!("memory: resident {:.2} GiB (anonymous {:.2}, file {:.2}, shared {:.2}), virtual {:.2} GiB (Linux)", gib(kb("VmRSS:")), gib(kb("RssAnon:")), gib(kb("RssFile:")), gib(kb("RssShmem:")), gib(kb("VmSize:")))
+}
+
+#[cfg(windows)]
 pub fn commit_census() -> String {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1393,29 +1455,6 @@ pub fn start_commit_census() {
     });
 }
 
-/// `DS_SIM_MODULE=<dll path>` (a test, with `DS_SIM_OCCUPIED=1`): that module loaded before the
-/// reservation, as a tool another program puts into every process would be, for the failed
-/// start's list of such modules (`foreign_modules`). Read without allocating (the heap may not be
-/// set up yet).
-fn sim_module() {
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-    const NAME: [u16; 14] = {
-        let b = b"DS_SIM_MODULE\0";
-        let mut a = [0u16; 14];
-        let mut i = 0;
-        while i < a.len() {
-            a[i] = b[i] as u16;
-            i += 1;
-        }
-        a
-    };
-    let mut buf = [0u16; 520];
-    let len = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if len > 0 && len < buf.len() {
-        unsafe { LoadLibraryW(buf.as_ptr()) };
-    }
-}
 
 /// VirtualAlloc's MEM_WRITE_WATCH and GetWriteWatch's WRITE_WATCH_FLAG_RESET
 /// (not named by windows-sys).
@@ -1583,11 +1622,14 @@ pub fn note_host_holes() {
                 _ => "private memory",
             };
             let mut name = [0u16; 512];
+            #[cfg(windows)]
             let len = if t == MEM_IMAGE || t == MEM_MAPPED {
                 unsafe { windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW(windows_sys::Win32::System::Threading::GetCurrentProcess(), b as _, name.as_mut_ptr(), name.len() as u32) as usize }
             } else {
                 0
             };
+            #[cfg(not(windows))]
+            let len = { let _ = (b, t); 0usize };
             let file = if len > 0 { format!(" {}", users_folder_hidden(&crate::log::redact(&String::from_utf16_lossy(&name[..len.min(name.len())])))) } else { String::new() };
             format!("{b:#x}+{z:#x} {kind}{file}")
         })
@@ -1624,7 +1666,7 @@ fn mixed_window() -> u64 {
 /// Environment variable `name` (ASCII) as a decimal number, read without
 /// allocating (`env_is`).
 fn env_u32(name: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    use crate::platform::os::Win32::System::Environment::GetEnvironmentVariableW;
     let mut n = [0u16; 64];
     if name.len() >= n.len() {
         return None;
@@ -1648,7 +1690,7 @@ fn env_u32(name: &str) -> Option<u32> {
 /// Environment variable `name` (ASCII) as a hexadecimal number (`0x` first), read without
 /// allocating (`env_is`).
 fn env_hex(name: &str) -> Option<u64> {
-    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    use crate::platform::os::Win32::System::Environment::GetEnvironmentVariableW;
     let mut n = [0u16; 64];
     if name.len() >= n.len() {
         return None;
@@ -1888,23 +1930,29 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
         }
         let off = phys + (w - addr);
         mapped_over_gpu_writes(w, win, true, off);
-        let _arm = crate::gpu::resident::remap_guard();
+        // (The alias first, outside the guard, as in `section_commit`.)
+        let slot = match sec::map_alias(w, win, Sec::Dmem, off) {
+            Ok(slot) => slot,
+            Err(e) => {
+                crate::warn!("mem: the mixed range's view at {w:#x}: {e} (the window stays private)");
+                w += win;
+                continue;
+            }
+        };
+        let _arm = crate::gpu::resident::remap_guard_for(w, win);
         match sec::map_new_view(w, win, Sec::Dmem, off, win_prot(prot)) {
-            Ok(()) => match sec::map_alias(w, win, Sec::Dmem, off) {
-                Ok(slot) => {
-                    VIEW_SLOTS.lock().insert(w, slot);
-                    VIEWS_ON.store(true, Ordering::Release);
-                    set_view(w, true);
-                    crate::gpu::resident::settled(w, win);
-                    VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
-                    made += 1;
-                }
-                Err(e) => {
-                    crate::warn!("mem: the mixed range's view at {w:#x}: {e} (the window stays private)");
-                    let _ = sec::unmap_view(w);
-                }
-            },
-            Err(e) => crate::warn!("mem: the mixed range's view at {w:#x}: {e} (the window stays private)"),
+            Ok(()) => {
+                VIEW_SLOTS.lock().insert(w, slot);
+                VIEWS_ON.store(true, Ordering::Release);
+                set_view(w, true);
+                crate::gpu::resident::settled(w, win);
+                VIEW_STATS[0].fetch_add(1, Ordering::Relaxed);
+                made += 1;
+            }
+            Err(e) => {
+                crate::warn!("mem: the mixed range's view at {w:#x}: {e} (the window stays private)");
+                sec::alias_unref(w, win, slot, |_, _| false);
+            }
         }
         w += win;
     }
@@ -1917,7 +1965,7 @@ fn mixed_view_release(w: u64) {
     let win = mixed_window();
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = crate::gpu::resident::remap_guard_for(w, win);
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
         }
@@ -1946,7 +1994,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
     let mut copy = vec![0u8; win as usize];
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = crate::gpu::resident::remap_guard_for(w, win);
         // (Readable first: the guest's protection may forbid our reads.)
         let mut old = 0u32;
         unsafe {
@@ -1964,7 +2012,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
     }
     let ok = mixed_make(w, w + win).is_ok() && {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = crate::gpu::resident::remap_guard_for(w, win);
         let p = unsafe { VirtualAlloc(w as _, win as usize, MEM_COMMIT, PAGE_READWRITE) };
         if !p.is_null() {
             let mut old = 0u32;
@@ -2299,7 +2347,7 @@ fn take_written_census(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> 
     use std::sync::atomic::Ordering::Relaxed;
     if crate::sections::on() {
         let inflight = InFlight::new();
-        let t = std::time::Instant::now();
+        let t = crate::gpu::record_opts::Timer::start();
         let r = crate::gpu::resident::take_written(base, size, out);
         let ns = t.elapsed().as_nanos() as u64;
         ww_note(who, size.div_ceil(4096), ns, out.is_empty(), inflight.others);
@@ -2332,7 +2380,7 @@ fn take_written_inner(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Optio
                 if view_window(a) {
                     // (Views have no write watching: their pages are armed
                     // through the host and faults tell their writes.)
-                    let (first, t) = (out.len(), std::time::Instant::now());
+                    let (first, t) = (out.len(), crate::gpu::record_opts::Timer::start());
                     crate::gpu::resident::take_written(a, e - a, out)?;
                     VIEW_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     VIEW_STATS[5].fetch_add((out.len() - first) as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2394,9 +2442,7 @@ pub fn query_written(lo: u64, hi: u64) -> Option<(u64, u64)> {
 fn take_written_query(lo: u64, hi: u64, out: &mut Vec<u64>, who: usize) -> Option<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let inflight = InFlight::new();
-    let t = std::time::Instant::now();
-    // (A list of 4,096 pages instead of 256 made every query ~1.6 us slower and took a page written
-    // no cheaper: NATIVE-TRIED.md 2026-12-07.)
+    let t = crate::gpu::record_opts::Timer::start();
     let mut addrs = [std::ptr::null_mut::<std::ffi::c_void>(); 256];
     let mut at = lo;
     // (The native executor's looks, `who` 7, `native_rt::ww::take`: no probe. A look of the
@@ -2470,17 +2516,12 @@ pub fn reserve_guest_range() -> Result<(), String> {
             }
             if info.State != MEM_FREE && busy.len() < 16 {
                 let kind = match info.Type {
-                    MEM_IMAGE => "a module",
+                    0x0100_0000 => "a module",
                     MEM_MAPPED => "a mapped file",
                     _ => "private memory",
                 };
-                let mut name = [0u16; 512];
-                let len = if info.Type == MEM_IMAGE || info.Type == MEM_MAPPED {
-                    unsafe { windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW(windows_sys::Win32::System::Threading::GetCurrentProcess(), info.BaseAddress, name.as_mut_ptr(), name.len() as u32) as usize }
-                } else {
-                    0
-                };
-                let file = if len > 0 { format!(" {}", users_folder_hidden(&crate::log::redact(&String::from_utf16_lossy(&name[..len.min(name.len())])))) } else { String::new() };
+                let file = crate::platform::files::mapped_file_name(info.BaseAddress as u64);
+                let file = if file.is_empty() { file } else { format!(" {}", users_folder_hidden(&crate::log::redact(&file))) };
                 busy.push(format!("{:#x}+{:#x} {kind}{file}", info.BaseAddress as u64, info.RegionSize));
             }
             addr = info.BaseAddress as u64 + info.RegionSize as u64;
@@ -2489,65 +2530,17 @@ pub fn reserve_guest_range() -> Result<(), String> {
         // before it reserved the range are its likely owners, issue #15. Listed only then: a
         // module or mapped file names its own, and a bystander listed beside it would be blamed;
         // the review of 2026-11-25 evening.)
-        let others = if private { foreign_modules() } else { Vec::new() };
+        let others = if private { crate::platform::memory_diagnostics::foreign_modules() } else { Vec::new() };
         let others = if others.is_empty() { String::new() } else { format!("; private memory names no owner, other programs' modules loaded then: {}", others.join(", ")) };
         return Err(format!("reserving guest range failed (error {err}); occupied: {}{others}", busy.join("; ")));
     }
     Ok(())
 }
 
-/// The modules loaded in this process that are neither Windows' own (under its folder) nor this
-/// program's (its folder): on a failed start, the likely owners of private memory in the guest
-/// range, such as a tool another program puts into every process (issue #15). At most 16.
-fn foreign_modules() -> Vec<String> {
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
-    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let proc = unsafe { GetCurrentProcess() };
-    // (The program itself, by its handle: its folder may be a drive's root, which the folder test
-    // below leaves out, or unknown.)
-    let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let mut mods: [HMODULE; 512] = [std::ptr::null_mut(); 512];
-    let mut needed = 0u32;
-    if unsafe { K32EnumProcessModules(proc, mods.as_mut_ptr(), std::mem::size_of_val(&mods) as u32, &mut needed) } == 0 {
-        return Vec::new();
-    }
-    let n = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
-    let mut wdir = [0u16; 260];
-    let wl = unsafe { GetSystemWindowsDirectoryW(wdir.as_mut_ptr(), wdir.len() as u32) } as usize;
-    let windows = if wl > 0 && wl < wdir.len() { format!("{}\\", String::from_utf16_lossy(&wdir[..wl]).trim_end_matches('\\').to_ascii_lowercase()) } else { String::new() };
-    // (The program's folder, unless it is a drive's root: then every module on that drive would
-    // be left out; the review of 2026-11-25 evening.)
-    let own = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| format!("{}\\", d.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase()))).filter(|d| d.len() > 3);
-    let mut out = Vec::new();
-    for &m in &mods[..n] {
-        if m == exe {
-            continue;
-        }
-        let mut name = [0u16; 512];
-        let len = unsafe { K32GetModuleFileNameExW(proc, m, name.as_mut_ptr(), name.len() as u32) } as usize;
-        if len == 0 || len >= name.len() {
-            continue;
-        }
-        let path = String::from_utf16_lossy(&name[..len]);
-        let low = path.to_ascii_lowercase();
-        if (!windows.is_empty() && low.starts_with(&windows)) || own.as_deref().is_some_and(|d| low.starts_with(d)) {
-            continue;
-        }
-        out.push(users_folder_hidden(&crate::log::redact(&path)));
-        if out.len() == 16 {
-            break;
-        }
-    }
-    out
-}
-
 /// `path` with the folder after `\Users\` shown as `<user>`: a mapped file's name comes as a
 /// device path (`\Device\HarddiskVolumeN\...`), which the log's own rule for the profile folder
 /// does not meet (the review of 2026-11-25).
-fn users_folder_hidden(path: &str) -> String {
+pub(crate) fn users_folder_hidden(path: &str) -> String {
     let low = path.to_ascii_lowercase();
     let Some(i) = low.find("\\users\\") else { return path.to_string() };
     let start = i + "\\users\\".len();
@@ -2573,10 +2566,10 @@ fn note_host_call(k: usize, t0: std::time::Instant) {
 
 /// This process's page faults so far.
 fn page_faults() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use crate::platform::os::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let ok = unsafe { GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut c, c.cb) };
+    let ok = unsafe { GetProcessMemoryInfo(crate::platform::os::Win32::System::Threading::GetCurrentProcess(), &mut c, c.cb) };
     if ok != 0 { c.PageFaultCount as u64 } else { 0 }
 }
 
@@ -2662,7 +2655,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // protection.)
     crate::gpu::fe2::c4_release_sync(addr, size, false);
     let t = std::time::Instant::now();
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
     note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for armings"));
     // Pages armed through the host read-write first: whether committing
     // already committed pages resets their protection is not ours to rely
@@ -2767,7 +2760,7 @@ pub fn retry_deferred() {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = crate::gpu::resident::remap_guard_for(a, e - a);
         for (a, e) in host_pieces(a, e) {
             unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
         }
@@ -2790,6 +2783,38 @@ pub fn retry_deferred() {
 /// `os_readable`, or with the mapping table before taking this and
 /// `table_view_held` after.
 pub static GUEST_READERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Every wait of a `guest_readers`/`guest_readers_recursive` caller behind an exclusive
+/// holder (a decommit or protection change): [count, total us].
+pub static GUEST_READER_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `GUEST_READERS` shared, its wait counted and put on the timeline.
+#[track_caller]
+pub fn guest_readers() -> parking_lot::RwLockReadGuard<'static, ()> {
+    if let Some(g) = GUEST_READERS.try_read() { return g; }
+    guest_readers_slow(false, std::panic::Location::caller())
+}
+
+/// `guest_readers`, recursive (even while a writer waits).
+#[track_caller]
+pub fn guest_readers_recursive() -> parking_lot::RwLockReadGuard<'static, ()> {
+    if let Some(g) = GUEST_READERS.try_read_recursive() { return g; }
+    guest_readers_slow(true, std::panic::Location::caller())
+}
+
+#[cold]
+fn guest_readers_slow(recursive: bool, at: &'static std::panic::Location<'static>) -> parking_lot::RwLockReadGuard<'static, ()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t = std::time::Instant::now();
+    let g = if recursive { GUEST_READERS.read_recursive() } else { GUEST_READERS.read() };
+    let us = t.elapsed().as_micros() as u64;
+    GUEST_READER_WAITS[0].fetch_add(1, Relaxed);
+    GUEST_READER_WAITS[1].fetch_add(us, Relaxed);
+    if us >= 20 {
+        crate::gpu::timeline::span_ago(us, || format!("wait: guest readers ({}:{})", at.file().rsplit('/').next().unwrap_or(""), at.line()));
+    }
+    g
+}
 
 /// Whether a view of the mapping table taken at generation `g0` (`MAP_GEN`
 /// read before the table checks) still holds now that `GUEST_READERS` is
@@ -2823,7 +2848,7 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
 /// Whether every page of [a, a+len) is committed and readable now (operating
 /// system query; takes none of our locks).
 pub fn os_readable(a: u64, len: u64) -> bool {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use crate::platform::os::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let end = a.saturating_add(len.max(1));
     let mut p = a;
     while p < end {
@@ -2852,7 +2877,7 @@ pub fn os_readable(a: u64, len: u64) -> bool {
 /// The operating system's regions over [a, a+len): one clause each
 /// (state, protection, type), at most `max` (diagnostics of failed imports).
 pub fn os_regions(a: u64, len: u64, max: usize) -> String {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use crate::platform::os::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let end = a.saturating_add(len.max(1));
     let mut p = a;
     let mut out = Vec::new();
@@ -2909,12 +2934,12 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
-        let r = op();
+        let r = crate::platform::file_hooks::with_kernel_io_pages(base, len, into_guest, &mut op);
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }
         match &r {
-            Err(e) if matches!(e.raw_os_error(), Some(998 | 1784)) && tries < TRIES => {
+            Err(e) if crate::platform::file_hooks::is_memory_fault(e) && tries < TRIES => {
                 if tries == 0 && KERNEL_IO[0].fetch_add(1, Relaxed) < 32 {
                     crate::warn!("{}: {e}; retrying ({})", what(), describe_host(base, len));
                 }
@@ -2943,6 +2968,40 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
         }
         return r;
     }
+}
+
+/// [positive short syscalls, EOF results, terminal read errors].
+pub static KERNEL_READ_STATUS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A positional file read into guest memory. Short successful reads advance both the
+/// destination and file offset; EFAULT retries repeat only the unfinished suffix. EOF is
+/// returned as a short total (APR requires the full total; ordinary reads may return EOF).
+pub fn kernel_read_at(what: &dyn Fn(u64) -> String, buf: &mut [u8], offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>) -> std::io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let at = offset.checked_add(done as u64).ok_or_else(|| std::io::Error::other("file offset overflow"))?;
+        let base = buf.as_ptr() as u64 + done as u64;
+        let len = buf.len() - done;
+        let label = || what(done as u64);
+        let result = kernel_io(&label, base, len as u64, true, || read(&mut buf[done..], at));
+        crate::platform::file_hooks::note_kernel_read(base, len as u64, at, &result, &label);
+        match result {
+            Ok(0) => { KERNEL_READ_STATUS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); break; }
+            Ok(n) if n <= len => {
+                if n < len { KERNEL_READ_STATUS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                done += n;
+            }
+            Ok(_) => return Err(std::io::Error::other("file read exceeded destination")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                KERNEL_READ_STATUS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::warn!("{}: file read failed after {done} of {} bytes: {e}", what(done as u64), buf.len());
+                return Err(e);
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// What guest [base, base+len) looks like now (diagnostics): its mappings,
@@ -3009,7 +3068,7 @@ fn host_decommit(addr: u64, size: u64) {
             continue;
         }
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = crate::gpu::resident::remap_guard_for(addr, size);
         for (a, e) in host_pieces(addr, addr + size) {
             unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
         }
@@ -3032,7 +3091,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_PROTECT);
     let mut old = 0u32;
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
     let (mut ok, mut done) = (1, addr);
     for (a, e) in host_pieces(addr, addr + size) {
         ok = unsafe { VirtualProtect(a as _, (e - a) as usize, win_prot(prot), &mut old) };
@@ -3171,23 +3230,44 @@ fn trace_map(op: &str, start: u64, end: u64, detail: std::fmt::Arguments) {
     }
 }
 
+static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Maps the views of a new mapping (`sections`): the guest view and its
 /// alias. Returns (alias slots, as `Vma::slots`; anonymous-section offset).
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
+    let c0 = std::time::Instant::now();
     crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
+    let c1 = std::time::Instant::now();
     repaged(addr, size);
+    let c2 = std::time::Instant::now();
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
-    let _arm = crate::gpu::resident::remap_guard();
+    let c3 = std::time::Instant::now();
+    // The alias first, outside the mapping guard: it maps the same section bytes at another
+    // address, which no take, check or arming covers, and nothing uses it before this
+    // returns its slot. (Under the guard its mmap held every reader of the range 3-12 ms
+    // more, waiting for the kernel's mm lock.)
+    let t = std::time::Instant::now();
+    let alias = sec::map_alias(addr, size, which, off);
+    let alias_us = t.elapsed().as_micros();
+    let c4 = std::time::Instant::now();
+    let _arm = crate::gpu::resident::remap_guard_for(addr, size);
+    let t0 = std::time::Instant::now();
+    let z0 = sec::zeroed_bytes();
     if let Err(e) = sec::map_new_view(addr, size, which, off, win_prot(prot)) {
         crate::warn!("mem: {e}");
+        if let Ok(slot) = alias {
+            sec::alias_unref(addr, size, slot, |_, _| false);
+        }
         if which == Sec::Anon {
             sec::anon_free(off, size);
         }
         return Err(MemError::HostFailure(0));
     }
-    let slots = match sec::map_alias(addr, size, which, off) {
+    let t1 = std::time::Instant::now();
+    let [iso, map, zero, protect] = sec::VIEW_PHASES.with(|p| p.get());
+    let slots = match alias {
         Ok(s) => 1u8 << s,
         Err(e) => {
             crate::warn!("mem: {e} (the GPU cannot import it)");
@@ -3195,6 +3275,20 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         }
     };
     crate::gpu::resident::settled(addr, size);
+    let c5 = std::time::Instant::now();
+    {
+        static P: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+        let d = [c1 - c0, c2 - c1, c3 - c2, c4 - c3, t0 - c4, c5 - t0];
+        for (a, x) in P.iter().zip(d) { a.fetch_add(x.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+        if (c5 - c0).as_millis() >= 20 {
+            let ms = |x: std::time::Duration| x.as_secs_f64() * 1e3;
+            crate::info!("section commit parts {addr:#x}+{size:#x}: track {:.1}, repaged {:.1}, alloc+gpu writes {:.1}, alias {:.1}, remap guard {:.1}, view+settle {:.1} ms (totals ms {:?})", ms(d[0]), ms(d[1]), ms(d[2]), ms(d[3]), ms(d[4]), ms(d[5]), P.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000).collect::<Vec<_>>());
+        }
+    }
+    let total = t0.elapsed();
+    if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+        crate::info!("section commit {addr:#x}+{size:#x}: {} us under the mapping guard (view {} us: isolate {iso}, map {map}, zero {zero} for {} bytes, protect {protect}; settling {} us; the alias before it {alias_us} us)", total.as_micros(), (t1 - t0).as_micros(), sec::zeroed_bytes() - z0, t1.elapsed().as_micros());
+    }
     Ok((slots, if which == Sec::Anon { off } else { 0 }))
 }
 
@@ -3205,7 +3299,7 @@ fn section_release(v: &Vma) {
     repaged(v.start, v.size);
     {
         let _readers_out = GUEST_READERS.write();
-        let _arm = crate::gpu::resident::remap_guard();
+        let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
         }
@@ -3318,12 +3412,20 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
     if p < end {
         return None;
     }
-    let slot = (0..sec::ALIAS_SLOTS as u8).find(|&slot| vmas.iter().all(|v| sec::alias_covers(v.start, v.size, slot) || sec::alias_free(v.start, v.size, slot)))?;
+    let target = |v: &Vma| if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+    // (An alias in the slot over a mapping counts only when it maps that
+    // mapping's section pages: `sections::alias_maps`.)
+    let slot = (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
+        vmas.iter().all(|v| {
+            let (which, off) = target(v);
+            sec::alias_maps(v.start, v.size, slot, which, off) || sec::alias_free(v.start, v.size, slot)
+        })
+    })?;
     for v in &vmas {
-        if sec::alias_covers(v.start, v.size, slot) {
+        let (which, off) = target(v);
+        if sec::alias_maps(v.start, v.size, slot, which, off) {
             continue;
         }
-        let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
         if let Err(e) = sec::map_alias_in(v.start, v.size, which, off, slot) {
             crate::warn!("mem: bridging aliases for {start:#x}..{end:#x}: {e}");
             return None;
@@ -3336,6 +3438,32 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
     Some(slot)
 }
 
+/// The alias slot whose views map guest [start, end) to the section pages
+/// its mappings have now, without a gap (`sections::alias_maps`); None when
+/// none does (or a part is not mapped).
+pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
+    use crate::sections::{self as sec, Sec};
+    let st = MEM.lock();
+    let vmas = st.overlapping(start, end);
+    let mut p = start;
+    for v in &vmas {
+        if v.start > p || v.kind == VmaKind::Reserved {
+            return None;
+        }
+        p = v.end();
+    }
+    if p < end {
+        return None;
+    }
+    (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
+        vmas.iter().all(|v| {
+            let (lo, hi) = (v.start.max(start), v.end().min(end));
+            let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+            sec::alias_maps(lo, hi - lo, slot, which, off + (lo - v.start))
+        })
+    })
+}
+
 /// Splits the guest view of mapping `v` at `at` (`sections`): views cannot
 /// be unmapped in part, so it is unmapped and mapped again as two views of
 /// the same section pages (contents kept). Faults of other threads inside it
@@ -3346,7 +3474,7 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
     crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();
-    let _arm = crate::gpu::resident::remap_guard();
+    let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
     let r = sec::unmap_view(v.start)
@@ -3374,6 +3502,12 @@ impl MemState {
             cand = align_up(v.end(), align);
         }
         if cand + size <= limit { Some(cand) } else { None }
+    }
+
+    /// The mappings overlapping [a, e), ascending.
+    pub fn vmas_over(&self, a: u64, e: u64) -> impl Iterator<Item = &Vma> {
+        let first = self.find(a).map_or(a, |v| v.start);
+        self.vmas.range(first..e.max(first)).map(|(_, v)| v)
     }
 
     pub fn find(&self, addr: u64) -> Option<&Vma> {
@@ -3460,6 +3594,7 @@ impl MemState {
             }
         }
         self.rg_update(start, end);
+        crate::gpu::dmempool::unmapped(start, end);
     }
 
     /// Maps [addr, addr+size). For fixed mappings any existing mapping there is replaced.
@@ -3516,9 +3651,11 @@ impl MemState {
                 }
             }
         }
+        let t_phase = std::time::Instant::now();
         if !existing.is_empty() {
             self.unmap_range_for(addr, addr + size, crate::sections::SPLIT_MAP_OVER);
         }
+        let t_unmapped = std::time::Instant::now();
         let (mut slots, mut off) = (0u8, 0);
         if kind == VmaKind::Direct && size >= 64 << 20 {
             // (What `DS_MIXED_VIEWS` rules name.)
@@ -3547,6 +3684,7 @@ impl MemState {
                 return Err(e);
             }
         }
+        let t_committed = std::time::Instant::now();
         if kind == VmaKind::Direct && phys_carry() && !crate::sections::on() {
             unpark(addr, phys, size, prot);
         }
@@ -3586,7 +3724,14 @@ impl MemState {
             self.flexible_used += size;
         }
         self.vmas.insert(addr, Vma { start: addr, size, kind, prot, phys, mtype, name: name.to_string(), slots, off, born: crate::gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed) });
+        let t_inserted = std::time::Instant::now();
         self.rg_update(addr, addr + size);
+        let t_rg = std::time::Instant::now();
+        if kind == VmaKind::Direct && prot != 0 {
+            crate::gpu::dmempool::mapped(addr, size, phys);
+        }
+        let t_pool = std::time::Instant::now();
+        note_map_phases([t_unmapped - t_phase, t_committed - t_unmapped, t_inserted - t_committed, t_rg - t_inserted, t_pool - t_rg], size, !existing.is_empty(), kind);
         bump_gen(addr, addr + size);
         trace_map("map", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} '{name}'"));
         Ok(addr)
@@ -3778,6 +3923,26 @@ mod tests {
 
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
+    fn positional_read_eof_and_error_are_not_full_completion() {
+        let mut out = [0u8; 16];
+        let mut calls = 0;
+        let n = kernel_read_at(&|_| "EOF test".into(), &mut out, 41, |buf, off| {
+            calls += 1;
+            if calls == 1 { assert_eq!(off, 41); buf[..7].fill(0x5a); Ok(7) }
+            else { assert_eq!(off, 48); Ok(0) }
+        }).unwrap();
+        assert_eq!(n, 7);
+        assert_eq!(&out[..7], &[0x5a; 7]);
+        assert_eq!(&out[7..], &[0; 9]);
+        calls = 0;
+        let r = kernel_read_at(&|_| "error test".into(), &mut out, 0, |_, off| {
+            calls += 1;
+            if calls == 1 { Ok(7) } else { assert_eq!(off, 7); Err(std::io::Error::other("read failed")) }
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
     fn readable_runs_survive_unrelated_changes() {
         let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         let mut runs = vec![(0x1_0000, 0x2_0000, true), (0x5_0000, 0x6_0000, false)];
@@ -3829,3 +3994,111 @@ mod tests {
         assert_eq!(vma_bounds(a + 0x123), None, "unmapped");
     }
 }
+
+/// Holds of the memory table by the title's memory calls (`hle::kernel::memory`) and waits for
+/// it in `guest_readable` (`Linux MEM:` heartbeat line): per kind [count, total ns, max ns,
+/// holds of 5 ms or more, of 20 ms or more].
+pub const HOLD_MAP: usize = 0;
+pub const HOLD_UNMAP: usize = 1;
+pub const HOLD_PROTECT: usize = 2;
+pub const HOLD_DMEM_RELEASE: usize = 3;
+pub const WAIT_READABLE: usize = 4;
+pub static HOLDS: [[std::sync::atomic::AtomicU64; 5]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 5];
+
+pub fn note_hold(kind: usize, ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h = &HOLDS[kind];
+    h[0].fetch_add(1, Relaxed);
+    h[1].fetch_add(ns, Relaxed);
+    h[2].fetch_max(ns, Relaxed);
+    if ns >= 5_000_000 { h[3].fetch_add(1, Relaxed); }
+    if ns >= 20_000_000 {
+        h[4].fetch_add(1, Relaxed);
+        crate::info!("MEM {}: {:.1} ms on {} (frame-path ns {})", ["map hold", "unmap hold", "protect hold", "dmem_release hold", "readable wait"][kind], ns as f64 / 1e6, crate::log::thread_name(), crate::framepath::now());
+    }
+}
+
+/// Times a hold of the memory table from its creation (after the lock was taken) to its drop.
+pub struct Held(usize, std::time::Instant);
+impl Held {
+    pub fn new(kind: usize) -> Self { Held(kind, std::time::Instant::now()) }
+}
+impl Drop for Held {
+    fn drop(&mut self) { note_hold(self.0, self.1.elapsed().as_nanos() as u64); }
+}
+
+/// The memory table, its hold timed as `kind` until the returned guard drops.
+pub fn held(kind: usize) -> HeldGuard {
+    let g = MEM.lock();
+    HeldGuard(g, Held::new(kind))
+}
+pub struct HeldGuard(parking_lot::MutexGuard<'static, MemState>, #[allow(dead_code)] Held);
+impl std::ops::Deref for HeldGuard {
+    type Target = MemState;
+    fn deref(&self) -> &MemState { &self.0 }
+}
+impl std::ops::DerefMut for HeldGuard {
+    fn deref_mut(&mut self) -> &mut MemState { &mut self.0 }
+}
+
+/// The `Linux MEM:` line's body.
+pub fn holds_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ph: Vec<u64> = MAP_PHASES.iter().map(|x| x.load(Relaxed) / 1_000_000).collect();
+    format!("readable_fast={} ", RG_FAST.load(Relaxed)) + &format!("map_phases_ms unmap_over={} commit={} insert={} rg_update={} dmempool={} ", ph[0], ph[1], ph[2], ph[3], ph[4]) + &["map", "unmap", "protect", "dmem_release", "readable_wait"].iter().enumerate().map(|(i, n)| {
+        let h = &HOLDS[i];
+        format!("{n}={} {n}_ms={} {n}_max_ms={} {n}_5ms={} {n}_20ms={}", h[0].load(Relaxed), h[1].load(Relaxed) / 1_000_000, h[2].load(Relaxed) / 1_000_000, h[3].load(Relaxed), h[4].load(Relaxed))
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// `map`'s time by phase [replaced mappings' unmap, commit (host mapping, zeroing), checks and
+/// insert, rg_update, the GPU page table's dmempool], ns, for the `Linux MEM:` line.
+pub static MAP_PHASES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn note_map_phases(d: [std::time::Duration; 5], size: u64, over: bool, kind: VmaKind) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (a, x) in MAP_PHASES.iter().zip(d) { a.fetch_add(x.as_nanos() as u64, Relaxed); }
+    let total: std::time::Duration = d.iter().sum();
+    if total.as_millis() >= 20 {
+        let ms = |x: std::time::Duration| x.as_secs_f64() * 1e3;
+        crate::info!("mem: map {kind:?} {} KiB{} took {:.1} ms: unmap over {:.1}, commit {:.1}, insert {:.1}, rg_update {:.1}, dmempool {:.1}", size >> 10, if over { " over mappings" } else { "" }, ms(total), ms(d[0]), ms(d[1]), ms(d[2]), ms(d[3]), ms(d[4]));
+    }
+}
+
+
+/// Whether every granule over guest [a, a + len) lies in one mapping the CPU may read, by the
+/// readability map without the table's lock (false: not known so, `guest_readable` then asks
+/// the table). Granules being unmapped or reprotected are cleared before the change
+/// (`rg_clear`), so a range in flux is never reported readable here.
+pub fn rg_cpu_readable(a: u64, len: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(end) = a.checked_add(len.max(1)) else { return false };
+    if a < GUEST_BASE || end > GUEST_END {
+        return false;
+    }
+    let per = RG_LEAF_GRANULES as u64;
+    let (g0, g1) = (a >> RG_SHIFT, (end - 1) >> RG_SHIFT);
+    let mut g = g0;
+    while g <= g1 {
+        let p = RG[(g / per) as usize].load(Ordering::Acquire);
+        if p.is_null() {
+            return false;
+        }
+        let leaf = unsafe { &*p };
+        let i = (g % per) as usize;
+        if leaf.cpu[i / 64].load(Ordering::Acquire) & (1 << (i % 64)) == 0 {
+            return false;
+        }
+        g += 1;
+    }
+    true
+}
+
+/// `guest_readable` answers from the readability map when it can (on by default: audio
+/// conversion otherwise waits on the table's lock while the title maps memory, and the sound
+/// drops out; `DS_RG_READABLE=0` asks the table every time).
+pub fn rg_readable_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_RG_READABLE").ok().as_deref() != Some("0"))
+}
+pub static RG_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

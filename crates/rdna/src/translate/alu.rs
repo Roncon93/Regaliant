@@ -1390,68 +1390,45 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: &str) -> R<Option<Word>> {
     }))
 }
 
-/// v_cmp_class_f32: tests floating-point class bits.
-fn fclass(tr: &mut T, x: Word, mask: Word) -> R<Word> {
-    let bt = tr.t.bool_;
-    let u = tr.t.u32;
-    let bits_ = tr.to_u(x)?;
-    let s31 = tr.u(31);
-    let sign_b = e(tr.b.shift_right_logical(u, None, bits_, s31))?;
-    let one = tr.u(1);
-    let neg = e(tr.b.i_equal(bt, None, sign_b, one))?;
-    let pos = e(tr.b.logical_not(bt, None, neg))?;
-    // Every class from the bits, as the hardware reads them: the exponent field 0, 1-254 or 255
-    // and the fraction zero or not. Neither a driver free to assume no NaNs nor one that
-    // flushes denormals (an `FAbs` of one read as zero) changes the answer.
-    let s23 = tr.u(23);
-    let sh = e(tr.b.shift_right_logical(u, None, bits_, s23))?;
-    let kff = tr.u(0xff);
-    let ex = e(tr.b.bitwise_and(u, None, sh, kff))?;
-    let kfrac = tr.u(0x7f_ffff);
-    let fr = e(tr.b.bitwise_and(u, None, bits_, kfrac))?;
-    let z = tr.u(0);
-    let ex0 = e(tr.b.i_equal(bt, None, ex, z))?;
-    let exmax = e(tr.b.i_equal(bt, None, ex, kff))?;
-    let fr0 = e(tr.b.i_equal(bt, None, fr, z))?;
-    let frn = e(tr.b.logical_not(bt, None, fr0))?;
-    let nan = e(tr.b.logical_and(bt, None, exmax, frn))?;
-    let qbit = tr.u(1 << 22);
-    let qm = e(tr.b.bitwise_and(u, None, bits_, qbit))?;
-    let quiet = nonzero(tr, qm)?;
-    let snan = {
-        let nq = e(tr.b.logical_not(bt, None, quiet))?;
-        e(tr.b.logical_and(bt, None, nan, nq))?
+/// v_cmp_class_f32 inspects the encoding, including subnormals and both NaN
+/// classes. Floating comparisons can flush subnormals and, without float-controls
+/// preservation, need not distinguish NaNs. Do not implement a bit classification
+/// with floating arithmetic (the fog history rejection tests mask 56).
+fn fclass_bits(b: &mut rspirv::dr::Builder, u: Word, bt: Word, raw: Word, mask: Word) -> R<Word> {
+    let zero = b.constant_bit32(u, 0);
+    let sign = b.constant_bit32(u, 0x8000_0000);
+    let magnitude = b.constant_bit32(u, 0x7fff_ffff);
+    let inf = b.constant_bit32(u, 0x7f80_0000);
+    let min_normal = b.constant_bit32(u, 0x0080_0000);
+    let quiet_bit = b.constant_bit32(u, 0x0040_0000);
+    let abs = e(b.bitwise_and(u, None, raw, magnitude))?;
+    let sign = e(b.bitwise_and(u, None, raw, sign))?;
+    let neg = e(b.i_not_equal(bt, None, sign, zero))?;
+    let nan = e(b.u_greater_than(bt, None, abs, inf))?;
+    let isinf = e(b.i_equal(bt, None, abs, inf))?;
+    let iszero = e(b.i_equal(bt, None, abs, zero))?;
+    let small = e(b.u_less_than(bt, None, abs, min_normal))?;
+    let quiet = e(b.bitwise_and(u, None, raw, quiet_bit))?;
+    let quiet = e(b.i_not_equal(bt, None, quiet, zero))?;
+    // Pick one of the ten ISA class bits, then test the requested mask.
+    let mut class_bit = |negative, positive| {
+        let n = b.constant_bit32(u, 1u32 << negative);
+        let p = b.constant_bit32(u, 1u32 << positive);
+        e(b.select(u, None, neg, n, p))
     };
-    let qnan = e(tr.b.logical_and(bt, None, nan, quiet))?;
-    let isinf = e(tr.b.logical_and(bt, None, exmax, fr0))?;
-    let iszero = e(tr.b.logical_and(bt, None, ex0, fr0))?;
-    let normal = {
-        let a = e(tr.b.logical_not(bt, None, ex0))?;
-        let b = e(tr.b.logical_not(bt, None, exmax))?;
-        e(tr.b.logical_and(bt, None, a, b))?
-    };
-    let denorm = e(tr.b.logical_and(bt, None, ex0, frn))?;
-    let classes = [
-        snan,
-        qnan,
-        e(tr.b.logical_and(bt, None, neg, isinf))?,
-        e(tr.b.logical_and(bt, None, neg, normal))?,
-        e(tr.b.logical_and(bt, None, neg, denorm))?,
-        e(tr.b.logical_and(bt, None, neg, iszero))?,
-        e(tr.b.logical_and(bt, None, pos, iszero))?,
-        e(tr.b.logical_and(bt, None, pos, denorm))?,
-        e(tr.b.logical_and(bt, None, pos, normal))?,
-        e(tr.b.logical_and(bt, None, pos, isinf))?,
-    ];
-    let mut acc = tr.bool_c(false);
-    for (i, c) in classes.iter().enumerate() {
-        let bit = tr.u(1 << i);
-        let mb = e(tr.b.bitwise_and(u, None, mask, bit))?;
-        let on = nonzero(tr, mb)?;
-        let t = e(tr.b.logical_and(bt, None, on, *c))?;
-        acc = e(tr.b.logical_or(bt, None, acc, t))?;
-    }
-    Ok(acc)
+    let normal_class = class_bit(3, 8)?;
+    let denorm_class = class_bit(4, 7)?;
+    let zero_class = class_bit(5, 6)?;
+    let inf_class = class_bit(2, 9)?;
+    let snan = b.constant_bit32(u, 1);
+    let qnan = b.constant_bit32(u, 2);
+    let nan_class = e(b.select(u, None, quiet, qnan, snan))?;
+    let class = e(b.select(u, None, small, denorm_class, normal_class))?;
+    let class = e(b.select(u, None, iszero, zero_class, class))?;
+    let class = e(b.select(u, None, isinf, inf_class, class))?;
+    let class = e(b.select(u, None, nan, nan_class, class))?;
+    let selected = e(b.bitwise_and(u, None, mask, class))?;
+    e(b.i_not_equal(bt, None, selected, zero))
 }
 
 /// Masks of the lanes below this one (lo, hi) for v_mbcnt.
@@ -1594,9 +1571,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         let (cmp, ty) = rest.rsplit_once('_').unwrap_or(("", ""));
         let c = match (cmp, ty) {
             ("class", "f32") => {
-                let a = fsrc(tr, ins, &v, 0)?;
+                let a = bsrc(tr, ins, &v, 0)?;
                 let m = usrc(tr, ins, &v, 1)?;
-                Some(fclass(tr, a, m)?)
+                Some(fclass_bits(&mut tr.b, u, bt, a, m)?)
             }
             (_, "f32") => {
                 let a = fsrc(tr, ins, &v, 0)?;
@@ -2670,4 +2647,81 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         _ => unsupported(tr, ins),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rspirv::{
+        dr::{Builder, Operand},
+        spirv::{FunctionControl, Op},
+    };
+
+    // Execute the emitted integer expression, not a second copy of its algorithm.
+    // This needs neither a Vulkan device nor any title data.
+    #[test]
+    fn class_spirv_distinguishes_all_ieee_classes_and_nan_payloads() {
+        let mut b = Builder::new();
+        let u = b.type_int(32, 0);
+        let bt = b.type_bool();
+        let ty = b.type_function(bt, [u, u]);
+        b.begin_function(bt, None, FunctionControl::NONE, ty).unwrap();
+        let raw = b.function_parameter(u).unwrap();
+        let mask = b.function_parameter(u).unwrap();
+        b.begin_block(None).unwrap();
+        let result = fclass_bits(&mut b, u, bt, raw, mask).unwrap();
+        b.ret_value(result).unwrap();
+        b.end_function().unwrap();
+        let module = b.module();
+        let mut constants = std::collections::HashMap::new();
+        for i in &module.types_global_values {
+            if i.class.opcode == Op::Constant {
+                let Operand::LiteralBit32(v) = i.operands[0] else { panic!("constant") };
+                constants.insert(i.result_id.unwrap(), v);
+            }
+        }
+        let eval = |bits, m| {
+            let mut values = constants.clone();
+            values.insert(raw, bits);
+            values.insert(mask, m);
+            for i in &module.functions[0].blocks[0].instructions {
+                let args: Vec<u32> = i.operands.iter().map(|o| match o {
+                    Operand::IdRef(id) => values[id],
+                    _ => panic!("non-id operand: {o:?}"),
+                }).collect();
+                let x = match i.class.opcode {
+                    Op::BitwiseAnd => args[0] & args[1],
+                    Op::IEqual => (args[0] == args[1]) as u32,
+                    Op::INotEqual => (args[0] != args[1]) as u32,
+                    Op::UGreaterThan => (args[0] > args[1]) as u32,
+                    Op::ULessThan => (args[0] < args[1]) as u32,
+                    Op::Select => if args[0] != 0 { args[1] } else { args[2] },
+                    Op::ReturnValue => return args[0] != 0,
+                    op => panic!("classification must use integer operations, got {op:?}"),
+                };
+                values.insert(i.result_id.unwrap(), x);
+            }
+            panic!("no result")
+        };
+        let cases = [
+            (0x7f80_0001, 0), (0xffbf_ffff, 0),
+            (0x7fc0_0000, 1), (0xffff_ffff, 1), (0x7fff_e000, 1),
+            (0xff80_0000, 2), (0xbf80_0000, 3), (0x8080_0000, 3),
+            (0x8000_0001, 4), (0x807f_ffff, 4), (0x8000_0000, 5),
+            (0, 6), (1, 7), (0x007f_ffff, 7),
+            (0x0080_0000, 8), (0x7f7f_ffff, 8), (0x7f80_0000, 9),
+        ];
+        for (bits, class) in cases {
+            for mask in 0..1024 {
+                assert_eq!(eval(bits, mask), mask & (1 << class) != 0, "bits={bits:08x} mask={mask}");
+            }
+        }
+        // Every sign/quiet combination and a selection of payloads must be rejected
+        // by the scatter's negative-finite mask, including half NaNs widened to f32.
+        for sign in [0, 0x8000_0000] {
+            for payload in [1, 0x2000, 0x3f_ffff, 0x40_0000, 0x7f_ffff] {
+                assert!(!eval(sign | 0x7f80_0000 | payload, 56));
+            }
+        }
+    }
 }

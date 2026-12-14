@@ -18,13 +18,13 @@
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Memory::{
+use crate::platform::os::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use crate::platform::os::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
     MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
     PAGE_READWRITE, SEC_RESERVE,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
 
 /// VirtualFree's MEM_COALESCE_PLACEHOLDERS (not named by windows-sys).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
@@ -110,6 +110,16 @@ fn rs_take(m: &mut BTreeMap<u64, u64>, a: u64, e: u64) -> Vec<(u64, u64)> {
 /// allocated again).
 static ZEROED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Bytes zeroed through fresh views so far (both sections).
+pub fn zeroed_bytes() -> u64 {
+    ZEROED[0].load(Ordering::Relaxed) + ZEROED[1].load(Ordering::Relaxed)
+}
+
+thread_local! {
+    /// This thread's last `map_view_with`: us isolating, mapping, zeroing, protecting.
+    pub static VIEW_PHASES: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
 /// Direct memory [start, start+len) was allocated: what of it was mapped
 /// before is zeroed at its next mapping, as private pages were before
 /// sections (a mapping over the same pages without a new allocation keeps
@@ -126,6 +136,12 @@ pub fn dmem_allocated(start: u64, len: u64) {
 struct Alias {
     size: u64,
     refs: u64,
+    /// The section and offset it maps (its first byte): an alias stays
+    /// mapped after its guest view went while an import may use it
+    /// (`alias_unref`), and the title may map other section pages at the
+    /// same guest addresses meanwhile (`alias_maps`).
+    sec: Sec,
+    off: u64,
 }
 
 unsafe impl Send for State {}
@@ -206,6 +222,11 @@ static SPLIT_HI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Splits made, and the last one's range and time (`log::elapsed_ms`):
 /// diagnostics of kernel-mode accesses that failed (`mem::kernel_io`).
 static SPLITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(target_os = "linux")]
+static SPLIT_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// A fault service's permission check is valid only if no split changed around it.
+#[cfg(target_os = "linux")]
+pub fn split_generation() -> u64 { SPLIT_GENERATION.load(Ordering::SeqCst) }
 static LAST_SPLIT: Mutex<(u64, u64, f64)> = Mutex::new((0, 0, 0.0));
 /// Causes of splits (`split_begin`): a mapping made over part of a view, a
 /// part unmapped, a part's protection changed.
@@ -220,6 +241,8 @@ pub fn split_begin(lo: u64, hi: u64, why: usize) {
     *LAST_SPLIT.lock() = (lo, hi, crate::log::elapsed_ms());
     SPLIT_LO.store(lo, Ordering::SeqCst);
     SPLIT_HI.store(hi, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    SPLIT_GENERATION.fetch_add(1, Ordering::SeqCst);
     // (The host retries faults inside it: handled here they would
     // overwrite the guest's red zone.)
     crate::hosted::splitting(lo, hi);
@@ -247,6 +270,13 @@ pub fn zeroed() -> (u64, u64) {
     (ZEROED[0].load(Ordering::Relaxed), ZEROED[1].load(Ordering::Relaxed))
 }
 
+/// View splits so far for the heartbeat: [mappings over a part, parts unmapped, parts
+/// protected].
+pub fn split_counts() -> [u64; 3] {
+    let n: Vec<u64> = SPLITS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    [n[0], n[1], n[2]]
+}
+
 /// Splits so far and the last one (diagnostics).
 pub fn split_line() -> String {
     let (lo, hi, at) = *LAST_SPLIT.lock();
@@ -258,6 +288,8 @@ pub fn split_line() -> String {
 pub fn split_end() {
     SPLIT_HI.store(0, Ordering::SeqCst);
     SPLIT_LO.store(0, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    SPLIT_GENERATION.fetch_add(1, Ordering::SeqCst);
     crate::hosted::splitting(0, 0);
 }
 
@@ -316,7 +348,7 @@ pub fn anon_free(off: u64, size: u64) {
 /// The placeholder or view containing `a`: (allocation start, end, is a
 /// placeholder: reserved and not a mapped view).
 fn region(a: u64) -> Option<(u64, u64, bool)> {
-    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    use crate::platform::os::Win32::System::Memory::MEM_MAPPED;
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { VirtualQuery(a as _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
         return None;
@@ -368,6 +400,23 @@ fn handle(sec: Sec) -> Option<HANDLE> {
     })
 }
 
+/// A view of all of direct memory of the port's own (offset = physical address), made once:
+/// never unmapped or protected, what `gpu::dmempool` imports.
+#[cfg(target_os = "linux")]
+pub fn dmem_view() -> Result<u64, String> {
+    static VIEW: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+    VIEW.get_or_init(|| {
+        let h = handle(Sec::Dmem).ok_or("sections not set up")?;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), crate::mem::DMEM_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_NORESERVE, h as usize as i32 - 1, 0) };
+        if p == libc::MAP_FAILED { Err(format!("mapping direct memory: {}", std::io::Error::last_os_error())) } else { Ok(p as u64) }
+    }).clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dmem_view() -> Result<u64, String> {
+    Err("Linux only".into())
+}
+
 /// Maps a view of `sec` at [va, va+n) (offset `off`) into placeholders,
 /// commits its pages and gives it protection `prot`.
 pub fn map_view(va: u64, n: u64, sec: Sec, off: u64, prot: u32) -> Result<(), String> {
@@ -381,9 +430,63 @@ pub fn map_new_view(va: u64, n: u64, sec: Sec, off: u64, prot: u32) -> Result<()
     map_view_with(va, n, sec, off, prot, true)
 }
 
+/// The section ranges a fresh view of [off, off+n) must zero (`map_view_with`), taken
+/// from the state (and the direct memory's marked dirty).
+fn stale_for(sec: Sec, off: u64, n: u64) -> Vec<(u64, u64)> {
+    match STATE.lock().as_mut() {
+        Some(st) if sec == Sec::Dmem => {
+            let z = rs_take(&mut st.zero_next, off, off + n);
+            rs_add(&mut st.dirty[0], off, off + n);
+            z
+        }
+        Some(st) => rs_take(&mut st.dirty[1], off, off + n),
+        None => Vec::new(),
+    }
+}
+
 fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) -> Result<(), String> {
     let h = handle(sec).ok_or("sections not set up")?;
+    let t = std::time::Instant::now();
     isolate(va, n)?;
+    let t_iso = t.elapsed().as_micros() as u64;
+    // Linux: one mmap at the view's own protection. Each mmap or mprotect waits for the
+    // process's mm lock, which the write watch's scans (some 370,000 a second) keep
+    // read-held: a writer gets it only once the kernel hands it over, ~4 ms. The
+    // commit and protection after the map (Windows' steps; mprotects here) were two more
+    // of those under the mapping guard, every take waiting (2026-11-26: section
+    // commits held it 8-38 ms, four gfx workers stalled 107-108 ms at once in play).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let stale = if fresh { stale_for(sec, off, n) } else { Vec::new() };
+        // (Writable while stale bytes are zeroed through it.)
+        let first = if stale.is_empty() { prot } else { PAGE_EXECUTE_READWRITE };
+        let t = std::time::Instant::now();
+        let v = MapViewOfFile3(h, GetCurrentProcess(), va as _, off, n as usize, MEM_REPLACE_PLACEHOLDER, first, std::ptr::null_mut(), 0);
+        let t_map = t.elapsed().as_micros() as u64;
+        if v.Value.is_null() {
+            // (Still to be zeroed at the next map.)
+            if let Some(st) = STATE.lock().as_mut() {
+                for &(a, e) in &stale {
+                    rs_add(if sec == Sec::Dmem { &mut st.zero_next } else { &mut st.dirty[1] }, a, e);
+                }
+            }
+            return err(&format!("mapping a view at {va:#x}+{n:#x} (offset {off:#x})"));
+        }
+        let t = std::time::Instant::now();
+        for (a, e) in stale {
+            std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
+            ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
+        }
+        let t_zero = t.elapsed().as_micros() as u64;
+        let t = std::time::Instant::now();
+        let mut old = 0u32;
+        if first != prot && VirtualProtect(va as _, n as usize, prot, &mut old) == 0 {
+            return err(&format!("protecting the view at {va:#x}"));
+        }
+        VIEW_PHASES.with(|p| p.set([t_iso, t_map, t_zero, t.elapsed().as_micros() as u64]));
+        return Ok(());
+    }
+    #[cfg(windows)]
     unsafe {
         let v = MapViewOfFile3(h, GetCurrentProcess(), va as _, off, n as usize, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, std::ptr::null_mut(), 0);
         if v.Value.is_null() {
@@ -395,16 +498,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
             return Err(format!("committing {va:#x}+{n:#x}: error {e}"));
         }
         if fresh {
-            let stale = match STATE.lock().as_mut() {
-                Some(st) if sec == Sec::Dmem => {
-                    let z = rs_take(&mut st.zero_next, off, off + n);
-                    rs_add(&mut st.dirty[0], off, off + n);
-                    z
-                }
-                Some(st) => rs_take(&mut st.dirty[1], off, off + n),
-                None => Vec::new(),
-            };
-            for (a, e) in stale {
+            for (a, e) in stale_for(sec, off, n) {
                 std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
                 ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
             }
@@ -414,6 +508,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
             return err(&format!("protecting the view at {va:#x}"));
         }
     }
+    #[cfg(windows)]
     Ok(())
 }
 
@@ -456,7 +551,7 @@ pub fn map_alias_in(va: u64, n: u64, sec: Sec, off: u64, slot: u8) -> Result<(),
     }
     map_view(alias_of(va, slot), n, sec, off, PAGE_READWRITE)?;
     if let Some(s) = STATE.lock().as_mut() {
-        s.aliases.insert((slot, va), Alias { size: n, refs: n });
+        s.aliases.insert((slot, va), Alias { size: n, refs: n, sec, off });
     }
     Ok(())
 }
@@ -476,6 +571,26 @@ fn covers(s: &State, slot: u8, a: u64, n: u64) -> bool {
     while p < a + n {
         match s.aliases.range(..=(slot, p)).next_back() {
             Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size => p = st + al.size,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether alias views in `slot` cover guest [a, a+n) without a gap and map
+/// it to `sec` at `off` (its first byte), as the guest's view there does now.
+/// An alias left mapped for an import after the guest view it served went
+/// (`alias_unref`) still covers those addresses, but maps the pages the
+/// title had there before: an import made through it read them, and the
+/// GPU drew and stored stale data there (front end 2's audit, 2026-11-30:
+/// level reloads' meshes over textures that pools held before).
+pub fn alias_maps(a: u64, n: u64, slot: u8, sec: Sec, off: u64) -> bool {
+    let g = STATE.lock();
+    let Some(s) = g.as_ref() else { return false };
+    let mut p = a;
+    while p < a + n {
+        match s.aliases.range(..=(slot, p)).next_back() {
+            Some((&(sl, st), al)) if sl == slot && st <= p && p < st + al.size && al.sec == sec && al.off + (p - st) == off + (p - a) => p = st + al.size,
             _ => return false,
         }
     }
@@ -544,7 +659,7 @@ mod tests {
     /// range of their own (no `reserve`).
     #[test]
     fn write_watch_beside_views() {
-        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        use crate::platform::os::Win32::System::Memory::GetWriteWatch;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         const WRITE_WATCH_FLAG_RESET: u32 = 1;
         let base = 0x6100_0000_0000u64;
@@ -588,10 +703,10 @@ mod tests {
             // The view is protectable while its alias is not (the scheme's
             // premise), and its pages report nothing to write watching.
             let mut old = 0u32;
-            assert!(VirtualProtect((base + 2 * m) as _, 0x1000, windows_sys::Win32::System::Memory::PAGE_READONLY, &mut old) != 0);
+            assert!(VirtualProtect((base + 2 * m) as _, 0x1000, crate::platform::os::Win32::System::Memory::PAGE_READONLY, &mut old) != 0);
             assert!(VirtualProtect((base + 2 * m) as _, 0x1000, PAGE_READWRITE, &mut old) != 0);
             UnmapViewOfFile2(GetCurrentProcess(), v, 0);
-            windows_sys::Win32::Foundation::CloseHandle(sec);
+            crate::platform::os::Win32::Foundation::CloseHandle(sec);
             VirtualFree(base as _, 0, MEM_RELEASE);
             VirtualFree((base + m) as _, 0, MEM_RELEASE);
         }
@@ -603,7 +718,7 @@ mod tests {
     /// coalesced (a mapping unmapped).
     #[test]
     fn write_watch_at_16k() {
-        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        use crate::platform::os::Win32::System::Memory::GetWriteWatch;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         let base = 0x6200_0000_0000u64;
         let k = 16u64 << 10;
@@ -627,7 +742,7 @@ mod tests {
             assert!(VirtualFree((base + k) as _, k as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "release to a placeholder: error {}", GetLastError());
             assert!(VirtualFree(base as _, (2 * k) as usize, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0, "coalesce: error {}", GetLastError());
             UnmapViewOfFile2(GetCurrentProcess(), v, 0);
-            windows_sys::Win32::Foundation::CloseHandle(sec);
+            crate::platform::os::Win32::Foundation::CloseHandle(sec);
             VirtualFree(base as _, 0, MEM_RELEASE);
             VirtualFree((base + 3 * k) as _, 0, MEM_RELEASE);
         }
@@ -641,7 +756,7 @@ mod tests {
     /// given to a view later).
     #[test]
     fn windowed_private_allocations() {
-        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_DECOMMIT, PAGE_READONLY};
+        use crate::platform::os::Win32::System::Memory::{GetWriteWatch, MEM_DECOMMIT, PAGE_READONLY};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         let base = 0x6300_0000_0000u64;
         let w = 1u64 << 20;
@@ -699,7 +814,7 @@ mod tests {
             let v = MapViewOfFile3(sec, GetCurrentProcess(), (base + w) as _, 0, (2 * w) as usize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
             assert!(!v.Value.is_null(), "a view where the allocation was: error {}", GetLastError());
             UnmapViewOfFile2(GetCurrentProcess(), v, 0);
-            windows_sys::Win32::Foundation::CloseHandle(sec);
+            crate::platform::os::Win32::Foundation::CloseHandle(sec);
             VirtualFree(base as _, 0, MEM_RELEASE);
             VirtualFree((base + w) as _, 0, MEM_RELEASE);
         }
