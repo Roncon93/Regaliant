@@ -365,6 +365,13 @@ fn run() -> Result<(), String> {
             log::set_thread_name("linux-gpu-diagnostics");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(15));
+                // (The native renderer on its own: main's renderer, whose counters these are,
+                // never started.)
+                if native_rt::own() {
+                    if hosted::on() { info!("{}", hosted::status()); }
+                    info!("{}", platform::write_watch::status());
+                    continue;
+                }
                 info!("Linux GPU snapshot:\n{}\n{}\n{}\n{}\n{}", gpu::status_ex(false), gpu::track::status(), gpu::resident::status(), gpu::fe2::status(), gpu::vk::present::stats_line());
                 info!("{}", gpu::resident::linux_fault_timing());
                 if hosted::on() { info!("{}", hosted::status()); }
@@ -604,7 +611,7 @@ fn start_freeze_watch() {
             if std::fs::create_dir_all(&dir).is_err() { continue; }
             warn!("no flip for {} s after flip {f}: thread report in {}", since.elapsed().as_secs(), dir.display());
             if let Err(e) = platform::hang::dump(&dir, "freeze: no flip") { warn!("freeze report: {e}"); }
-            info!("gpu queues at the freeze:\n{}", gpu::status());
+            if gpu::vk::try_ctx().is_some() { info!("gpu queues at the freeze:\n{}", gpu::status()); }
         }
     });
 }

@@ -342,6 +342,10 @@ def run_once(args, name, plan, label, env, frames, timeout):
         ctl.unlink(missing_ok=True)
     finally:
         restore_saves(tmp)
+    # (The game's stdout and exit code kept with its run: a run that ends early says why there.)
+    print(f"{label}: the game's exit code {p.returncode}")
+    if run_dir and (BENCH / f".stdout-{label}").exists():
+        shutil.copyfile(BENCH / f".stdout-{label}", Path(run_dir) / "stdout.txt")
     (BENCH / f".stdout-{label}").unlink(missing_ok=True)
     if not run_dir:
         return {"ok": False, "why": "no run directory", "label": label}
