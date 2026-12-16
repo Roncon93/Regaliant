@@ -53,7 +53,16 @@ mod perfhud;
 mod jobidle;
 mod bench;
 mod camhook;
+#[cfg(target_os = "linux")]
 mod framepath;
+/// (Windows: `DS_FRAME_PATH` is a Linux diagnosis, its clock and samples Linux calls: never on.)
+#[cfg(not(target_os = "linux"))]
+mod framepath {
+    #[derive(Clone, Copy)]
+    pub enum Kind { Step, Submit, CpFlip, Shown }
+    pub fn now() -> u64 { 0 }
+    pub fn note(_: Kind) {}
+}
 mod gamestep;
 mod game;
 mod dispmode;
