@@ -72,7 +72,7 @@ Demon's Souls is © Sony Interactive Entertainment Inc. The port contains none o
 code. Each player provides their own copy.
 
 
-### Optional Linux FSR3 frame-generation backend
+### Optional Linux FSR3 backend (frame generation, FSR 3.1 upscaling)
 
 `scripts/linux-build-framegen.py` builds source from the MIT-licensed
 [ychwch/FidelityFX-SDK-Linux](https://github.com/ychwch/FidelityFX-SDK-Linux) fork,
@@ -81,4 +81,8 @@ Archive SHA-256: `b200292e02fd6598ecf915105e8d74dd9da6a25b2f433464058567b81d3bf2
 The only source adjustment bounds native shader compiler workers. The source archive's
 `docs/license.md` is copied beside the built libraries as `fsr-framegen-LICENSE.md`; retain
 it when distributing them. No SDK or prebuilt vendor binary is checked into this repository.
-See [integration details](docs/linux-frame-generation.md).
+See [frame generation](docs/linux-frame-generation.md) and [upscaling](docs/linux-upscaling.md).
+
+FSR 4 and XeSS on Linux use the Windows package's own `amd_fidelityfx_upscaler_vk.dll` and
+`libxess.dll`, unchanged and under the licenses above; keep those beside them. Neither file is
+in this repository.

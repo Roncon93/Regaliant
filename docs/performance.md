@@ -67,9 +67,32 @@ the two: only Low's Detail Distance (Short) leaves out the shadows of far torche
 each other, so the resolution matters more than the choice between them. At 3840x2160 the graphics
 card is the limit at every preset.
 
-**Upscaling.** The Linux build has no DLSS, FSR or XeSS upscaling; those are in the Windows build.
-The game draws at the resolution in the table (Render Scale 50%, 67% or 100% of the 4K screen) and
-scales the picture up itself.
+**Upscaling.** In the table above the game draws at the given resolution (Render Scale 50%, 67% or
+100% of the 4K screen) and scales the picture up itself. An upscaler builds a real 4K picture from
+the same resolution instead. On Linux there are FSR 3.1, FSR 4 (AMD RX 9000 cards) and XeSS, as
+[optional parts](linux-upscaling.md); DLSS is not available there. With the Low preset on the 4K
+screen, one walk each:
+
+| Upscaler | Upscaling | Resolution inside | Valley: average | Valley: 1% low | Nexus: average | Nexus: 1% low |
+|---|---|---|---|---|---|---|
+| FSR 3.1 | Quality | 2560x1440 | 47.6 | 39.8 | 47.0 | 36.7 |
+| FSR 3.1 | Performance | 1920x1080 | 56.9 | 45.5 | 57.4 | 43.6 |
+| FSR 3.1 | Ultra Performance | 1280x720 | **59.9** | 55.0 | **59.7** | 50.7 |
+| FSR 4 | Quality | 2560x1440 | 43.8 | 36.8 | 43.1 | 34.2 |
+| FSR 4 | Performance | 1920x1080 | 51.2 | 41.0 | 50.7 | 39.7 |
+| FSR 4 | Ultra Performance | 1280x720 | 56.7 | 45.3 | 58.0 | 44.7 |
+| XeSS | Quality | 2560x1440 | 43.9 | 36.2 | 43.0 | 34.6 |
+| XeSS | Performance | 1920x1080 | 51.0 | 42.7 | 52.0 | 41.6 |
+| XeSS | Ultra Performance | 1280x720 | 57.9 | 46.5 | 58.9 | 46.6 |
+
+- Against full 3840x2160 (37 fps in the valley), Quality is 7 to 12 fps faster, and with FSR 3.1
+  (the one compared) the standing picture looks nearly the same.
+- Against 1920x1080 without an upscaler, Performance is clearly sharper at 4K and 3 to 9 fps slower:
+  the upscaler takes about 1.6 ms (FSR 3.1) or 3.5 ms (FSR 4, XeSS) of each frame, and the game's
+  last steps are drawn at 4K too.
+- FSR 4 and XeSS draw thin lines and edges more smoothly than FSR 3.1.
+- With frame generation as well, FSR 3.1 at Performance shows about 97 frames a second (the game at
+  49), and at Ultra Performance about 114 (the game at 57).
 
 **Frame generation.** It adds a made-up frame between each two real ones, so motion looks smoother.
 On Linux it uses AMD's FSR 3. At Low and 1920x1080 the TV shows about 116 frames a second, and the
