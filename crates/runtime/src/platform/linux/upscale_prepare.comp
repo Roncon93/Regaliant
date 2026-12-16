@@ -1,0 +1,45 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// The upscaler's depth and motion vectors, copied from the title's in one pass. The depth: its
+// surface holds a stencil too, whose layout the SDK does not know. The motion: the title divides
+// by a previous position of none in places, and the SDK's dilation would spread those NaNs to
+// the pixels around them.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform texture2D rawMotion;
+layout(binding=1) uniform texture2D rawDepth;
+layout(binding=2, rg16f) uniform writeonly image2D motion;
+layout(binding=3, r32f) uniform writeonly image2D depth;
+layout(push_constant) uniform Constants {
+    vec4 reprojection[4]; // row-major current unjittered clip -> previous clip
+    vec2 jitter;         // render pixels, x-right/y-down
+} c;
+bool valid(vec2 v) { return !any(isnan(v)) && !any(isinf(v)) && all(lessThanEqual(abs(v),vec2(1))); }
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=imageSize(motion);
+    if (any(greaterThanEqual(p,size))) return;
+    float d=texelFetch(rawDepth,p,0).x;
+    vec2 mv=texelFetch(rawMotion,p,0).xy;
+    if (!valid(mv)) {
+        // The nearest neighbour's on the same surface (never across a silhouette), else the
+        // camera's own motion, as frame generation's (framegen_motion.comp).
+        mv=vec2(0);
+        float best=1e30;
+        for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+            ivec2 q=p+ivec2(x,y);
+            if(any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) continue;
+            vec2 v=texelFetch(rawMotion,q,0).xy;
+            float error=abs(d-texelFetch(rawDepth,q,0).x);
+            float score=error+float(x*x+y*y)*1e-8;
+            if(valid(v) && d>0 && error<=d*0.02 && score<best) { best=score; mv=v; }
+        }
+        if(best==1e30) {
+            vec2 uv=(vec2(p)+0.5-c.jitter)/vec2(size);
+            vec4 clip=vec4(uv.x*2-1,1-uv.y*2,d,1);
+            vec3 prev=vec3(dot(c.reprojection[0],clip),dot(c.reprojection[1],clip),dot(c.reprojection[3],clip));
+            vec2 camera=uv-(prev.xy/prev.z*vec2(0.5,-0.5)+0.5);
+            if(prev.z>1e-8 && valid(camera)) mv=camera;
+        }
+    }
+    imageStore(motion,p,vec4(mv,0,0));
+    imageStore(depth,p,vec4(d,0,0,0));
+}

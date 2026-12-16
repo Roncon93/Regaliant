@@ -39,10 +39,11 @@ impl FrameConstants {
         {
             return Err("projection is not supported reversed-Z depth".into());
         }
-        // The title's depthsharedprep subtracts +0x1c0.xy / 2 from SCREEN UV.
-        // Thus these are twice the UV jitter, already Y-down. No Halton lookup,
-        // guessed frame pairing, or extra Y flip belongs here.
-        let jitter = [f(0x1c0) * size.0 as f32 * 0.5, f(0x1c4) * size.1 as f32 * 0.5];
+        // +0x1c0.xy is the projection's offset in clip space, so y points up: the values are the
+        // ones `crate::jitter` keeps (Halton 2, 3, y up), and the SDK wants pixels with y down.
+        // (Passed as it is, FSR put the rows at the wrong heights: thin ropes and leaf edges
+        // came out wavy at 1080p to 4K, and clean with y flipped, 2026-12-16.)
+        let jitter = [f(0x1c0) * size.0 as f32 * 0.5, f(0x1c4) * size.1 as f32 * -0.5];
         let dims = [f(0x2a0), f(0x2a4), f(0x2a8), f(0x2ac)];
         if !jitter.iter().all(|x| x.is_finite() && x.abs() <= 2.0)
             || (dims[0] - size.0 as f32).abs() > 0.5 || (dims[1] - size.1 as f32).abs() > 0.5
@@ -85,7 +86,7 @@ mod tests {
             assert!((c.fov-2.0*0.75f32.atan()).abs()<1e-5);
             assert_eq!(c.infinite,far.is_none());
             if let Some(f)=far { assert!((c.far-f).abs()<0.01); }
-            assert_eq!(c.jitter,[0.25,-0.25]); assert!(c.history);
+            assert_eq!(c.jitter,[0.25,0.25]); assert!(c.history);
         }
         let (g,mut t)=fixture(None); t[0x60/4]=2;
         assert!(!FrameConstants::decode(g,t,(1920,1080)).unwrap().history);

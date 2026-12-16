@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the optional MIT FSR3 Vulkan backend and Regaliant bridge from pinned source."""
+"""Build the optional MIT FSR3 Vulkan backend and Regaliant's bridges (frame generation, FSR 3.1 and FSR 4 upscaling) from pinned source."""
 import argparse
 import ctypes
 import hashlib
@@ -18,7 +18,7 @@ URL=f'https://codeload.github.com/ychwch/FidelityFX-SDK-Linux/tar.gz/{PIN}'
 
 def adapter_digest(repo):
     h=hashlib.sha256()
-    for name in ('framegen_bridge.cpp','framegen_motion.hpp','framegen_motion.comp','framegen_half.comp'):
+    for name in ('framegen_bridge.cpp','framegen_motion.hpp','framegen_motion.comp','framegen_half.comp','upscale_bridge.cpp','upscale_fsr4_bridge.cpp','upscale_common.hpp','upscale_winlib.hpp','upscale_prepare.comp'):
         h.update((repo/'crates/runtime/src/platform/linux'/name).read_bytes())
     return h.hexdigest()
 
@@ -86,23 +86,28 @@ def main():
             shutil.copy2(backend,out/(backend.name+'.tmp'))
             (out/(backend.name+'.tmp')).replace(out/backend.name)
         # The small input adapters are our shaders; the SDK shaders remain unmodified.
-        for name in ('motion','half'):
-            cmd=['glslangValidator','-V','--target-env','vulkan1.1','--vn',f'regaliant_{name}_spv',str(repo/f'crates/runtime/src/platform/linux/framegen_{name}.comp'),'-o',str(root/f'framegen_{name}.h')]
-            with (root/f'{name}-build.log').open('w') as log:
-                code=linux_guard.run(['timeout','120s',*cmd],root/f'{name}-build',env=env,stdout=log,stderr=log)
-            if code: raise ValueError(f'{name} adapter compile failed; see {name}-build.log')
-        cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(repo/'crates/runtime/src/platform/linux/framegen_bridge.cpp'),'-L'+str(out),'-lffx_backend_vk_x64','-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(out/'libregaliant_fsrfg.so.tmp')]
-        with (root/'bridge-build.log').open('w') as log:
-            code=linux_guard.run(['timeout','120s',*cmd],root/'bridge-build',env=env,stdout=log,stderr=log)
-        if code: raise ValueError(f'FSR bridge build failed ({code}); see {root}/bridge-build.log')
-        # Linkers permit unresolved references in dependencies. Exercise RTLD_NOW too,
-        # without creating an instance/device, before publishing a loadable bridge.
-        lib=ctypes.CDLL(str(out/'libregaliant_fsrfg.so.tmp'))
-        if lib.regaliant_fsrfg_abi()!=3: raise ValueError('native FSR bridge ABI check failed')
-        (out/'libregaliant_fsrfg.so.tmp').replace(out/'libregaliant_fsrfg.so')
+        adapters=repo/'crates/runtime/src/platform/linux'
+        for name,symbol in (('framegen_motion','motion'),('framegen_half','half'),('upscale_prepare','upscale_prepare')):
+            cmd=['glslangValidator','-V','--target-env','vulkan1.1','--vn',f'regaliant_{symbol}_spv',str(adapters/f'{name}.comp'),'-o',str(root/f'{name}.h')]
+            with (root/f'{symbol}-build.log').open('w') as log:
+                code=linux_guard.run(['timeout','120s',*cmd],root/f'{symbol}-build',env=env,stdout=log,stderr=log)
+            if code: raise ValueError(f'{name} adapter compile failed; see {symbol}-build.log')
+        for source_name,library,check,abi in (('framegen_bridge','libregaliant_fsrfg.so','regaliant_fsrfg_abi',3),('upscale_bridge','libregaliant_fsr.so','regaliant_up_abi',1),('upscale_fsr4_bridge','libregaliant_fsr4.so','regaliant_up_abi',1)):
+            made=out/(library+'.tmp')
+            # (FSR 4's needs no SDK: it hosts AMD's own library, which is not built here.)
+            links=['-ldl'] if source_name=='upscale_fsr4_bridge' else ['-L'+str(out),'-lffx_backend_vk_x64']
+            cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(adapters/f'{source_name}.cpp'),*links,'-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(made)]
+            log_name='bridge-build' if source_name=='framegen_bridge' else f'{source_name}-build'
+            with (root/f'{log_name}.log').open('w') as log:
+                code=linux_guard.run(['timeout','120s',*cmd],root/log_name,env=env,stdout=log,stderr=log)
+            if code: raise ValueError(f'{library} build failed ({code}); see {root}/{log_name}.log')
+            # Linkers permit unresolved references in dependencies. Exercise RTLD_NOW too,
+            # without creating an instance/device, before publishing a loadable bridge.
+            if getattr(ctypes.CDLL(str(made)),check)()!=abi: raise ValueError(f'{library} ABI check failed')
+            made.replace(out/library)
         (out/'fsr-framegen-adapter.sha256').write_text(adapter_digest(repo)+'\n')
     shutil.copy2(source/'docs/license.md',out/'fsr-framegen-LICENSE.md')
     (out/'fsr-framegen-source.txt').write_text(f'{URL}\nsha256 {SHA256}\nNative build; worker cap patch only. No downloaded binary used.\n')
-    print(out/'libregaliant_fsrfg.so')
+    print(*(out/name for name in ('libregaliant_fsrfg.so','libregaliant_fsr.so','libregaliant_fsr4.so')),sep='\n')
 
 if __name__=='__main__': main()

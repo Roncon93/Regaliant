@@ -1335,6 +1335,10 @@ fn init_inner() -> Result<(), String> {
             has_robust2, if has_robust2 { Some(r2) } else { None }, up_dev.mutable_descriptor);
         let binary_compatibility = format!("contract1|{binary_extensions:?}|{binary_features}");
         crate::info!("Vulkan pipeline compatibility: {binary_compatibility}");
+        #[cfg(target_os = "linux")]
+        let mut sdk_features = crate::gpu::upscale::SdkFeatures::default();
+        #[cfg(target_os = "linux")]
+        sdk_features.apply(&instance, pdev, &mut features, &mut f11, &mut f12, &mut f13, &mut dexts);
         // Image views clamped to the T#'s MIN_LOD (`images`): the title's streaming sets it to
         // its finest resident mip, and the mips below stay unmapped (zero-filled here, black).
         // Enabled after the pipelines' compatibility identity on purpose: a view's own clamp,
@@ -1401,6 +1405,10 @@ fn init_inner() -> Result<(), String> {
             } else {
                 crate::info!("Vulkan pipeline binaries: the driver's own cache on beside them (a refused binary's compile served from it when it holds the pipeline)");
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            dci.p_next = sdk_features.link(dci.p_next);
         }
         init_stage(3);
         // (CUDA's address-space window free for it: NVIDIA's driver starts CUDA here when DLSS's
