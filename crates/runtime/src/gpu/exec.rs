@@ -23238,9 +23238,7 @@ impl Exec {
         if !super::upscale::main_view(to.width, to.height, frame) { return; }
         let r = super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(td, false, frame)?, im.upscale_tex(tv, false, frame)?)) });
         if let Ok((depth, motion)) = r {
-            let user = p.sgpr_data.first().copied().unwrap_or(0) as u64
-                | (p.sgpr_data.get(1).copied().unwrap_or(0) as u64 & 0xffff) << 32;
-            let constants = super::framegen::read_constants(user, depth.size);
+            let constants = Self::taa_constants(p, depth.size);
             super::framegen::note("TAA scheduled", format_args!("depth {:?} {:?}, MV {:?} {:?}", depth.size, depth.format, motion.size, motion.format));
             super::vk::defer::external(self.cmd(), Box::new(move |cmd| {
                 match constants {
@@ -23249,6 +23247,13 @@ impl Exec {
                 }
             }));
         } else if let Err(e) = r { super::framegen::note("TAA lookup failed", e); }
+    }
+
+    /// The camera, jitter and history flag the title gives its TAA `p` at render size `size`.
+    #[cfg(target_os = "linux")]
+    fn taa_constants(p: &Prepared, size: (u32, u32)) -> Result<super::framegen::FrameConstants, String> {
+        let sgpr = |i: usize| p.sgpr_data.get(i).copied().unwrap_or(0) as u64;
+        super::framegen::read_constants(sgpr(0) | (sgpr(1) & 0xffff) << 32, size)
     }
 
     /// Frame generation (`upscale::framegen`) after the title's TAA dispatch: the frame's constants
@@ -23302,6 +23307,17 @@ impl Exec {
         if !super::upscale::main_view(to.width, to.height, frame) {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        let constants = match Self::taa_constants(p, (tc.width, tc.height)) {
+            Ok(c) => c,
+            Err(e) => {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::warn!("upscaler: the TAA's constants: {e} (the title's TAA runs)");
+                }
+                return false;
+            }
+        };
         let r = super::images::with(|im| -> Result<_, String> { Ok((im.upscale_tex(&tc, false, frame)?, im.upscale_tex(&td, false, frame)?, im.upscale_tex(&tv, false, frame)?, im.upscale_tex(&to, true, frame)?)) });
         let (color, depth, velocity, taa_out) = match r {
             Ok(v) => v,
@@ -23345,6 +23361,8 @@ impl Exec {
             jitter_x: j.map_or(0.0, |j| j.x),
             jitter_y: j.map_or(0.0, |j| j.y),
             frame: j.map(|j| j.frame),
+            #[cfg(target_os = "linux")]
+            constants,
         };
         if !super::upscale::record(cmd, &inp) {
             return false;

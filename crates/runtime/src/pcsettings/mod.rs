@@ -476,6 +476,7 @@ pub fn apply() {
     if std::env::var_os("DS_UPSCALER").is_none() { crate::gpu::upscale::set_choice(match aa {
         AA_DLSS => "dlss",
         AA_FSR => "fsr",
+        AA_FSR4 => "fsr4",
         AA_XESS => "xess",
         _ => "off",
     }); }
@@ -607,6 +608,8 @@ pub const AA_OFF: u32 = 1;
 pub const AA_DLSS: u32 = 2;
 pub const AA_FSR: u32 = 3;
 pub const AA_XESS: u32 = 4;
+/// FSR 4 apart from FSR 3.1 (Linux; on Windows AMD's library picks for FSR).
+pub const AA_FSR4: u32 = 5;
 
 /// The Anti-Aliasing list of this session: TAA, Off, then each upscaler ready when the menu is
 /// first made (codes and labels).
@@ -614,8 +617,9 @@ pub fn aa_list() -> &'static [(u32, &'static str)] {
     static L: std::sync::OnceLock<Vec<(u32, &'static str)>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         let mut v = vec![(AA_TAA, "TAA"), (AA_OFF, "Off")];
-        for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR, "fsr", "FSR"), (AA_XESS, "xess", "XeSS")] {
-            if crate::gpu::upscale::offered(name) {
+        let fsr = if cfg!(target_os = "linux") { "FSR 3.1" } else { "FSR" };
+        for (code, name, label) in [(AA_DLSS, "dlss", "DLSS"), (AA_FSR4, "fsr4", "FSR 4"), (AA_FSR, "fsr", fsr), (AA_XESS, "xess", "XeSS")] {
+            if (code != AA_FSR4 || cfg!(target_os = "linux")) && crate::gpu::upscale::offered(name) {
                 v.push((code, label));
             }
         }
