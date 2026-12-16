@@ -1,6 +1,8 @@
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
-// The upscaler's depth and motion vectors, copied from the title's in one pass. The depth: its
+// The upscaler's colour, depth and motion vectors, copied from the title's in one pass. The
+// colour: FSR 4 and XeSS measure the whole picture's brightness, and one infinite pixel gives a
+// black frame (FSR 4) or one of the wrong brightness (XeSS; a stand-alone test). The depth: its
 // surface holds a stencil too, whose layout the SDK does not know. The motion: the title divides
 // by a previous position of none in places, and the SDK's dilation would spread those NaNs to
 // the pixels around them.
@@ -9,11 +11,25 @@ layout(binding=0) uniform texture2D rawMotion;
 layout(binding=1) uniform texture2D rawDepth;
 layout(binding=2, rg16f) uniform writeonly image2D motion;
 layout(binding=3, r32f) uniform writeonly image2D depth;
+layout(binding=4) uniform texture2D rawColour;
+layout(binding=5, rgba16f) uniform writeonly image2D colour;
 layout(push_constant) uniform Constants {
     vec4 reprojection[4]; // row-major current unjittered clip -> previous clip
     vec2 jitter;         // render pixels, x-right/y-down
 } c;
 bool valid(vec2 v) { return !any(isnan(v)) && !any(isinf(v)) && all(lessThanEqual(abs(v),vec2(1))); }
+bool finite(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+// The colour, or where it is not a number the mean of the neighbours that are.
+vec3 cleaned(ivec2 p, ivec2 size) {
+    vec3 v=texelFetch(rawColour,p,0).rgb;
+    if (finite(v)) return v;
+    vec3 sum=vec3(0); float n=0;
+    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+        vec3 w=texelFetch(rawColour,clamp(p+ivec2(x,y),ivec2(0),size-1),0).rgb;
+        if (finite(w)) { sum+=w; n+=1; }
+    }
+    return n>0 ? sum/n : vec3(0);
+}
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=imageSize(motion);
     if (any(greaterThanEqual(p,size))) return;
@@ -42,4 +58,5 @@ void main() {
     }
     imageStore(motion,p,vec4(mv,0,0));
     imageStore(depth,p,vec4(d,0,0,0));
+    imageStore(colour,p,vec4(cleaned(p,size),1));
 }

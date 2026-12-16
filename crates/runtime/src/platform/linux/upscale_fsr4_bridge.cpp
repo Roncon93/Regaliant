@@ -117,7 +117,7 @@ extern "C" int regaliant_up_dispatch(void* state,VkCommandBuffer cmd,const Param
     auto& in=s.in;in.prepare(cmd,*p);
     DispatchUpscale d{};
     d.header={0x00010001,nullptr};d.cmd=cmd;
-    d.color=resource(p->color.image,p->color.format,p->color.width,p->color.height);
+    d.color=resource(reinterpret_cast<uint64_t>(in.colour.image),in.colour.format,in.render_width,in.render_height);
     d.depth=resource(reinterpret_cast<uint64_t>(in.depth.image),in.depth.format,in.render_width,in.render_height);
     d.motion=resource(reinterpret_cast<uint64_t>(in.motion.image),in.motion.format,in.render_width,in.render_height);
     d.output=resource(p->output.image,p->output.format,p->output.width,p->output.height,true);

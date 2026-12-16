@@ -30,7 +30,8 @@ own TAA. DLSS is not part of the Linux build.
 `gpu/exec.rs` finds the title's TAA dispatch and gives its inputs to the upscaler instead
 (`platform/linux/upscale.rs`). The camera, the jitter, the camera's movement and the cuts come
 from the constants the title gives its TAA; a small pass (`upscale_prepare.comp`) fills in the
-camera's movement where the title writes no motion vectors. Above the render size the title's
+camera's movement where the title writes no motion vectors, and replaces pixels that are not a
+number. Above the render size the title's
 last passes are drawn again at the screen's size, as on Windows. An upscaler that fails stops for
 the session: the title's TAA goes on, with a note on the screen and the reason in the log.
 

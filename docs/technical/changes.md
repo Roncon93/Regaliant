@@ -232,7 +232,7 @@ test PC, valley walk, Low, 4K screen, 1920x1080 inside:
 | | Upscaler's GPU time | Whole frame's GPU time | Average fps |
 |---|---|---|---|
 | The title's TAA, shown at 1920x1080 scaled up | | 13.0 ms | 60.0 |
-| FSR 3.1 | 1.6 ms | 15.8 ms | 56.9 |
+| FSR 3.1 | 1.7 ms | 15.8 ms | 56.9 |
 | FSR 4 | 3.6 ms | 18.1 ms | 51.2 |
 | XeSS | 3.5 ms | 17.9 ms | 51.0 |
 
@@ -240,8 +240,16 @@ What the upscaler does not explain is the title's last passes drawn at 4K and sh
 
 The title's jitter is in clip space, where y points up, and the upscalers count pixels down the
 screen. With the sign wrong, ropes and slanted edges came out wavy. Frame generation had the same
-mistake. A watch for one-frame changes over the walks found only leaves, a lantern, fire and enemies
-close to the camera.
+mistake.
+
+One infinitely bright pixel in the title's picture makes FSR 4 give a black frame and XeSS one of the
+wrong brightness (a stand-alone test; FSR 3.1 passes over it), so the pass before the upscaler gives
+such a pixel the mean of its neighbours.
+
+A watch for one-frame changes over the walks found leaves, a lantern, fire and enemies close to the
+camera, and one fault that is not the upscalers': below 60 fps the screen is sometimes black for one
+frame about four seconds after a death, as the character is put back. It shows with the title's own
+TAA too, and its cause is not known.
 
 ## Fixes found along the way
 

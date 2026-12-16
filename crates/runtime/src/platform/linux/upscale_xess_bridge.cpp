@@ -135,7 +135,7 @@ extern "C" int regaliant_up_dispatch(void* state,VkCommandBuffer cmd,const Param
     auto& s=*static_cast<State*>(state);
     auto& in=s.in;in.prepare(cmd,*p);
     Execute x{};
-    x.color=view(p->color.image,p->color.view,p->color.format,p->color.width,p->color.height);
+    x.color=view(reinterpret_cast<uint64_t>(in.colour.image),reinterpret_cast<uint64_t>(in.colour.view),in.colour.format,in.render_width,in.render_height);
     x.velocity=view(reinterpret_cast<uint64_t>(in.motion.image),reinterpret_cast<uint64_t>(in.motion.view),in.motion.format,in.render_width,in.render_height);
     x.depth=view(reinterpret_cast<uint64_t>(in.depth.image),reinterpret_cast<uint64_t>(in.depth.view),in.depth.format,in.render_width,in.render_height);
     x.output=view(p->output.image,p->output.view,p->output.format,p->output.width,p->output.height);
