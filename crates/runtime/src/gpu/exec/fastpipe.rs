@@ -120,7 +120,7 @@ impl Job {
     fn run(self) -> Result<(), String> {
         let t = Instant::now();
         let optimized = compute_pipeline(
-            &self.tr.out,
+            &self.tr.full()?,
             self.push_mode,
             Some(self.key),
             Some(self.tr.program_hash),

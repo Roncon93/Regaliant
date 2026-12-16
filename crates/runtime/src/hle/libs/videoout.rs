@@ -129,6 +129,16 @@ pub struct Port {
     flip_arg: i64,
     submit_tsc: u64,
     current: i32,
+    /// The flip count whose present has completed (`scanout_release`).
+    presented: u64,
+    /// The flip whose buffer frame generation is still copying, and the buffer (`present_read`):
+    /// busy until then, also once a later flip is shown.
+    #[cfg(target_os = "linux")]
+    reading: Option<(u64, i32)>,
+    /// Windows: the flip whose present's blit is in flight and its fence (`present::BLIT_FENCE`;
+    /// `buffer_busy` takes the flip as presented once the fence signalled).
+    #[cfg(windows)]
+    blit: (u64, u64),
     last_flip_vblank: u64,
     vblanks: u64,
     vblank_time: u64,
@@ -171,12 +181,36 @@ static VBLANK_CV: Condvar = Condvar::new();
 /// headers.
 const MOVIE_FPS: u64 = 30;
 
-/// `tune frame_cap`, except while a movie plays: then the movie's own rate whatever the frame
-/// rate limit (uncapped is left the same way, `period_now`), so on the display's grid each movie
-/// frame stays a whole number of refreshes (two at 60 Hz) instead of one or two as frames
-/// landed (the attract movie at ~44 uncapped, the logo at ~85).
+/// `tune frame_cap`, except while a movie plays with frame generation chosen: then the movie's
+/// own rate, so each movie frame stays a whole number of refreshes. Uncapped, a movie plays as
+/// with the 60 limit (`period_now` keeps the 59.94 Hz vblank meanwhile): each 30 fps movie frame
+/// shown two refreshes, and the menus over the main menu's background movie and the splash
+/// screens at 59.94, not at the movie's 30 (they ran at 30 with the limit off while 60 with
+/// it, 2026-12-07; until then movies were pinned at 30 uncapped too).
 fn movie_cap() -> u64 {
-    if crate::thread::movie_playing() { MOVIE_FPS } else { crate::gpu::tune::frame_cap() }
+    if crate::thread::movie_playing() && movie_pinned() { MOVIE_FPS } else { crate::gpu::tune::frame_cap() }
+}
+
+/// Linux, locked to the display: a flip presented late in a refresh (its frame ready after its
+/// tick) only this long before the next refresh, else at the next tick
+/// (`DS_LATE_FLIP_MARGIN_US`, 2000: the copy and the present's call, ~0.2-0.5 ms, and the
+/// compositor's latch ~0.05 ms before the refresh, pst1-1 2026-12-10).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn late_margin() -> Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_micros(*US.get_or_init(|| std::env::var("DS_LATE_FLIP_MARGIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(2000, |v| v.clamp(200, 8000))))
+}
+
+/// Flips presented late in a refresh and still shown at the next (`late_margin`; status).
+pub static LATE_FLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether movies are held at their own rate (`movie_cap`): frame generation chosen.
+fn movie_pinned() -> bool {
+    #[cfg(target_os = "linux")]
+    let fg = crate::gpu::framegen::chosen();
+    #[cfg(not(target_os = "linux"))]
+    let fg = false;
+    fg
 }
 
 fn vblank_thread() {
@@ -233,6 +267,15 @@ fn vblank_thread() {
     // in the title's vblanks and the refreshes to the vblank nearest it (0: none yet).
     let (mut mix_r, mut mix_ideal, mut mix_next) = (0.0f64, 0.0f64, 0u64);
     let mut ticked = true;
+    // Linux, locked to the display (`late_flip_ok`): the display's refresh the next tick follows,
+    // whether the last tick was due a flip that had no ready frame, and until when a frame
+    // presented is still shown at the refresh after that tick's (`late_margin` before it).
+    #[cfg_attr(not(target_os = "linux"), allow(unused_assignments, unused_variables, unused_mut))]
+    let mut lock_due: Option<Instant> = None;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_assignments, unused_variables, unused_mut))]
+    let mut missed_due = false;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_assignments, unused_variables, unused_mut))]
+    let mut late_cutoff: Option<Instant> = None;
     crate::displayclock::start();
     crate::vrr::start();
     loop {
@@ -274,6 +317,7 @@ fn vblank_thread() {
                     lock_target = s.count + 1;
                 }
                 let due = s.last + s.period * lock_target.saturating_sub(s.count) as u32;
+                lock_due = Some(due);
                 // (`tune tick_lead`: that long before the vblank instead, so the flip made at
                 // the tick can be shown at it; PACING.md "Open" 3.)
                 let lead = crate::gpu::tune::tick_lead();
@@ -282,12 +326,24 @@ fn vblank_thread() {
             None if locked.is_some() => {
                 locked = None;
                 next = Instant::now() + period;
+                lock_due = None;
+                missed_due = false;
+                late_cutoff = None;
             }
             None => {}
         }
         let grid = crate::gpu::tune::flip_grid() && !vrr;
+        // (Linux: on a grid only with the presents' shown times locked, `displayclock`, or the
+        // diagnosis timer grid.)
         #[cfg(target_os = "linux")]
-        let grid = grid && crate::displayclock::timer_grid();
+        let grid = grid && (crate::displayclock::timer_grid() || locked.is_some());
+        // Linux, locked: a frame not ready at its due tick is presented once it is, while that
+        // is early enough in the refresh to be shown at the next one (`late_cutoff`): on time on
+        // screen, where waiting for the next tick showed it a refresh late.
+        #[cfg(target_os = "linux")]
+        let late_flip_ok = grid && locked.is_some() && missed_due && late_cutoff.is_some_and(|c| Instant::now() < c);
+        #[cfg(not(target_os = "linux"))]
+        let late_flip_ok = false;
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
         let limit_gap = |flip_rate: u32| -> Duration {
@@ -303,7 +359,15 @@ fn vblank_thread() {
         let ready_at_wait = pace_mark.is_some() && PORT.lock().as_ref().is_some_and(|p| p.pending.front().is_some_and(|f| f.ready));
         if grid {
             if next > now {
-                crate::thread::short_sleep(next - now);
+                if late_flip_ok {
+                    // (Woken by the frame's commit, `FLIP_READY`, or at the cutoff.)
+                    let until = late_cutoff.map_or(next, |c| c.min(next));
+                    if until > now {
+                        crate::thread::sleep_or_wake(until - now, &FLIP_READY);
+                    }
+                } else {
+                    crate::thread::short_sleep(next - now);
+                }
             }
         } else {
             // Off the grid: a flip that waits ready is shown at its place on the limit's line
@@ -334,7 +398,8 @@ fn vblank_thread() {
         };
         if tick {
             ticked = true;
-            if locked.is_some() {
+            if let Some(display) = locked {
+                late_cutoff = lock_due.map(|d| d + display - late_margin());
                 lock_target += 1;
                 // (Recomputed from the display's vblanks at the next pass.)
                 next = now + period;
@@ -422,7 +487,18 @@ fn vblank_thread() {
             // On a grid: at a tick, `interval` ticks after the last flip. Off it: once the
             // limit's time has passed since the last flip's place on the line.
             let due = if grid { tick && p.vblanks - p.last_flip_vblank >= interval } else { now + Duration::from_micros(50) >= last_flip + pace };
-            if p.pending.front().is_some_and(|f| f.ready) && due {
+            // (Linux, locked: a flip due at the last tick, its frame ready since and still in time
+            // for the next refresh, `late_flip_ok`.)
+            let late = !tick && late_flip_ok && missed_due && late_cutoff.is_some_and(|c| now < c) && p.vblanks - p.last_flip_vblank >= interval;
+            let ready = p.pending.front().is_some_and(|f| f.ready);
+            if grid && locked.is_some() && tick {
+                missed_due = !ready && p.vblanks - p.last_flip_vblank >= interval;
+            }
+            if ready && (due || late) {
+                missed_due = false;
+                if late {
+                    LATE_FLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let f = p.pending.pop_front().unwrap();
                 p.current = f.index;
                 p.count += 1;
@@ -449,8 +525,10 @@ fn vblank_thread() {
                 }
                 // The flip's own time: the tick's on a grid; off it the next place on the
                 // limit's line while the frame is on time (within a millisecond), else now.
-                last_flip = if grid {
+                last_flip = if grid && !late {
                     tick_at
+                } else if grid {
+                    now
                 } else if !pace.is_zero() && now.saturating_duration_since(last_flip + pace) < Duration::from_millis(1) {
                     last_flip + pace
                 } else {
@@ -466,7 +544,8 @@ fn vblank_thread() {
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if p.count <= 3 || p.count % 600 == 0 {
                     use std::sync::atomic::Ordering::Relaxed;
-                    crate::info!("flip #{} -> buffer {} (arg {:#x}); flips queued now {}, at most {} since the last line, the queue full {} times so far", p.count, f.index, f.arg, p.pending.len(), PENDING_MAX.swap(0, Relaxed), QUEUE_FULL.load(Relaxed));
+                    let lf = LATE_FLIPS.load(Relaxed);
+                    crate::info!("flip #{} -> buffer {} (arg {:#x}); flips queued now {}, at most {} since the last line, the queue full {} times so far{}", p.count, f.index, f.arg, p.pending.len(), PENDING_MAX.swap(0, Relaxed), QUEUE_FULL.load(Relaxed), if lf > 0 { format!("; {lf} flips so far presented late in a refresh, shown at the next") } else { String::new() });
                 }
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
@@ -502,7 +581,36 @@ fn vblank_thread() {
                 crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
             crate::displayclock::note_present();
-            present_buffer(&b, show_tag);
+            // (Frame generation's display thread copies the buffer after `present` returned.)
+            #[cfg(target_os = "linux")]
+            let fg_copies = crate::gpu::framegen::adaptive_mode();
+            #[cfg(target_os = "linux")]
+            if fg_copies {
+                if let Some(p) = PORT.lock().as_mut() {
+                    p.reading = Some((n, p.current));
+                }
+            }
+            let shown = present_buffer(&b, show_tag);
+            #[cfg(target_os = "linux")]
+            if fg_copies && !crate::gpu::framegen::copying(n) {
+                present_read(n);
+            }
+            // (The buffer read: from now on not busy, `scanout_release`.)
+            if shown && scanout_release() {
+                if let Some(p) = PORT.lock().as_mut() {
+                    if p.count == n {
+                        #[cfg(target_os = "linux")]
+                        {
+                            p.presented = n;
+                        }
+                        // (Windows' present doesn't wait for its blit: free once its fence signalled.)
+                        #[cfg(windows)]
+                        {
+                            p.blit = (n, crate::gpu::vk::present::BLIT_FENCE.load(std::sync::atomic::Ordering::Relaxed));
+                        }
+                    }
+                }
+            }
             crate::gpu::timeline::end("vblank", present_mark, || "present/readback/overlay".into());
         }
     }
@@ -602,9 +710,85 @@ pub fn wait_buffer_free(handle: i32, index: i32, deadline: Instant) -> bool {
 }
 
 /// Whether display buffer `index` is scanned out or waiting in the flip
-/// queue (GPU `WaitUntilSafeForRendering` waits until it is neither).
+/// queue (GPU `WaitUntilSafeForRendering` waits until it is neither). The buffer
+/// shown now counts as scanned out until its present has read it (`scanout_release`).
 pub fn buffer_busy(handle: i32, index: i32) -> bool {
-    port(handle, |p| p.current == index || p.pending.iter().any(|f| f.index == index)).unwrap_or(false)
+    port(handle, |p| {
+        // (Windows: the shown buffer's blit done, `scanout_release`. Asked under the port's lock
+        // while its flip is the last: no later present has reset the fence.)
+        #[cfg(windows)]
+        if p.current == index && p.presented != p.count && p.blit.0 == p.count && p.blit.1 != 0 && crate::gpu::vk::present::blit_done(p.blit.1) {
+            p.presented = p.count;
+        }
+        #[cfg(target_os = "linux")]
+        if p.reading.is_some_and(|(_, i)| i == index) {
+            return true;
+        }
+        (p.current == index && p.presented != p.count) || p.pending.iter().any(|f| f.index == index)
+    })
+    .unwrap_or(false)
+}
+
+/// Linux: frame generation's copy of flip `n`'s buffer is done (`framegen::adaptive`): the title may
+/// draw the next frame into it, as after a present without frame generation (`scanout_release`).
+#[cfg(target_os = "linux")]
+pub fn present_read(n: u64) {
+    let release = scanout_on();
+    if let Some(p) = PORT.lock().as_mut() {
+        if p.reading.is_some_and(|(f, _)| f <= n) {
+            p.reading = None;
+        }
+        if release && p.count == n {
+            p.presented = n;
+        }
+    }
+}
+
+/// Linux: the buffer shown counts as free once its present returned, the present's blit done
+/// (`gpu::vk::present::present` waits for its fence there), not until the next flip. The
+/// console scans the buffer out for the whole refresh; here the blit read it once. The title
+/// has two display buffers, so the graphics CP's `WaitUntilSafeForRendering` for the next
+/// frame waited until the frame before it was shown, at most 16.68 ms after the last flip
+/// (the frame limit): a frame of CP work over 16.68 ms delayed its flip, and one under it
+/// waited, its spare time lost. With the shown buffer released at once, a frame early is
+/// queued and a late one shown from the queue: the CP spent ~11% of its time in that wait,
+/// walking at the benchmark save point (P101, 2026-12-03). Off with frame generation on, which
+/// keeps the frames it presents. `DS_SCANOUT_RELEASE=0`: off.
+/// Windows (on by default, `DS_SCANOUT_RELEASE=0` off): present doesn't wait for its blit there,
+/// so the buffer is free once the blit's fence signalled (`buffer_busy` asks). Level at 56.7 fps
+/// (2026-12-05: no spare time a frame then); at 59.6+ the queued frame absorbs the walk's late
+/// frames: same-binary walks on the desktop, 1% low 55.0 against 50.8, fps 59.78 against 59.63,
+/// every window's lost time lower, 1 death in 6 against 3 (2026-12-08).
+fn scanout_release() -> bool {
+    #[cfg(windows)]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *ON.get_or_init(|| {
+            let on = std::env::var("DS_SCANOUT_RELEASE").ok().as_deref() != Some("0") && !crate::gpu::upscale::framegen::enabled();
+            crate::info!("videoout: the buffer shown {} (`DS_SCANOUT_RELEASE`)", if on { "is free once its present's blit read it" } else { "stays busy until the next flip" });
+            on
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (Frame generation's display thread says itself when its copy is done, `present_read`.)
+        scanout_on() && !crate::gpu::framegen::enabled() && !crate::gpu::framegen::adaptive_mode()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
+/// Linux: `DS_SCANOUT_RELEASE` (`scanout_release`).
+#[cfg(target_os = "linux")]
+fn scanout_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_SCANOUT_RELEASE").ok().as_deref() != Some("0");
+        crate::info!("videoout: the buffer shown {} (`DS_SCANOUT_RELEASE`)", if on { "is free once its present read it" } else { "stays busy until the next flip" });
+        on
+    })
 }
 
 pub fn display_buffer(index: i32) -> Option<(DisplayBuffer, BufferAttr)> {
@@ -648,6 +832,11 @@ sysv! {
             flip_arg: 0,
             submit_tsc: 0,
             current: -1,
+            presented: 0,
+            #[cfg(target_os = "linux")]
+            reading: None,
+            #[cfg(windows)]
+            blit: (0, 0),
             last_flip_vblank: 0,
             vblanks: 0,
             vblank_time: 0,
@@ -823,7 +1012,9 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// Presents a flipped display buffer: the GPU image the title rendered at
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
-fn present_buffer(b: &DisplayBuffer, tag: u64) {
+/// Presents display buffer `b`; whether a present of main's renderer read it (Linux: its blit
+/// done on return).
+fn present_buffer(b: &DisplayBuffer, tag: u64) -> bool {
     // (Native running on its own: its pictures only, through its own presenter; main's device is
     // not made, NATIVE-DESIGN.md 7o. Before its first picture the window stays as it is.)
     if crate::native_rt::own() {
@@ -833,10 +1024,10 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
                 crate::native_rt::present::requeue(p);
             }
         }
-        return;
+        return false;
     }
     if crate::gpu::vk::try_ctx().is_none() {
-        return;
+        return false;
     }
     // (The native renderer's picture instead, `DS_NATIVE_PRESENT=1`: native_rt::present.)
     if crate::native_rt::present::on() {
@@ -862,13 +1053,13 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
                 if let Some(p) = crate::native_rt::present::show(p, hdr) {
                     crate::native_rt::present::requeue(p);
                 }
-                return;
+                return false;
             }
             Some(None) => {
                 if cmp {
                     crate::native_rt::compare::kept(tag);
                 }
-                return;
+                return false;
             }
             None => {
                 if cmp {
@@ -904,8 +1095,7 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
             // HDR display buffers: the format's color space bits (0x0704: PQ-encoded BT.2020, what
             // the title registers while the output is reported as HDR; SDR has none).
             let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
-            crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
-            return;
+            return crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Image { image, format, layout: ash::vk::ImageLayout::GENERAL, width, height, hdr, buffer: b.addr });
         }
     }
     let (w, h) = PORT
@@ -916,6 +1106,7 @@ fn present_buffer(b: &DisplayBuffer, tag: u64) {
         .unwrap_or((1920, 1080));
     let data = vec![0u8; (w * h * 4) as usize];
     crate::gpu::vk::present::present(crate::gpu::vk::present::Source::Pixels { data, width: w, height: h });
+    false
 }
 
 /// Screenshot requested through the control channel (file name stem).
@@ -1012,7 +1203,7 @@ impl Drop for PendingShot {
     fn drop(&mut self) { SHOTS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
 }
 
-#[cfg(target_os = "linux")]
+/// No screenshot requested or still being read back and written (the relay's capture barrier).
 pub fn shots_idle() -> bool {
     SHOT_REQUEST.lock().is_none() && SHOTS_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0
 }

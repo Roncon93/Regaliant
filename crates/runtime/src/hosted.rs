@@ -1081,6 +1081,23 @@ pub fn run_host() -> ! {
         (*s).magic = MAGIC;
         &*s
     };
+    // The host's own 1 ms timer resolution and power-throttling opt-out, as the game asks for
+    // its own (`thread::apply_power_optout`; `DS_POWER_OPTOUT=0` leaves both to the system).
+    // Timer resolution is per process, and a process without a window keeps the 15.6 ms tick:
+    // the event loop's 1 ms WaitForDebugEvent returned up to a tick late, and a hold request
+    // (`hold_by_host`, front end 4's locks held meanwhile) waited that long (2026-12-05, the
+    // desktop: C4 holds of 5.7-13.9 ms, twice a second, each one frame of 22-27 ms).
+    if std::env::var("DS_POWER_OPTOUT").ok().as_deref() != Some("0") {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        unsafe {
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+    }
     // Signalled for each held-page request (dsport's service waits on it;
     // made before the debuggee, which opens it at start-up).
     let held_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(&format!("{name}-held")).as_ptr()) };

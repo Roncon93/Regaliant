@@ -41,9 +41,13 @@ if (-not $NoBuild) {
       # The profile must name this build's functions (scripts\pgo.ps1: their symbols' hashes come
       # from the version), else dsport's own code goes without PGO.
       $want = Get-Content "$((Resolve-Path $Pgo).Path).unit" -ErrorAction SilentlyContinue | Select-Object -First 1
-      $got = Get-ChildItem (Join-Path $root "target\$target\dist\.fingerprint") -Directory -Filter 'dsport-*' -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName 'bin-dsport') } |
-        Sort-Object { (Get-Item (Join-Path $_.FullName 'bin-dsport')).LastWriteTime } -Descending |
+      # (dsport-<hash>: cargo's older .fingerprint\dsport-<hash>, or cargo 1.100's build\dsport\<hash>.)
+      $base = Join-Path $root "target\$target\dist"
+      $units = @(Get-ChildItem (Join-Path $base '.fingerprint') -Directory -Filter 'dsport-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; Bin = Join-Path $_.FullName 'bin-dsport' } })
+      $units += @(Get-ChildItem (Join-Path $base 'build\dsport') -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { [pscustomobject]@{ Name = "dsport-$($_.Name)"; Bin = Join-Path $_.FullName 'fingerprint\bin-dsport' } })
+      $got = $units | Where-Object { Test-Path $_.Bin } | Sort-Object { (Get-Item $_.Bin).LastWriteTime } -Descending |
         Select-Object -First 1 | ForEach-Object { $_.Name }
       if (-not $want -or $want -ne $got) {
         Pop-Location

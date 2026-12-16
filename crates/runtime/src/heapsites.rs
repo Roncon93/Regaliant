@@ -291,6 +291,10 @@ pub fn held_sites(pick: fn(usize) -> bool) -> String {
 /// Reads `DS_HEAP_SITES` and starts the reporting thread.
 pub fn start() {
     let Some(min) = std::env::var("DS_HEAP_SITES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) else { return };
+    // (One capture first: glibc's backtrace loads its unwinder at its first call, which
+    // allocates; done here, before any block is tracked.)
+    let mut warm = [std::ptr::null_mut::<std::ffi::c_void>(); 4];
+    unsafe { crate::platform::os::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, 4, warm.as_mut_ptr(), std::ptr::null_mut()) };
     MIN.store(min, Ordering::Relaxed);
     crate::info!("heap sites: tracking live host allocations of at least {min} bytes (DS_HEAP_SITES)");
     let _ = std::thread::Builder::new().name("heap-sites".into()).spawn(|| {

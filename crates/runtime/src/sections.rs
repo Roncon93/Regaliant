@@ -45,11 +45,23 @@ pub enum Sec {
     Dmem,
     /// Everything else (offsets from `anon_alloc`).
     Anon,
+    /// Executable mappings (modules, the runtime's own): offsets from `anon_alloc` too, in a
+    /// section of their own on Linux where the anonymous one is driver-owned (`platform::dmabuf`:
+    /// its mappings cannot be executable); elsewhere the anonymous section itself.
+    Code,
+}
+
+impl Sec {
+    /// Offsets come from `anon_alloc` (not physical addresses).
+    pub fn anon_like(self) -> bool {
+        self != Sec::Dmem
+    }
 }
 
 struct State {
     dmem: HANDLE,
     anon: HANDLE,
+    code: HANDLE,
     anon_size: u64,
     /// Free anon offsets: start -> size (made on first use: `reserve` may
     /// not allocate).
@@ -186,8 +198,18 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
         if dmem.is_null() {
             return Err(GetLastError());
         }
-        let anon = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (anon_size >> 32) as u32, anon_size as u32, std::ptr::null());
+        let make_anon = || CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_EXECUTE_READWRITE | SEC_RESERVE, (anon_size >> 32) as u32, anon_size as u32, std::ptr::null());
+        let anon = make_anon();
         if anon.is_null() {
+            return Err(GetLastError());
+        }
+        // (Linux: executable mappings in a memfd-backed section of their own where the others
+        // are driver-owned, `Sec::Code`; the same offsets, so one allocator serves both.)
+        #[cfg(target_os = "linux")]
+        let code = crate::platform::dmabuf::memfd_for(make_anon);
+        #[cfg(not(target_os = "linux"))]
+        let code = anon;
+        if code.is_null() {
             return Err(GetLastError());
         }
         for slot in (if guest { 0 } else { 1 })..=ALIAS_SLOTS as u64 {
@@ -200,6 +222,7 @@ fn reserve_with(base: u64, size: u64, dmem_size: u64, anon_size: u64, guest: boo
         *STATE.lock() = Some(State {
             dmem,
             anon,
+            code,
             anon_size,
             anon_free: BTreeMap::new(),
             anon_init: false,
@@ -397,6 +420,7 @@ fn handle(sec: Sec) -> Option<HANDLE> {
     STATE.lock().as_ref().map(|s| match sec {
         Sec::Dmem => s.dmem,
         Sec::Anon => s.anon,
+        Sec::Code => s.code,
     })
 }
 
@@ -500,7 +524,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         if fresh {
             for (a, e) in stale_for(sec, off, n) {
                 std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
-                ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
+                ZEROED[sec.anon_like() as usize].fetch_add(e - a, Ordering::Relaxed);
             }
         }
         let mut old = 0u32;

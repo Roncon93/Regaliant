@@ -53,9 +53,14 @@ fn bits() -> &'static [AtomicU64] {
 
 /// Table pages [first, first+n) are mapped by the pool (`set`) or left the table.
 pub(super) fn note(first: u64, n: u64, set: bool) {
-    if !wanted() {
-        return;
+    if wanted() {
+        mark(first, n, set);
     }
+}
+
+/// The bits of table pages [first, first+n) set or cleared (`note`; apart for the tests, which ran
+/// with the pool off on Windows and wherever `wanted` was read before they set it).
+fn mark(first: u64, n: u64, set: bool) {
     let b = bits();
     let (mut p, end) = (first, first + n);
     while p < end {
@@ -296,14 +301,13 @@ mod tests {
 
     #[test]
     fn runs_follow_the_bits() {
-        unsafe { std::env::set_var("DS_IMPORT_ONCE", "1") };
         let at = PT_BASE + 100 * PAGE;
         assert_eq!(run_end(at, at + 300 * PAGE), at);
-        note(100, 200, true);
+        mark(100, 200, true);
         assert_eq!(run_end(at, at + 300 * PAGE), at + 200 * PAGE);
         assert_eq!(run_end(at + 3 * PAGE, at + 9 * PAGE), at + 9 * PAGE);
         assert_eq!(run_end(at + 8, at + 2 * PAGE - 4), at + 2 * PAGE - 4);
-        note(164, 1, false);
+        mark(164, 1, false);
         assert_eq!(run_end(at, at + 300 * PAGE), at + 64 * PAGE);
         assert_eq!(run_end(at + 64 * PAGE, at + 300 * PAGE), at + 64 * PAGE);
         // Outside the table: never.

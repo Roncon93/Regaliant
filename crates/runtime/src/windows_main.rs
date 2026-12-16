@@ -21,6 +21,10 @@ pub struct Config {
     pub code_dir: String,
     pub run_dir: PathBuf,
     pub seconds: Option<u64>,
+    /// `--relay-continue` (Some(true)) or `--relay-newgame` (Some(false)), with `--seconds`: the
+    /// self-play relay of the frame-rate measurements (`prepplay::start_relay`; `DS_RELAY_IDLE`
+    /// and `DS_RELAY_WALK` as on Linux). Testing only.
+    pub relay: Option<bool>,
     /// Development control channel (see `control::poll_file`).
     pub control: Option<PathBuf>,
     /// `--cache <dir>`: where compiled pipelines (`pipelines/`) and the
@@ -353,6 +357,7 @@ pub(crate) fn utc_stamp() -> String {
 fn parse_args() -> Config {
     let mut paths = dsconfig::paths::Paths::current();
     let mut seconds = None;
+    let mut relay = None;
     let mut trace = false;
     let mut lenient = false;
     let mut debug = false;
@@ -378,6 +383,8 @@ fn parse_args() -> Config {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
+            "--relay-continue" => relay = Some(true),
+            "--relay-newgame" => relay = Some(false),
             "--trace" => trace = true,
             "--lenient" => lenient = true,
             "--debug" => debug = true,
@@ -475,6 +482,7 @@ fn parse_args() -> Config {
         game_problem,
         game_unset,
         seconds,
+        relay,
         trace,
         lenient,
         debug,
@@ -1058,6 +1066,8 @@ pub fn shutdown(code: i32) -> ! {
     gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
+    // (And the pipelines used since the uses' last write, `pipeuse::flush_on_exit`.)
+    gpu::pipeuse::flush_on_exit();
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
     pgo_write();
@@ -1176,6 +1186,14 @@ This happens when other software takes that range. Restart the PC and try again.
     if let Some(stage) = cfg.prepare_play {
         prepplay::setup(stage, &mut cfg);
     }
+    // The measurement relay: bounded by `--seconds`, its presses only (before any thread starts).
+    if cfg.relay.is_some() {
+        if cfg.seconds.is_none() {
+            eprintln!("--relay-continue/--relay-newgame needs --seconds");
+            std::process::exit(EXIT_EARLY as i32);
+        }
+        prepplay::relay_setup();
+    }
     PATHS.set(cfg.paths.clone()).ok();
     HEADLESS.store(cfg.headless, std::sync::atomic::Ordering::Relaxed);
     // (The run's own logs folder: the self-play's log is among the player's.)
@@ -1244,6 +1262,12 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     game::set(cfg.source.clone());
     prepplay::start();
+    if let Some(resume) = cfg.relay {
+        if let Err(e) = prepplay::start_relay(resume) {
+            error!("relay: {e}");
+            shutdown(prepplay::EXIT_FAILED);
+        }
+    }
     exception::install();
     heapsites::start();
     recslab::start();
@@ -1619,9 +1643,30 @@ This happens when other software takes that range. Restart the PC and try again.
     // (Time in which this loop did not run, the PC asleep or the process held: not counted
     // against the time limit; an overnight sleep had ended a preparation's step at its limit.)
     let (mut slept, mut last_tick) = (Duration::ZERO, Instant::now());
+    // Testing only (`DS_LIVE_STATS=1`, the test dashboard): `live.txt` in the run folder, rewritten
+    // every tick (0.25 s) with "<ms since start> <flips> <draws>", as on Linux.
+    let live_stats = std::env::var("DS_LIVE_STATS").ok().as_deref() == Some("1");
     loop {
         std::thread::sleep(Duration::from_millis(250));
         ticks += 1;
+        if live_stats {
+            use std::sync::atomic::Ordering::Relaxed;
+            let line = format!("{} {} {}\n", start.elapsed().as_millis(), gpu::FRAMES.load(Relaxed), gpu::cp::DRAWS.load(Relaxed));
+            let tmp = cfg.run_dir.join("live.txt.tmp");
+            if std::fs::write(&tmp, line).is_ok() {
+                let _ = std::fs::rename(&tmp, cfg.run_dir.join("live.txt"));
+            }
+        }
+        // The relay's end: its result is the exit status (screenshots written first).
+        if cfg.relay.is_some() {
+            let result = prepplay::RELAY_RESULT.load(std::sync::atomic::Ordering::Acquire);
+            if result >= 0 {
+                info!("relay finished (status {result})");
+                hle::libs::videoout::wait_shots();
+                quit::wait_for_saves();
+                shutdown(result);
+            }
+        }
         let gap = last_tick.elapsed();
         last_tick = Instant::now();
         if gap > Duration::from_secs(10) {

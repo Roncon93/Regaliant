@@ -25,9 +25,22 @@ impl LockStat {
         }
         let t = std::time::Instant::now();
         let g = m.lock();
+        let ns = t.elapsed().as_nanos() as u64;
         self.waits.fetch_add(1, Ordering::Relaxed);
-        self.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.ns.fetch_add(ns, Ordering::Relaxed);
+        // (While the timeline records, long waits show on the thread's track. Out of line:
+        // with the span's formatting here `lock` stopped being inlined, and the fat-LTO build's
+        // inlining shifted ~1 MB of code (P569-P572 against P568, same profile and flags).)
+        if ns >= 50_000 {
+            self.long_wait(ns);
+        }
         g
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn long_wait(&self, ns: u64) {
+        super::timeline::span_ago(ns / 1000, || format!("wait: {} lock", self.name));
     }
 
     /// `m.read()`, counting the wait when a writer holds it.

@@ -5,6 +5,41 @@
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
+
+/// Time spent in the kernel's mapping calls (mmap, munmap, mprotect, madvise) by this thread, in ns
+/// (`take_kernel_ns`): what part of a mapping change's hold under `resident::remap_guard_for` is
+/// the kernel's (2026-12-07: the hold grew from ~30 to 200-330 us a change over an hour of play
+/// with the mapping table and the import list no longer walked whole, P627).
+thread_local! {
+    static KERNEL_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn kernel_timed<R>(f: impl FnOnce() -> R) -> R {
+    let t = std::time::Instant::now();
+    let r = f();
+    let ns = t.elapsed().as_nanos() as u64;
+    KERNEL_NS.with(|c| c.set(c.get().wrapping_add(ns)));
+    r
+}
+
+/// This thread's time in the kernel's mapping calls since the last call (ns).
+pub(crate) fn take_kernel_ns() -> u64 {
+    KERNEL_NS.with(|c| c.replace(0))
+}
+
+pub(crate) unsafe fn k_mmap(a: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void {
+    kernel_timed(|| unsafe { libc::mmap(a, n, prot, flags, fd, off) })
+}
+pub(crate) unsafe fn k_munmap(a: *mut c_void, n: usize) -> i32 {
+    kernel_timed(|| unsafe { libc::munmap(a, n) })
+}
+pub(crate) unsafe fn k_mprotect(a: *mut c_void, n: usize, prot: i32) -> i32 {
+    kernel_timed(|| unsafe { libc::mprotect(a, n, prot) })
+}
+pub(crate) unsafe fn k_madvise(a: *mut c_void, n: usize, advice: i32) -> i32 {
+    kernel_timed(|| unsafe { libc::madvise(a, n, advice) })
+}
 pub type HANDLE = *mut c_void;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const MEM_COMMIT: u32 = 0x1000;
@@ -44,6 +79,23 @@ fn prot(p: u32) -> i32 {
 fn writable(p: u32) -> bool {
     prot(p) & libc::PROT_WRITE != 0
 }
+/// The host protection of a page of a region: watched pages lose `PROT_WRITE` (their first
+/// write faults and is recorded) unless the kernel write watch tracks them (`kww`).
+fn host_prot(protection: u32, watch: bool) -> i32 {
+    if watch && super::kww::get().is_none() {
+        prot(protection) & !libc::PROT_WRITE
+    } else {
+        prot(protection)
+    }
+}
+/// After [a, e) of a watched region was committed with `protection`: the kernel write watch
+/// registers and write-protects it (no page of it reads as written). False on failure.
+fn kww_committed(a: usize, e: usize, protection: u32) -> bool {
+    match super::kww::get() {
+        Some(k) if prot(protection) != 0 => k.protect(a, e - a),
+        _ => true,
+    }
+}
 #[derive(Clone)]
 struct Region {
     end: usize,
@@ -56,12 +108,34 @@ struct Region {
 struct Maps {
     regions: BTreeMap<usize, Region>,
     dirty: BTreeSet<usize>,
+    /// Each allocation base: the furthest end of any region ever given it (`own`). Every region
+    /// of an allocation starts at or after its base, so [base, this) holds all of them: what
+    /// finding an allocation's regions walks (`alloc_end`), not the whole table. (Placeholder
+    /// splits, view unmaps and whole releases walked every region of the process until
+    /// 2026-12-07: `isolate` splits twice for each new guest mapping, and with the table at
+    /// ~100,000 regions late in a session each mapping change held every take ~300 us, P628.)
+    extents: BTreeMap<usize, usize>,
 }
 static MAPS: Mutex<Maps> = Mutex::new(Maps {
     regions: BTreeMap::new(),
     dirty: BTreeSet::new(),
+    extents: BTreeMap::new(),
 });
 impl Maps {
+    /// Regions up to `end` now belong (or may) to the allocation at `base`.
+    fn own(&mut self, base: usize, end: usize) {
+        let e = self.extents.entry(base).or_insert(end);
+        *e = (*e).max(end);
+    }
+    /// Where the regions of the allocation at `base` end at the latest (the table's end when
+    /// none was recorded).
+    fn alloc_end(&self, base: usize) -> usize {
+        self.extents.get(&base).copied().unwrap_or(usize::MAX)
+    }
+    /// The furthest end of the regions of the allocation at `base`.
+    fn alloc_max_end(&self, base: usize) -> Option<usize> {
+        self.regions.range(base..self.alloc_end(base).max(base + 1)).filter(|(_, v)| v.allocation == base).map(|(_, v)| v.end).max()
+    }
     fn find(&self, at: usize) -> Option<(usize, &Region)> {
         self.regions
             .range(..=at)
@@ -89,11 +163,28 @@ impl Maps {
             self.regions.insert(a, r);
         }
     }
+    /// Forgets [a, e): only the entries inside are visited. (`retain` walked every region and
+    /// written page of the process at each mapping change, under the guard every take waits
+    /// for: the table grows over a session, and a change's hold with it, 41 -> 358 us in 13
+    /// minutes of play on the Steam machine, P625 2026-12-07.)
     fn remove(&mut self, a: usize, e: usize) {
         self.split(a);
         self.split(e);
-        self.regions.retain(|&s, _| s < a || s >= e);
-        self.dirty.retain(|&s| s < a || s >= e);
+        let starts: Vec<usize> = self.regions.range(a..e).map(|(&s, _)| s).collect();
+        for s in starts {
+            self.regions.remove(&s);
+        }
+        self.forget_dirty(a, e);
+    }
+    /// The written pages of [a, e) forgotten (visiting only those).
+    fn forget_dirty(&mut self, a: usize, e: usize) {
+        if a >= e {
+            return;
+        }
+        let pages: Vec<usize> = self.dirty.range(a..e).copied().collect();
+        for p in pages {
+            self.dirty.remove(&p);
+        }
     }
 }
 #[repr(C)]
@@ -154,14 +245,15 @@ pub unsafe fn VirtualAlloc(
                 r.allocation = a;
                 r.watch = flags & MEM_WRITE_WATCH != 0;
             }
+            maps.own(a, e);
         }
         for (&s, r) in maps.regions.range_mut(a..e) {
-            let access = if commit {
-                prot(protection) & if r.watch { !libc::PROT_WRITE } else { -1 }
-            } else {
-                0
-            };
-            if unsafe { libc::mprotect(s as *mut _, r.end - s, access) } != 0 {
+            let access = if commit { host_prot(protection, r.watch) } else { 0 };
+            let access = if r.mapped && super::dmabuf::is_view(s) { access & !libc::PROT_EXEC } else { access };
+            if unsafe { k_mprotect(s as *mut _, r.end - s, access) } != 0 {
+                return failure();
+            }
+            if commit && r.watch && !kww_committed(s, r.end, protection) {
                 return failure();
             }
             r.committed = commit;
@@ -170,13 +262,9 @@ pub unsafe fn VirtualAlloc(
         return a as *mut _;
     }
     let watch = flags & MEM_WRITE_WATCH != 0;
-    let access = if commit {
-        prot(protection) & if watch { !libc::PROT_WRITE } else { -1 }
-    } else {
-        0
-    };
+    let access = if commit { host_prot(protection, watch) } else { 0 };
     let p = unsafe {
-        libc::mmap(
+        k_mmap(
             a as *mut _,
             e - a,
             access,
@@ -193,11 +281,18 @@ pub unsafe fn VirtualAlloc(
     }
     if a != 0 && p as usize != a {
         unsafe {
-            libc::munmap(p, e - a);
+            k_munmap(p, e - a);
         }
         return failure();
     }
     let at = p as usize;
+    if commit && watch && !kww_committed(at, at + e - a, protection) {
+        unsafe {
+            k_munmap(p, e - a);
+        }
+        return failure();
+    }
+    maps.own(at, at + e - a);
     maps.regions.insert(
         at,
         Region {
@@ -229,12 +324,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
         return 0;
     };
     let end = if size == 0 {
-        maps.regions
-            .values()
-            .filter(|v| v.allocation == r.allocation)
-            .map(|r| r.end)
-            .max()
-            .unwrap_or(r.end)
+        maps.alloc_max_end(r.allocation).unwrap_or(r.end)
     } else {
         let Some((_, e)) = bounds(a, size) else {
             return 0;
@@ -257,7 +347,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
             return 0;
         }
         let p = unsafe {
-            libc::mmap(
+            k_mmap(
                 address,
                 end - a,
                 0,
@@ -270,6 +360,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
             return 0;
         }
         maps.remove(a, end);
+        maps.own(a, end);
         maps.regions.insert(
             a,
             Region {
@@ -296,6 +387,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                 return 0;
             }
             maps.remove(a, end);
+            maps.own(a, end);
             maps.regions.insert(
                 a,
                 Region {
@@ -308,19 +400,25 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                 },
             );
         } else {
-            for (&s, r) in maps.regions.iter_mut() {
+            let hi = maps.alloc_end(r_allocation).max(r_allocation + 1);
+            let mut owned: Vec<(usize, usize)> = Vec::new();
+            for (&s, r) in maps.regions.range_mut(r_allocation..hi) {
                 if !r.committed && r.allocation == r_allocation {
                     r.allocation = s;
+                    owned.push((s, r.end));
                 }
+            }
+            for (s, e) in owned {
+                maps.own(s, e);
             }
         }
         return 1;
     }
     if flags & MEM_DECOMMIT != 0 {
-        if unsafe { libc::mprotect(address, end - a, 0) } != 0 {
+        if unsafe { k_mprotect(address, end - a, 0) } != 0 {
             return 0;
         }
-        if unsafe { libc::madvise(address, end - a, libc::MADV_DONTNEED) } != 0 {
+        if unsafe { k_madvise(address, end - a, libc::MADV_DONTNEED) } != 0 {
             return 0;
         }
         maps.split(a);
@@ -329,10 +427,10 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
             r.committed = false;
             r.protection = PAGE_NOACCESS;
         }
-        maps.dirty.retain(|&p| p < a || p >= end);
+        maps.forget_dirty(a, end);
         return 1;
     }
-    if flags & MEM_RELEASE != 0 && unsafe { libc::munmap(address, end - a) } == 0 {
+    if flags & MEM_RELEASE != 0 && unsafe { k_munmap(address, end - a) } == 0 {
         maps.remove(a, end);
         1
     } else {
@@ -355,7 +453,7 @@ pub unsafe fn VirtualProtect(
                 *old = PAGE_READWRITE;
             }
         }
-        return (unsafe { libc::mprotect(a as *mut _, e - a, prot(protection)) } == 0) as i32;
+        return (unsafe { k_mprotect(a as *mut _, e - a, prot(protection)) } == 0) as i32;
     }
     if !old.is_null() {
         unsafe {
@@ -365,15 +463,18 @@ pub unsafe fn VirtualProtect(
     maps.split(a);
     maps.split(e);
     for (&s, r) in maps.regions.range_mut(a..e) {
-        if unsafe {
-            libc::mprotect(
-                s as *mut _,
-                r.end - s,
-                prot(protection) & if r.watch { !libc::PROT_WRITE } else { -1 },
-            )
-        } != 0
-        {
+        let access = host_prot(protection, r.watch);
+        let access = if r.mapped && super::dmabuf::is_view(s) { access & !libc::PROT_EXEC } else { access };
+        if unsafe { k_mprotect(s as *mut _, r.end - s, access) } != 0 {
             return 0;
+        }
+        // (Registration only: a protection change keeps the pages' written state.)
+        if r.watch && r.committed && prot(protection) != 0 {
+            if let Some(k) = super::kww::get() {
+                if !k.register(s, r.end - s) {
+                    return 0;
+                }
+            }
         }
         r.protection = protection;
     }
@@ -481,11 +582,17 @@ pub unsafe fn CreateFileMappingW(
     lo: u32,
     _name: *const u16,
 ) -> HANDLE {
+    let len = ((hi as u64) << 32) | lo as u64;
+    // (Driver-owned memory where the GPU must import it cheaply: `super::dmabuf`.)
+    if super::dmabuf::wanted_now() {
+        if let Some(h) = super::dmabuf::create(len) {
+            return h as HANDLE;
+        }
+    }
     let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return failure();
     }
-    let len = ((hi as u64) << 32) | lo as u64;
     if unsafe { libc::ftruncate(fd, len as i64) } != 0 {
         unsafe {
             libc::close(fd);
@@ -517,21 +624,29 @@ pub unsafe fn MapViewOfFile3(
     } else {
         libc::MAP_FIXED_NOREPLACE
     };
-    let p = unsafe {
-        libc::mmap(
-            a as _,
-            size,
-            prot(protection),
-            libc::MAP_SHARED | fixed,
-            section as i32 - 1,
-            off as i64,
-        )
+    let p = if super::dmabuf::is_handle(section as usize) {
+        match super::dmabuf::map(section as usize, a, off, size, prot(protection), fixed) {
+            Some(p) => p as *mut c_void,
+            None => libc::MAP_FAILED,
+        }
+    } else {
+        unsafe {
+            k_mmap(
+                a as _,
+                size,
+                prot(protection),
+                libc::MAP_SHARED | fixed,
+                section as i32 - 1,
+                off as i64,
+            )
+        }
     };
     if p == libc::MAP_FAILED {
         return MEMORY_MAPPED_VIEW_ADDRESS { Value: failure() };
     }
     let s = p as usize;
     maps.remove(s, s + size);
+    maps.own(s, s + size);
     maps.regions.insert(
         s,
         Region {
@@ -544,6 +659,18 @@ pub unsafe fn MapViewOfFile3(
         },
     );
     MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
+}
+/// Runs `f` holding the mapping table's lock: no VirtualProtect, view change or write-watch
+/// protection meanwhile (`vma_rejoin`; taken after `resident::remap_guard`, as view changes do).
+pub(crate) fn with_maps<R>(f: impl FnOnce() -> R) -> R {
+    let _maps = MAPS.lock();
+    f()
+}
+
+/// The mapping table's size: (regions, written pages recorded) (diagnosis).
+pub(crate) fn table_sizes() -> (usize, usize) {
+    let maps = MAPS.lock();
+    (maps.regions.len(), maps.dirty.len())
 }
 pub unsafe fn UnmapViewOfFile2(
     _process: HANDLE,
@@ -558,16 +685,10 @@ pub unsafe fn UnmapViewOfFile2(
     if a != s {
         return 0;
     }
-    r.end = maps
-        .regions
-        .values()
-        .filter(|v| v.allocation == r.allocation)
-        .map(|v| v.end)
-        .max()
-        .unwrap_or(r.end);
+    r.end = maps.alloc_max_end(r.allocation).unwrap_or(r.end);
     if flags & MEM_PRESERVE_PLACEHOLDER != 0 {
         let p = unsafe {
-            libc::mmap(
+            k_mmap(
                 view.Value,
                 r.end - a,
                 0,
@@ -579,6 +700,7 @@ pub unsafe fn UnmapViewOfFile2(
         if p == libc::MAP_FAILED {
             return 0;
         }
+        super::dmabuf::unmapped(a, r.end);
         maps.remove(a, r.end);
         maps.regions.insert(
             a,
@@ -591,9 +713,10 @@ pub unsafe fn UnmapViewOfFile2(
         );
         1
     } else {
-        if unsafe { libc::munmap(view.Value, r.end - a) } != 0 {
+        if unsafe { k_munmap(view.Value, r.end - a) } != 0 {
             return 0;
         }
+        super::dmabuf::unmapped(a, r.end);
         maps.remove(a, r.end);
         1
     }
@@ -613,7 +736,7 @@ pub fn mapping_allows(address: usize, write: bool) -> bool {
                     libc::PROT_READ
                 }
                 != 0
-            && !(write && r.watch)
+            && !(write && r.watch && super::kww::get().is_none())
     })
 }
 
@@ -628,9 +751,10 @@ pub fn write_watch_fault(address: usize) -> bool {
         return false;
     }
     let access = prot(r.protection);
-    if unsafe { libc::mprotect(page as _, PAGE, access) } != 0 {
+    if unsafe { k_mprotect(page as _, PAGE, access) } != 0 {
         return false;
     }
+    super::vma_rejoin::touched(page as u64, PAGE as u64);
     maps.dirty.insert(page);
     true
 }
@@ -655,6 +779,9 @@ pub unsafe fn GetWriteWatch(
     if !r.watch || !maps.owns(a, e) {
         return libc::EINVAL as u32;
     }
+    if let Some(k) = super::kww::get() {
+        return unsafe { kernel_write_watch(k, maps, flags & 1 != 0, a, e, pages, count, granularity) };
+    }
     let dirty: Vec<_> = maps.dirty.range(a..e).copied().collect();
     let cap = unsafe { *count };
     unsafe {
@@ -678,17 +805,83 @@ pub unsafe fn GetWriteWatch(
         for (&s, r) in maps.regions.range(a..e) {
             if r.committed
                 && unsafe {
-                    libc::mprotect(s as _, r.end - s, prot(r.protection) & !libc::PROT_WRITE)
+                    k_mprotect(s as _, r.end - s, prot(r.protection) & !libc::PROT_WRITE)
                 } != 0
             {
                 return unsafe { GetLastError() };
             }
+            super::vma_rejoin::touched(s as u64, (r.end - s) as u64);
         }
-        maps.dirty.retain(|&p| p < a || p >= e);
+        maps.forget_dirty(a, e);
+    }
+    0
+}
+/// `GetWriteWatch` over the kernel write watch (`kww`): the written pages of the committed
+/// watched regions in [a, e), plus any recorded by the mprotect path (`maps.dirty`). With
+/// `reset` the scan re-protects them; pages that do not fit the caller's array stay recorded
+/// in `maps.dirty`, so none is lost to ERROR_NOT_ENOUGH_MEMORY. The scans run without the
+/// mapping table's lock (each takes microseconds, but other threads' takes and every
+/// VirtualAlloc/VirtualProtect queued behind it: ~4 ms takes on an RX 9060 XT); a part whose
+/// mapping changed meanwhile, so that its scan fails, counts as written throughout.
+unsafe fn kernel_write_watch(
+    k: &super::kww::Kww,
+    maps: parking_lot::MutexGuard<'_, Maps>,
+    reset: bool,
+    a: usize,
+    e: usize,
+    pages: *mut *mut c_void,
+    count: *mut usize,
+    granularity: *mut u32,
+) -> u32 {
+    let parts: Vec<(usize, usize)> = maps
+        .regions
+        .range(..e)
+        .rev()
+        .take_while(|(_, r)| r.end > a)
+        .filter(|(_, r)| r.watch && r.committed && prot(r.protection) != 0)
+        .map(|(&s, r)| (s.max(a), r.end.min(e)))
+        .collect();
+    let mut dirty: Vec<usize> = maps.dirty.range(a..e).copied().collect();
+    drop(maps);
+    for (s, t) in parts {
+        let mark = dirty.len();
+        if !k.scan(s, t, reset, &mut dirty) {
+            dirty.truncate(mark);
+            dirty.extend((s..t).step_by(PAGE));
+        }
+    }
+    let mut maps = MAPS.lock();
+    dirty.sort_unstable();
+    dirty.dedup();
+    let cap = unsafe { *count };
+    unsafe {
+        *granularity = PAGE as u32;
+        *count = dirty.len();
+    }
+    if dirty.len() > cap || (pages.is_null() && !dirty.is_empty()) {
+        // (A reset scan already re-protected them: keep them for the next query.)
+        maps.dirty.extend(dirty.iter().copied());
+        return if dirty.len() > cap { libc::ENOSPC as u32 } else { libc::EINVAL as u32 };
+    }
+    for (i, p) in dirty.iter().enumerate() {
+        unsafe {
+            *pages.add(i) = *p as _;
+        }
+    }
+    // (A non-reset query leaves the kernel's bits set, so it loses nothing it reported; a reset
+    // forgets only what it reported, not pages recorded while the scans ran unlocked.)
+    if reset {
+        for p in &dirty {
+            maps.dirty.remove(p);
+        }
     }
     0
 }
 pub unsafe fn CloseHandle(h: HANDLE) -> i32 {
+    if super::dmabuf::is_handle(h as usize) {
+        super::dmabuf::close(h as usize);
+        return 1;
+    }
     if h as isize > 0 {
         (unsafe { libc::close(h as i32 - 1) } == 0) as i32
     } else {
@@ -738,10 +931,35 @@ pub unsafe fn WaitOnAddress(
     unsafe { wait_on_address(address, compare, size, ms, return_on_wake) }
 }
 
+/// Threads in `wait_on_address` by address (8-byte words share a bucket: a label's waker wakes
+/// both halves): `WakeByAddressAll` makes its futex call only when one may wait there. The
+/// graphics CP wakes at every label it writes and every promise it submits, and those calls, with
+/// no one waiting as a rule, were ~0.7% of its samples (P78, 2026-12-02). (The waiter counts
+/// itself before it compares; the waker fences after its change before it reads the count: a
+/// waker that finds none ran before the count, and the waiter's compare then sees the change. A
+/// wake that changes no word, a promise, is lost before the waiter's futex call either way.)
+static WAITERS: [std::sync::atomic::AtomicU32; 64] = [const { std::sync::atomic::AtomicU32::new(0) }; 64];
+
+#[inline]
+fn waiters(address: *const c_void) -> &'static std::sync::atomic::AtomicU32 {
+    &WAITERS[((address as usize >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & 63]
+}
+
+struct Waiting(&'static std::sync::atomic::AtomicU32);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 unsafe fn wait_on_address(address: *const c_void, compare: *const c_void, size: usize, ms: u32, return_on_wake: bool) -> i32 {
     if !matches!(size, 1 | 2 | 4 | 8) {
         return 0;
     }
+    let counted = waiters(address);
+    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _waiting = Waiting(counted);
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(if ms == INFINITE { 86_400_000 } else { ms } as u64);
     loop {
@@ -783,6 +1001,10 @@ unsafe fn wait_on_address(address: *const c_void, compare: *const c_void, size: 
     }
 }
 pub unsafe fn WakeByAddressAll(address: *const c_void) {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if waiters(address).load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
     unsafe {
         libc::syscall(
             libc::SYS_futex,
@@ -837,13 +1059,38 @@ pub unsafe fn ReadProcessMemory(
         iov_base: base as _,
         iov_len: size,
     };
-    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-    if !read.is_null() {
-        unsafe {
-            *read = n.max(0) as usize;
+    let mut n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) }.max(0) as usize;
+    // Driver-owned guest memory (`dmabuf`) is a PFN mapping, which process_vm_readv cannot
+    // read: copied directly while it is committed and readable (a text hook's strings had read
+    // as empty, and the self-play never saw the title start).
+    if n < size {
+        let ok = direct_readable(base as usize + n, base as usize + size);
+        if ok > 0 {
+            unsafe { std::ptr::copy_nonoverlapping((base as *const u8).add(n), (to as *mut u8).add(n), ok) };
+            n += ok;
         }
     }
-    (n == size as isize) as i32
+    if !read.is_null() {
+        unsafe {
+            *read = n;
+        }
+    }
+    (n == size) as i32
+}
+
+/// How many bytes from `a` (up to `e`) lie in readable, committed views of driver-owned
+/// memory (`dmabuf`), which a plain load reads.
+fn direct_readable(a: usize, e: usize) -> usize {
+    let maps = MAPS.lock();
+    let mut p = a;
+    while p < e {
+        let Some((_, r)) = maps.find(p) else { break };
+        if !(r.mapped && r.committed && prot(r.protection) & libc::PROT_READ != 0 && r.protection & PAGE_GUARD == 0 && super::dmabuf::is_view(p)) {
+            break;
+        }
+        p = r.end.min(e);
+    }
+    p - a
 }
 pub unsafe fn GetEnvironmentVariableW(name: *const u16, out: *mut u16, size: u32) -> u32 {
     let mut n = 0;
@@ -908,6 +1155,10 @@ pub struct PROCESS_MEMORY_COUNTERS {
 pub struct PROCESS_MEMORY_COUNTERS_EX {
     pub base: PROCESS_MEMORY_COUNTERS,
     pub PrivateUsage: usize,
+}
+/// No mapped-file names here (Windows' reservation diagnostics only): 0 characters.
+pub unsafe fn K32GetMappedFileNameW(_h: HANDLE, _addr: *const core::ffi::c_void, _name: *mut u16, _size: u32) -> u32 {
+    0
 }
 pub unsafe fn GetProcessMemoryInfo(
     _h: HANDLE,
@@ -1053,9 +1304,9 @@ pub mod Win32 {
         }
         pub mod ProcessStatus {
             pub use super::super::super::{
-                GetProcessMemoryInfo, K32EmptyWorkingSet, K32GetWsChangesEx, K32InitializeProcessForWsWatch, K32QueryWorkingSet,
-                PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_EX_INFORMATION, PSAPI_WS_WATCH_INFORMATION_EX,
-                QueryWorkingSetEx,
+                GetProcessMemoryInfo, K32EmptyWorkingSet, K32GetMappedFileNameW, K32GetWsChangesEx, K32InitializeProcessForWsWatch,
+                K32QueryWorkingSet, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_EX_INFORMATION,
+                PSAPI_WS_WATCH_INFORMATION_EX, QueryWorkingSetEx,
             };
         }
         pub mod LibraryLoader {
@@ -1180,12 +1431,107 @@ pub unsafe fn QueryThreadCycleTime(_h: HANDLE, _cycles: *mut u64) -> i32 {
 }
 pub const RelationProcessorCore: i32 = 0;
 pub const RelationCache: i32 = 2;
-pub unsafe fn GetLogicalProcessorInformationEx(
-    _relation: i32,
-    _buffer: *mut c_void,
-    _len: *mut u32,
-) -> i32 {
-    0
+/// The physical cores (RelationProcessorCore) or the caches (RelationCache) of logical CPUs 0-63
+/// from sysfs, as Windows' SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records (processor group 0) for
+/// `gpu::prio`'s core and cache placement. Until 2026-12-05 this returned nothing on Linux, so
+/// placements by core (`prio::own_core`) never happened here. A core's EfficiencyClass is 1 for
+/// the CPUs of a hybrid Intel processor's performance cores (`/sys/devices/cpu_core/cpus`), 0
+/// otherwise (as Windows reports a processor of one kind).
+pub unsafe fn GetLogicalProcessorInformationEx(relation: i32, buffer: *mut c_void, len: *mut u32) -> i32 {
+    let records = processor_records(relation);
+    let need = records.len() as u32;
+    if buffer.is_null() || len.is_null() || unsafe { *len } < need {
+        if !len.is_null() {
+            unsafe { *len = need };
+        }
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(records.as_ptr(), buffer as *mut u8, records.len());
+        *len = need;
+    }
+    (need > 0) as i32
+}
+
+/// `GetLogicalProcessorInformationEx`'s records for `relation`, built from sysfs.
+fn processor_records(relation: i32) -> Vec<u8> {
+    let cpu_dir = |cpu: usize| format!("/sys/devices/system/cpu/cpu{cpu}");
+    let read = |p: String| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+    let cpus: Vec<usize> = (0..64).filter(|&c| std::path::Path::new(&cpu_dir(c)).exists()).collect();
+    // Sorted distinct masks of the CPUs sharing a core (or a cache), each once.
+    let mut groups: Vec<(u64, [u8; 2])> = Vec::new();
+    let mut add = |mask: u64, tag: [u8; 2]| {
+        if mask != 0 && !groups.iter().any(|g| g.0 == mask && g.1 == tag) {
+            groups.push((mask, tag));
+        }
+    };
+    if relation == RelationProcessorCore {
+        let performance = read("/sys/devices/cpu_core/cpus".into()).map(|s| cpu_list_mask(&s));
+        for &c in &cpus {
+            let mask = read(format!("{}/topology/thread_siblings_list", cpu_dir(c))).map_or(1u64 << c, |s| cpu_list_mask(&s));
+            let class = performance.is_some_and(|p| p & mask != 0) as u8;
+            add(mask, [class, 0]);
+        }
+    } else if relation == RelationCache {
+        for &c in &cpus {
+            for i in 0..8 {
+                let dir = format!("{}/cache/index{i}", cpu_dir(c));
+                let Some(level) = read(format!("{dir}/level")).and_then(|s| s.parse::<u8>().ok()) else { break };
+                let kind = match read(format!("{dir}/type")).as_deref() {
+                    Some("Instruction") => 1u8,
+                    Some("Data") => 2,
+                    _ => 0, // CacheUnified
+                };
+                if let Some(mask) = read(format!("{dir}/shared_cpu_list")).map(|s| cpu_list_mask(&s)) {
+                    add(mask, [level, kind]);
+                }
+            }
+        }
+    } else {
+        return Vec::new();
+    }
+    groups.sort_by_key(|g| (g.0.trailing_zeros(), g.1));
+    let mut out = Vec::new();
+    for (mask, tag) in groups {
+        if relation == RelationProcessorCore {
+            // Relationship, Size, PROCESSOR_RELATIONSHIP { Flags (LTP_PC_SMT), EfficiencyClass,
+            // Reserved[20], GroupCount 1, GroupMask[0] { Mask, Group 0, Reserved[3] } }.
+            let mut r = [0u8; 48];
+            r[0..4].copy_from_slice(&(RelationProcessorCore as u32).to_le_bytes());
+            r[4..8].copy_from_slice(&48u32.to_le_bytes());
+            r[8] = (mask.count_ones() > 1) as u8;
+            r[9] = tag[0];
+            r[30..32].copy_from_slice(&1u16.to_le_bytes());
+            r[32..40].copy_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&r);
+        } else {
+            // Relationship, Size, CACHE_RELATIONSHIP { Level, Associativity, LineSize, CacheSize,
+            // Type, Reserved[18], GroupCount 1, GroupMask { Mask, Group 0, Reserved[3] } }.
+            let mut r = [0u8; 56];
+            r[0..4].copy_from_slice(&(RelationCache as u32).to_le_bytes());
+            r[4..8].copy_from_slice(&56u32.to_le_bytes());
+            r[8] = tag[0];
+            r[16..20].copy_from_slice(&(tag[1] as u32).to_le_bytes());
+            r[38..40].copy_from_slice(&1u16.to_le_bytes());
+            r[40..48].copy_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&r);
+        }
+    }
+    out
+}
+
+/// A sysfs CPU list ("0-3,8,10-11") as a mask of CPUs 0-63.
+fn cpu_list_mask(s: &str) -> u64 {
+    let mut m = 0u64;
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+            for c in a..=b.min(63) {
+                m |= 1u64 << c;
+            }
+        }
+    }
+    m
 }
 pub const THREAD_GET_CONTEXT: u32 = 0;
 pub const THREAD_SUSPEND_RESUME: u32 = 0;

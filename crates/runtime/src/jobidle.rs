@@ -147,6 +147,82 @@ pub fn wake_label() {
     }
 }
 
+/// `DS_JOB_KICK=<n>` (Linux, default 0: off): an idle worker's sleep is a futex wait, and a
+/// worker that starts a job (`run_hook`) ends up to `n` sleeps early. A job that pushes others
+/// leaves them in the queues where, today, only a worker's next look after its sleep (~0.55 ms)
+/// finds them; 29% of the jobs of a P582 walk ran after a sleep (t582-1). A kicked worker that
+/// finds a job kicks the next in turn, so the hands follow the work without polling (the
+/// polling settings, `DS_JOB_SLEEP=100` and a watcher, lost at P538).
+#[cfg(target_os = "linux")]
+mod kick {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    static SLEEPERS: AtomicU32 = AtomicU32::new(0);
+    /// [kicks that woke someone, sleeps ended early, jobs found after a sleep that ran out (no
+    /// kick came)].
+    pub static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// The count without `DS_JOB_KICK` (`set_default`: 1 with AMD on Linux).
+    static DEFAULT: AtomicU32 = AtomicU32::new(0);
+
+    fn from_env() -> Option<u32> {
+        static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        *N.get_or_init(|| {
+            let n = std::env::var("DS_JOB_KICK").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.min(16));
+            if let Some(n) = n.filter(|&n| n > 0) {
+                crate::info!("idle job workers sleep on a futex, and a worker starting a job wakes up to {n} of them (DS_JOB_KICK)");
+            }
+            n
+        })
+    }
+
+    pub fn count() -> u32 {
+        from_env().unwrap_or_else(|| DEFAULT.load(Ordering::Relaxed))
+    }
+
+    /// AMD on Linux (P584 against P639, four rotating rounds: 59.65 / 51.95 against
+    /// 59.525 / 51.53): one kick by default; `DS_JOB_KICK=0` turns it off.
+    pub fn set_default(n: u32) {
+        DEFAULT.store(n, Ordering::Relaxed);
+        if from_env().is_none() && n > 0 {
+            crate::info!("idle job workers sleep on a futex, and a worker starting a job wakes up to {n} of them (AMD on Linux by default; DS_JOB_KICK=0 off)");
+        }
+    }
+
+    /// Sleeps up to `us` microseconds or until kicked (true: kicked).
+    pub fn sleep(us: u64) -> bool {
+        let w = WORD.load(Ordering::Acquire);
+        SLEEPERS.fetch_add(1, Ordering::SeqCst);
+        let ts = libc::timespec { tv_sec: (us / 1_000_000) as libc::time_t, tv_nsec: ((us % 1_000_000) * 1000) as libc::c_long };
+        let r = unsafe { libc::syscall(libc::SYS_futex, WORD.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, w, &ts as *const libc::timespec, std::ptr::null::<u32>(), 0) };
+        SLEEPERS.fetch_sub(1, Ordering::SeqCst);
+        if r == 0 {
+            STATS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        r == 0
+    }
+
+    /// Wakes up to `count()` sleepers (none asleep: nothing); true if it woke someone.
+    pub fn kick() -> bool {
+        if SLEEPERS.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        WORD.fetch_add(1, Ordering::Release);
+        let r = unsafe { libc::syscall(libc::SYS_futex, WORD.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, count() as i32, std::ptr::null::<libc::timespec>(), std::ptr::null::<u32>(), 0) };
+        if r > 0 {
+            STATS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        r > 0
+    }
+}
+
+/// `DS_JOB_KICK`'s default with AMD on Linux (`gpu::vk`).
+#[cfg(target_os = "linux")]
+pub fn set_kick_default() {
+    kick::set_default(1);
+}
+
 /// A worker's streak without work.
 #[derive(Clone, Copy, Default)]
 struct Streak {
@@ -158,10 +234,12 @@ struct Streak {
     slept: bool,
     /// Its own cycles at the streak's start (`DS_IDLE_CENSUS=1`).
     cycles: u64,
+    /// Its last sleep ran out (`DS_JOB_KICK`: no kick ended it).
+    timed_out: bool,
 }
 
 thread_local! {
-    static STREAK: Cell<Streak> = const { Cell::new(Streak { since: 0, watching: 0, slept: false, cycles: 0 }) };
+    static STREAK: Cell<Streak> = const { Cell::new(Streak { since: 0, watching: 0, slept: false, cycles: 0, timed_out: false }) };
 }
 
 /// Called once the hooks are installed.
@@ -222,16 +300,33 @@ fn nothing_found() {
     }
     let t = std::time::Instant::now();
     let d = std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1));
-    match my_slot().filter(|_| wake_mode() > 0) {
-        Some(s) => {
-            ASLEEP.fetch_or(1u64 << s, Ordering::AcqRel);
-            let woken = WAKERS[s as usize].get().is_some_and(|w| crate::thread::sleep_or_wake(d, w));
-            ASLEEP.fetch_and(!(1u64 << s), Ordering::AcqRel);
-            if woken {
-                STATS[9].fetch_add(1, Ordering::Relaxed);
+    // (AMD on Linux: the futex kick, `DS_JOB_KICK`, as measured there; the slots' wakes,
+    // `DS_JOB_WAKE`, everywhere else. With the kick on no worker sleeps in a slot.)
+    #[cfg(target_os = "linux")]
+    let kicked = kick::count() > 0;
+    #[cfg(not(target_os = "linux"))]
+    let kicked = false;
+    if kicked {
+        #[cfg(target_os = "linux")]
+        {
+            let out = !kick::sleep(crate::gpu::tune::job_sleep().max(1));
+            if out != st.timed_out {
+                st.timed_out = out;
+                STREAK.with(|c| c.set(st));
             }
         }
-        None => crate::thread::short_sleep(d),
+    } else {
+        match my_slot().filter(|_| wake_mode() > 0) {
+            Some(s) => {
+                ASLEEP.fetch_or(1u64 << s, Ordering::AcqRel);
+                let woken = WAKERS[s as usize].get().is_some_and(|w| crate::thread::sleep_or_wake(d, w));
+                ASLEEP.fetch_and(!(1u64 << s), Ordering::AcqRel);
+                if woken {
+                    STATS[9].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => crate::thread::short_sleep(d),
+        }
     }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -265,6 +360,10 @@ pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if kick::count() > 0 {
+            kick::kick();
+        }
         if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {
             wake_one(7);
         }
@@ -281,6 +380,10 @@ pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
     }
     if st.slept {
         STATS[4].fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if st.timed_out {
+            kick::STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
     }
     if st.since != 0 && crate::gpu::threadcpu::idle_census() {
         STATS[6].fetch_add(crate::gpu::threadcpu::own_cycles().wrapping_sub(st.cycles), Ordering::Relaxed);
@@ -294,7 +397,18 @@ pub fn status() -> String {
         return String::new();
     }
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
+    #[allow(unused_mut)]
+    let mut census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
+    #[cfg(target_os = "linux")]
+    if kick::count() > 0 {
+        census += &format!(
+            ", {} kicks woke a sleeper, {} sleeps ended early, {} jobs found after a sleep that ran out (`DS_JOB_KICK` {})",
+            kick::STATS[0].load(Ordering::Relaxed),
+            kick::STATS[1].load(Ordering::Relaxed),
+            kick::STATS[2].load(Ordering::Relaxed),
+            kick::count()
+        );
+    }
     format!(
         "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label, {} left out while a worker looked{census}\n",
         crate::gpu::tune::job_idle(),

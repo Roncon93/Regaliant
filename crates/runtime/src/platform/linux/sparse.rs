@@ -1,6 +1,6 @@
-//! Linux sparse-buffer submissions: combine consecutive mappings with identical backing.
+//! Sparse-buffer submissions: combine consecutive mappings with identical backing.
 //! The caller retains its per-page list for accounting/rollback. No binding wait changes.
-//! Off by default (DS_LINUX_COALESCE_SPARSE=1 turns it on): the first version sorted the
+//! Off by default on Linux (DS_LINUX_COALESCE_SPARSE=1 turns it on): the first version sorted the
 //! binds by offset, which could reorder an unbind and a later rebind of the same page, and
 //! the machine hard-froze in runs with it on. Binds are now merged only in the order given.
 use ash::vk;
@@ -21,9 +21,16 @@ fn coalesce(input: &[vk::SparseMemoryBind]) -> Vec<vk::SparseMemoryBind> {
     }
     out
 }
+/// Merged in order: the default on Windows (`DS_COALESCE_SPARSE=0` off), opt-in on Linux
+/// (`DS_COALESCE_SPARSE=1` or `DS_LINUX_COALESCE_SPARSE=1`, as before). On Windows the mirror's
+/// binds went one entry a 64 KiB page: a 120 MiB 'batch' mapping bound ahead was 1,920 entries in
+/// one call, 13-15 ms on the back-ahead helper in the desktop walk's worst bursts, NVIDIA's queues
+/// and the GPU idle meanwhile. NVIDIA's part is per entry: six ABBA pairs (2026-12-07) bound
+/// 1,000 pages or more in a median 4.1 ms against 11.8, the load's 5,136-page binds in 10-13 ms
+/// against 28-31, a fresh in-play mapping's 1,920 in 3.7 ms against 12.8-13.3; normal walks
+/// 59.60 / 50.1 / 250 ms lost against 59.54 / 47.2 / 270, the burst level.
 pub fn binds(input: &[vk::SparseMemoryBind]) -> std::borrow::Cow<'_, [vk::SparseMemoryBind]> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("DS_LINUX_COALESCE_SPARSE").ok().as_deref() == Some("1")) {
+    if !on() {
         return std::borrow::Cow::Borrowed(input);
     }
     let out = coalesce(input);
@@ -31,6 +38,18 @@ pub fn binds(input: &[vk::SparseMemoryBind]) -> std::borrow::Cow<'_, [vk::Sparse
     OUTPUT.fetch_add(out.len() as u64, Relaxed);
     std::borrow::Cow::Owned(out)
 }
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = |k: &str| std::env::var(k).ok().map(|v| v.trim() == "1");
+        let on = asked("DS_COALESCE_SPARSE").or_else(|| asked("DS_LINUX_COALESCE_SPARSE")).unwrap_or(cfg!(windows));
+        if on {
+            crate::info!("gpu: sparse buffer binds merged into contiguous ranges (`DS_COALESCE_SPARSE`)");
+        }
+        on
+    })
+}
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn status() -> String { format!("Linux sparse buffer binds: {} page entries -> {} contiguous ranges", INPUT.load(Relaxed), OUTPUT.load(Relaxed)) }
 #[cfg(test)]
 mod tests {

@@ -505,6 +505,58 @@ fn only_new_remap_marks_are_taken_by_a_worker() {
     unwatch(id);
 }
 
+/// A first upload about to read its bytes (`images::choose_2d`, after its take of the range's
+/// write marks): the CPU writes marked on the region since it was armed are dropped (the read
+/// sees them), unless something else marked it last (a mapping change, a GPU write: left for
+/// their own checks). Write-watch tracking only: a protected page that faulted stays writable
+/// until the region is armed again, so its marks stay. Returns whether marks went.
+pub fn drop_cpu_marks(id: u32) -> bool {
+    if protected() {
+        return false;
+    }
+    let mut g = TRACK.lock();
+    let Some(r) = g.as_mut().and_then(|t| t.regions.get_mut(id as usize)).and_then(|r| r.as_mut()) else { return false };
+    if !r.dirty || r.gpu || !matches!(r.why, Why::Written(_)) {
+        return false;
+    }
+    r.dirty = false;
+    r.whole = false;
+    r.parts.clear();
+    RESET_GEN.fetch_add(1, Ordering::Release);
+    true
+}
+
+#[test]
+fn a_first_upload_drops_only_cpu_write_marks() {
+    if protected() {
+        return;
+    }
+    let id = {
+        let mut g = TRACK.lock();
+        g.get_or_insert_with(Tracker::default).add(0x7891_0000, PAGE)
+    };
+    let mark = |why| {
+        let mut g = TRACK.lock();
+        g.as_mut().unwrap().regions[id as usize].as_mut().unwrap().mark(Some((0x7891_0000, 64)), why);
+    };
+    assert!(!drop_cpu_marks(id));
+    mark(Why::Written(0x7891_0000));
+    assert!(drop_cpu_marks(id));
+    assert!(!is_dirty(id));
+    // A mapping change marked last stays for the re-upload that follows it.
+    mark(Why::Written(0x7891_0000));
+    mark(Why::Remap(0x7891_0000, 64, REMAP_COMMIT));
+    assert!(!drop_cpu_marks(id));
+    assert!(is_dirty(id));
+    assert!(take_dirty(id).is_some());
+    // A GPU write announced over it stays too.
+    gpu_written(0x7891_0000, 64);
+    mark(Why::Written(0x7891_0000));
+    assert!(!drop_cpu_marks(id));
+    assert!(take_gpu_written(id));
+    unwatch(id);
+}
+
 /// Marks a region dirty, written by the CPU somewhere (sampled hashes
 /// changed: texture scrubbing). The written ranges known so far stay: its
 /// consumer finds CPU-written pages by their write-watch marks.

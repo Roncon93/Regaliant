@@ -1918,6 +1918,114 @@ fn build_zero_store() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(b.module().assemble())
 }
 
+/// Workgroup size of `page_copy`: invocation t copies bytes [16t, 16t + 16) of its piece.
+pub const PAGE_COPY_LOCAL_SIZE: u32 = 256;
+
+/// Copies of scattered pieces of at most 4 KiB between device addresses in one dispatch (the
+/// runtime's front end 2 uploads into the mirror, `gpu::upk`): workgroup g takes entry g of the
+/// list at device address `list` (push constants `{list (low, high)}`), 16 bytes: the source
+/// address (low, high) and the destination address (low, high), both 16-byte aligned, whose
+/// free low 4 bits hold the piece's 16-byte units less one (0-255: the source's the high 4 bits,
+/// the destination's the low 4); invocation t copies the piece's t-th 16 bytes when t is below
+/// its units.
+pub fn page_copy() -> Vec<u32> {
+    build_page_copy().expect("page copy kernel")
+}
+
+fn build_page_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let v4 = b.type_vector(u32t, 4);
+    let p_v4 = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, v4);
+    let pc = b.type_struct(vec![u32t; 2]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..2u32 {
+        b.member_decorate(pc, k, Decoration::Offset, [lit(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let lid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(lid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+    let wid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(wid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c0 = b.constant_bit32(u32t, 0);
+    let c1 = b.constant_bit32(u32t, 1);
+    let c4 = b.constant_bit32(u32t, 4);
+    let c15 = b.constant_bit32(u32t, 15);
+    let cnot15 = b.constant_bit32(u32t, !15u32);
+    let c4_64 = b.constant_bit64(u64t, 4);
+    let c32_64 = b.constant_bit64(u64t, 32);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let l = b.load(v3, None, lid_v, None, [])?;
+    let lid = b.composite_extract(u32t, None, l, [0])?;
+    let w = b.load(v3, None, wid_v, None, [])?;
+    let g = b.composite_extract(u32t, None, w, [0])?;
+    let addr64 = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let lo64 = b.u_convert(u64t, None, lo)?;
+        let hi64 = b.u_convert(u64t, None, hi)?;
+        let hi64 = b.shift_left_logical(u64t, None, hi64, c32_64)?;
+        b.bitwise_or(u64t, None, lo64, hi64)
+    };
+    let p0 = b.access_chain(p_pcu, None, pcv, [c0])?;
+    let llo = b.load(u32t, None, p0, None, [])?;
+    let p1 = b.access_chain(p_pcu, None, pcv, [c1])?;
+    let lhi = b.load(u32t, None, p1, None, [])?;
+    let list = addr64(&mut b, llo, lhi)?;
+    let g64 = b.u_convert(u64t, None, g)?;
+    let goff = b.shift_left_logical(u64t, None, g64, c4_64)?;
+    let ea = b.i_add(u64t, None, list, goff)?;
+    let ep = b.convert_u_to_ptr(p_v4, None, ea)?;
+    let ent = b.load(v4, None, ep, Some(spirv::MemoryAccess::ALIGNED), [lit(16)])?;
+    let slo_k = b.composite_extract(u32t, None, ent, [0])?;
+    let shi = b.composite_extract(u32t, None, ent, [1])?;
+    let dlo_k = b.composite_extract(u32t, None, ent, [2])?;
+    let dhi = b.composite_extract(u32t, None, ent, [3])?;
+    let kh = b.bitwise_and(u32t, None, slo_k, c15)?;
+    let kh = b.shift_left_logical(u32t, None, kh, c4)?;
+    let kl = b.bitwise_and(u32t, None, dlo_k, c15)?;
+    let k = b.bitwise_or(u32t, None, kh, kl)?;
+    let units = b.i_add(u32t, None, k, c1)?;
+    let slo = b.bitwise_and(u32t, None, slo_k, cnot15)?;
+    let dlo = b.bitwise_and(u32t, None, dlo_k, cnot15)?;
+    let src = addr64(&mut b, slo, shi)?;
+    let dst = addr64(&mut b, dlo, dhi)?;
+    let inside = b.u_less_than(bool_, None, lid, units)?;
+    let (l_c, l_done) = (b.id(), b.id());
+    b.selection_merge(l_done, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_c, l_done, [])?;
+    b.begin_block(Some(l_c))?;
+    let t64 = b.u_convert(u64t, None, lid)?;
+    let toff = b.shift_left_logical(u64t, None, t64, c4_64)?;
+    let sa = b.i_add(u64t, None, src, toff)?;
+    let da = b.i_add(u64t, None, dst, toff)?;
+    let sp = b.convert_u_to_ptr(p_v4, None, sa)?;
+    let v = b.load(v4, None, sp, Some(spirv::MemoryAccess::ALIGNED), [lit(16)])?;
+    let dp = b.convert_u_to_ptr(p_v4, None, da)?;
+    b.store(dp, v, Some(spirv::MemoryAccess::ALIGNED), [lit(16)])?;
+    b.branch(l_done)?;
+    b.begin_block(Some(l_done))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [PAGE_COPY_LOCAL_SIZE, 1, 1]);
+    Ok(b.module().assemble())
+}
+
 /// A GPU timestamp stored in the title's GPU clock (an end-of-pipe
 /// RELEASE_MEM timestamp performed by the GPU): one invocation reads the
 /// 64-bit timestamp at index `query` of binding 0 (copied from a query pool,
@@ -2114,6 +2222,16 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_copy_kernel_assembles() {
+        let w = super::page_copy();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("page_copy.spv"), bytes).unwrap();
+        }
+    }
+
     #[test]
     fn sharpen_kernel_assembles() {
         let w = super::sharpen();
@@ -3088,6 +3206,88 @@ fn build_fg_ui_alpha() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [FG_UI_ALPHA_LOCAL, FG_UI_ALPHA_LOCAL, 1]);
+    Ok(b.module().assemble())
+}
+
+/// The present's copy on a compute queue (`DS_PRESENT_COMPUTE=1`, `gpu::vk::present`): each
+/// texel of the frame (binding 0, a sampled image, fetched) stored as it is into the window's
+/// image (binding 1, a storage image of any format: BGRA swapchains have no SPIR-V format);
+/// push constants: width, height. Groups of `PRESENT_COPY_LOCAL` squared.
+pub const PRESENT_COPY_LOCAL: u32 = 8;
+
+pub fn present_copy() -> Vec<u32> {
+    build_present_copy().expect("present copy kernel")
+}
+
+fn build_present_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageWriteWithoutFormat);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v3u = b.type_vector(u32t, 3);
+    let v2i = b.type_vector(i32t, 2);
+    let v4f = b.type_vector(f32t, 4);
+    let simg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let p_simg = b.type_pointer(None, StorageClass::UniformConstant, simg);
+    let oimg = b.type_image(f32t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Unknown, None);
+    let p_oimg = b.type_pointer(None, StorageClass::UniformConstant, oimg);
+    let pc = b.type_struct([u32t, u32t]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [lit(0)]);
+    b.member_decorate(pc, 1, Decoration::Offset, [lit(4)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let src = global(&mut b, p_simg, StorageClass::UniformConstant);
+    b.decorate(src, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(src, Decoration::Binding, [lit(0)]);
+    let dst = global(&mut b, p_oimg, StorageClass::UniformConstant);
+    b.decorate(dst, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(dst, Decoration::Binding, [lit(1)]);
+    b.decorate(dst, Decoration::NonReadable, []);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let (u0, u1) = (b.constant_bit32(u32t, 0), b.constant_bit32(u32t, 1));
+    let i0 = b.constant_bit32(i32t, 0);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let g = b.load(v3u, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let pw = b.access_chain(p_pcu, None, pcv, [u0])?;
+    let w = b.load(u32t, None, pw, None, [])?;
+    let ph = b.access_chain(p_pcu, None, pcv, [u1])?;
+    let h = b.load(u32t, None, ph, None, [])?;
+    let in_x = b.u_less_than(bool_, None, gx, w)?;
+    let in_y = b.u_less_than(bool_, None, gy, h)?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let x = b.bitcast(i32t, None, gx)?;
+    let y = b.bitcast(i32t, None, gy)?;
+    let at = b.composite_construct(v2i, None, [x, y])?;
+    let si = b.load(simg, None, src, None, [])?;
+    let s = b.image_fetch(v4f, None, si, at, Some(ImageOperands::LOD), [Operand::IdRef(i0)])?;
+    let oi = b.load(oimg, None, dst, None, [])?;
+    b.image_write(oi, at, s, None, [])?;
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [PRESENT_COPY_LOCAL, PRESENT_COPY_LOCAL, 1]);
     Ok(b.module().assemble())
 }
 

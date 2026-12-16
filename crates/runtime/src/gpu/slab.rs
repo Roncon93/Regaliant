@@ -51,6 +51,16 @@ impl Mem {
     pub fn bytes(&self) -> u64 {
         self.size
     }
+
+    /// The slab it is a range of, or None for an allocation of its own (video or system memory).
+    pub fn slab_index(&self) -> Option<u32> {
+        (self.slab != OWN && self.slab != SYS).then_some(self.slab)
+    }
+}
+
+/// A slab's size, bytes (what emptying one gives back to the driver; `images::evict`).
+pub fn slab_bytes() -> u64 {
+    slab_size()
 }
 
 struct Slab {
@@ -111,9 +121,48 @@ struct State {
     /// When a slab last failed (`clock_ms`; 0: never): images get memory of their own until
     /// `RETRY_MS` after it.
     failed: u64,
+    /// Memory types whose reserve the helper has made (`reserve`).
+    reserved: Vec<u32>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { slabs: Vec::new(), spare: Vec::new(), wanted: Vec::new(), helper: false, failed: 0 });
+static STATE: Mutex<State> = Mutex::new(State { slabs: Vec::new(), spare: Vec::new(), wanted: Vec::new(), helper: false, failed: 0, reserved: Vec::new() });
+
+/// The helper's first spares of a memory type, made in the title's boot (its first slab): later
+/// ones are made one at a time, as before, once those are used. On Windows each new allocation
+/// runs paging work that NVIDIA's driver makes the next submissions on every queue wait for: a
+/// 256 MiB slab is eight 32 MiB allocations, and the main queue sat 1.4-3.8 ms behind each of the
+/// four the helper made in a 7.4 s GPU trace of the walk (2026-12-06, um66p-etw3; 18 slabs by the
+/// walk's end, none freed). With 20 made at the first no slab was made in the walk, the queue's
+/// longest hold was 1.56 ms, and seven walks lost 366 ms on average against four's 416 without,
+/// 1% lows 43.0 against 40.6 (um67p).
+/// Windows: slabs worth a fifth of the card (18 of the RTX 4090's 24 GB). AMD on Linux
+/// (`set_reserve_default`) with a card of 12 GB or more: worth three eighths of it (24 of the RX
+/// 9060 XT's 16 GB; a walk at the standard save made 20 by its end, 6 of them in its measured
+/// 20 s), since there every new buffer holds the driver's VM lock through its creation
+/// (`exec::set_reserve_defaults`). Elsewhere one. `DS_SLAB_RESERVE=n` sets it.
+fn reserve() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let set = std::env::var("DS_SLAB_RESERVE").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let amd = !cfg!(windows) && AMD_LINUX.load(std::sync::atomic::Ordering::Acquire) && card_size() >= 12 << 30;
+        let n = match set {
+            Some(n) => n.clamp(1, 64),
+            None if cfg!(windows) => ((card_size() / 5) / slab_size()).clamp(1, 64) as usize,
+            None if amd => ((card_size() * 3 / 8) / slab_size()).clamp(1, 64) as usize,
+            None => 1,
+        };
+        if n > 1 {
+            crate::info!("images: {n} spare slabs made ahead at the first ({}; `DS_SLAB_RESERVE`)", if set.is_some() { "set" } else if amd { "three eighths of the card, AMD on Linux" } else { "a fifth of the card, Windows" });
+        }
+        n
+    })
+}
+
+/// AMD on Linux (`vk::init`): the reserve's default (`reserve`).
+pub fn set_reserve_default() {
+    AMD_LINUX.store(true, std::sync::atomic::Ordering::Release);
+}
+static AMD_LINUX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long after a slab failed images keep memory of their own. Until 2026-11-21 night one
 /// failure turned slabs off for the session, so a card out of room for a moment made every later
@@ -146,8 +195,15 @@ static DEDICATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// images, so each with an allocation of its own would run out; NVIDIA states no limit).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // (`DS_GPU_COMPAT` takes AMD's or Intel's limit as given.)
-    *ON.get_or_init(|| card_size() >= 16 << 30 || ctx().limits.max_memory_allocation_count < 1 << 20 || super::vk::gpu_compat().is_some())
+    // (`DS_GPU_COMPAT` takes AMD's or Intel's limit as given. A "16 GB" card reports a little less:
+    // the RX 9060 XT's device-local heap is 16,304 MiB, and its walks at the Boletarian Palace
+    // save spent up to 23 ms in an image's own vkAllocateMemory on the parallel workers, with
+    // nothing evicted (2026-12-03): 15 GiB counts. `DS_SLABS=0|1` overrides, for A/Bs.)
+    *ON.get_or_init(|| match std::env::var("DS_SLABS").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => card_size() >= 15 << 30 || ctx().limits.max_memory_allocation_count < 1 << 20 || super::vk::gpu_compat().is_some(),
+    })
 }
 
 /// The card's video memory as these choices see it (`vk::card_size`: under `DS_SIM_VRAM_MIB` the
@@ -381,7 +437,13 @@ fn helper() {
             WAKE.wait(&mut g);
         }
         let ty = g.wanted.remove(0);
-        if g.spare.iter().any(|s| s.0 == ty) {
+        // (Its reserve first: `reserve` spares, then one at a time.)
+        let target = if g.reserved.contains(&ty) { 1 } else { reserve() };
+        let have = g.spare.iter().filter(|s| s.0 == ty).count();
+        if have >= target {
+            if !g.reserved.contains(&ty) {
+                g.reserved.push(ty);
+            }
             continue;
         }
         drop(g);
@@ -390,8 +452,18 @@ fn helper() {
         STATS[7].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         g = STATE.lock();
         match r {
-            Ok(m) => g.spare.push((ty, m)),
+            Ok(m) => {
+                g.spare.push((ty, m));
+                if have + 1 < target {
+                    g.wanted.push(ty);
+                } else if !g.reserved.contains(&ty) {
+                    g.reserved.push(ty);
+                }
+            }
             Err(e) => {
+                if !g.reserved.contains(&ty) {
+                    g.reserved.push(ty);
+                }
                 if g.failed == 0 {
                     crate::warn!("images: a spare {} MiB slab of video memory failed ({e})", slab_size() >> 20);
                 }

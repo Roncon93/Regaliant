@@ -96,7 +96,18 @@ pub mod fpu;
 pub mod write_watch;
 
 #[cfg(target_os = "linux")]
-#[path = "linux/present_timing.rs"]
+#[path = "linux/kww.rs"]
+pub mod kww;
+
+#[cfg(target_os = "linux")]
+#[path = "linux/dmabuf.rs"]
+pub mod dmabuf;
+
+#[cfg(target_os = "linux")]
+#[path = "linux/vma_rejoin.rs"]
+pub mod vma_rejoin;
+
+/// Gameplay presentation samples of the save measurement (both platforms).
 pub mod present_timing;
 
 #[cfg(target_os = "linux")]
@@ -107,12 +118,11 @@ pub mod prepare;
 #[path = "linux/stalls.rs"]
 pub mod stalls;
 
-#[cfg(target_os = "linux")]
+// (Both platforms: `DS_COALESCE_SPARSE` on Windows too.)
 #[path = "linux/sparse.rs"]
 pub mod sparse;
 
-#[cfg(target_os = "linux")]
-#[path = "linux/steady.rs"]
+/// The save measurement's phase accounting and resume readiness (both platforms).
 pub mod steady;
 
 #[cfg(target_os = "linux")]

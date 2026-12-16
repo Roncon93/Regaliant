@@ -96,7 +96,10 @@ impl Ranges {
         self.filter_add(a, n);
         let mut start = a;
         let mut end = a.saturating_add(n);
-        // A predecessor that overlaps or touches absorbs the new range.
+        // A predecessor that overlaps or touches absorbs the new range: its entry is kept and
+        // its end raised in place (until P89 removed and inserted again under the same key, two
+        // tree updates; `insert` was ~1.4% of the graphics CP's samples, 2026-12-02).
+        let mut pred = false;
         if let Some((&s, &e)) = self.by_start.range(..=start).next_back() {
             if e >= start {
                 if e >= end {
@@ -106,15 +109,22 @@ impl Ranges {
                     return;
                 }
                 start = s;
-                self.by_start.remove(&s);
+                pred = true;
             }
         }
         // Successors starting inside or right after it merge into it.
-        while let Some((&s, &e)) = self.by_start.range(start..=end).next() {
+        use std::ops::Bound::{Excluded, Included};
+        let from = if pred { Excluded(start) } else { Included(start) };
+        while let Some((&s, &e)) = self.by_start.range((from, Included(end))).next() {
             end = end.max(e);
             self.by_start.remove(&s);
         }
-        self.by_start.insert(start, end);
+        match self.by_start.get_mut(&start) {
+            Some(v) if pred => *v = end,
+            _ => {
+                self.by_start.insert(start, end);
+            }
+        }
         if r2 {
             self.last = (start, end);
         }
@@ -210,6 +220,17 @@ const SUMMARY_BUCKETS: usize = 1 << 14;
 /// buckets.
 const BIG_PAGES: u64 = 64;
 
+/// `DS_LOG_CLONE` (default on Windows, `=0` off; `=1` on elsewhere): a batch's written ranges
+/// enter a write log (`SeqRanges::insert_all`) as a copy of their union when the batch has none
+/// there yet, instead of one ordered insertion per range. Each parallel chunk's commit at its turn
+/// notes its batch in two logs (the shared one under its lock, its executor's own): 4.3 and 2.2 us
+/// of a 12.4 us commit on the desktop, one chunk after another (2026-12-07). Level there by fps
+/// and 1% low (six ABBA pairs), kept for the time a commit it saves; never measured on Linux.
+fn log_clone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_LOG_CLONE").map_or(cfg!(windows), |v| v.trim() == "1"))
+}
+
 fn summary_bucket(page: u64) -> usize {
     (page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - 14)) as usize
 }
@@ -282,7 +303,14 @@ impl SeqRanges {
 
     pub fn insert_all(&mut self, seq: u64, r: &Ranges) {
         if !r.is_empty() {
-            self.by_seq.entry(seq).or_default().extend(r);
+            // A batch's first ranges (every batch's note at its submission): a copy of its
+            // union, not one tree insertion each (`log_clone`).
+            match self.by_seq.entry(seq) {
+                std::collections::btree_map::Entry::Vacant(v) if log_clone() => {
+                    v.insert(r.clone());
+                }
+                e => e.or_default().extend(r),
+            }
             for (a, n) in r.iter() {
                 self.summarize(seq, a, n);
             }
@@ -350,6 +378,33 @@ mod summary_tests {
         s.prune(6);
         assert_eq!(s.latest(&[(0x2_0800_0000, 4)], 6), None);
         assert!(s.big.is_empty());
+    }
+
+    /// A batch's ranges entered at once (`insert_all`, a copy of the union when the batch is
+    /// new) answer every lookup as the same ranges entered one by one.
+    #[test]
+    fn insert_all_matches_one_by_one() {
+        let parts = [(0x1_0000_0000u64, 0x100u64), (0x1_0000_0100, 0x80), (0x1_0001_0000, 0x40_0000), (0x2_0000_0000, 0x1000_0000), (0x1_2000_0000, 0x1000)];
+        let mut r = Ranges::default();
+        for &(a, n) in &parts {
+            r.insert(a, n);
+        }
+        let (mut all, mut one) = (SeqRanges::new(), SeqRanges::new());
+        all.insert_all(7, &r);
+        all.insert_all(8, &r);
+        all.insert_all(8, &r);
+        for seq in [7, 8, 8] {
+            for &(a, n) in &parts {
+                one.insert(seq, a, n);
+            }
+        }
+        let probes = [(0x1_0000_0080u64, 4u64), (0x1_0000_0180, 4), (0x1_0002_0000, 8), (0x2_0800_0000, 4), (0x1_2000_0800, 4), (0x3_0000_0000, 4), (0x1_0050_0000, 4)];
+        for done in [0, 7, 8] {
+            for p in probes {
+                assert_eq!(all.latest(&[p], done), one.latest(&[p], done), "{p:x?} after {done}");
+            }
+        }
+        assert_eq!(all.ranges(), one.ranges());
     }
 }
 

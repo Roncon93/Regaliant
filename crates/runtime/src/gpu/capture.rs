@@ -62,7 +62,10 @@ pub fn arm_scene_probe() {
 }
 
 pub fn capturing() -> bool {
-    ACTIVE.try_lock().is_some_and(|g| g.is_some())
+    // (`CAPTURE_ON` is set and cleared with `ACTIVE`'s capture: without one, no lock. The
+    // try_lock on every recorded command, from the graphics CP and its workers alike, was
+    // ~0.8% of the graphics CP's time at a Boletarian Palace save, 2026-11-29.)
+    CAPTURE_ON.load(Ordering::Acquire) && ACTIVE.try_lock().is_some_and(|g| g.is_some())
 }
 
 /// A frame is being captured (set and cleared with `ACTIVE`'s capture):
@@ -844,7 +847,7 @@ pub fn draw(cp: &Cp, what: &str) {
                     let _ = std::fs::create_dir_all(&sdir);
                     let path = sdir.join(format!("{:012x}-{:016x}.spv", p.addr, p.tr.key));
                     if !path.exists() {
-                        let bytes: Vec<u8> = p.tr.out.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let bytes: Vec<u8> = p.tr.spirv().map(|w| w.iter().flat_map(|w| w.to_le_bytes()).collect()).unwrap_or_default();
                         let _ = std::fs::write(&path, bytes);
                     }
                     let _ = writeln!(s, "      {name} spirv {}", path.file_name().unwrap().to_string_lossy());

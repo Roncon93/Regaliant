@@ -7,8 +7,13 @@
 //! code hash and user-data layout), the spec (its hash; the program's
 //! address is not in it: `Spec::code_base`) and the translator's code
 //! (`rdna::SOURCE_HASH` names the store; stores of other hashes are removed
-//! at startup). Off while a switch the translator reads from the
-//! environment is set (`TRANSLATOR_ENV`); `DS_TRCACHE=0`: off.
+//! at startup). The translator's switches set in the environment
+//! (`TRANSLATOR_ENV`) name a store of their own beside it
+//! (`<translator hash>-<switches' hash>`, `switches_suffix`); off while a
+//! dump switch is set (they write files while translating); `DS_TRCACHE=0`:
+//! off. (Until 2026-12-09 any switch kept it off: the Steam machine's
+//! `DS_SG64=1` translated every program again at each boot, and kept every
+//! translation's SPIR-V in memory for want of a store to read it back from.)
 //! `DS_TRCACHE_VERIFY=1`: each translation loaded is made again and compared
 //! (status line).
 
@@ -24,7 +29,8 @@ const MAGIC: &[u8; 8] = b"DSTRANS4";
 
 /// Environment switches the translator reads (`rdna`; the dumps write files
 /// while translating): any of them set keeps the store off.
-pub(crate) const TRANSLATOR_ENV: [&str; 18] = [
+pub(crate) const TRANSLATOR_ENV: [&str; 19] = [
+    "DS_SG64",
     "DS_EXEC_CONSTS",
     "DS_EXEC_PARTIAL",
     "DS_LOOP_LIMIT",
@@ -67,6 +73,36 @@ pub fn translator_switch() -> Option<&'static str> {
     TRANSLATOR_ENV.iter().copied().find(|v| std::env::var_os(v).is_some())
 }
 
+/// The switches that write files while translating: the store stays off with them.
+fn dump_switch() -> Option<&'static str> {
+    TRANSLATOR_ENV.iter().copied().filter(|v| v.ends_with("_DUMP")).find(|v| std::env::var_os(v).is_some())
+}
+
+/// The store's name past the translator hash: the switches set and their values, hashed
+/// ("" with none set: the plain store keeps its name).
+fn switches_suffix() -> String {
+    let set: Vec<String> = TRANSLATOR_ENV.iter().filter_map(|v| std::env::var(v).ok().map(|x| format!("{v}={x}"))).collect();
+    if set.is_empty() {
+        return String::new();
+    }
+    // (FNV-1a: stable across builds, unlike the standard hasher.)
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in set.join("\n").bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    format!("-{h:016x}")
+}
+
+/// Whether the store is on (translations kept across runs and read back).
+pub fn on() -> bool {
+    DIR.get().is_some()
+}
+
+/// Whether the store holds (`plan_key`, `spec_hash`) on disk (written, not queued).
+pub fn stored(plan_key: u64, spec_hash: u64) -> bool {
+    path(plan_key, spec_hash).is_some_and(|p| p.is_file())
+}
+
 /// Where the store lives (set once at startup; none: translations are not
 /// kept). Removes the stores of other translator hashes in the background.
 pub fn set_dir(base: PathBuf) {
@@ -74,11 +110,15 @@ pub fn set_dir(base: PathBuf) {
         crate::info!("translation store: off (DS_TRCACHE=0)");
         return;
     }
-    if let Some(v) = translator_switch() {
+    if let Some(v) = dump_switch() {
         crate::info!("translation store: off while {v} is set");
         return;
     }
-    let dir = base.join(rdna::SOURCE_HASH);
+    let name = format!("{}{}", rdna::SOURCE_HASH, switches_suffix());
+    if let Some(v) = translator_switch() {
+        crate::info!("translation store: {name} for the translator switches set ({v} first)");
+    }
+    let dir = base.join(&name);
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
@@ -87,7 +127,9 @@ pub fn set_dir(base: PathBuf) {
         if let Ok(rd) = std::fs::read_dir(&base) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.is_dir() && p != dir && std::fs::remove_dir_all(&p).is_ok() {
+                // (Other translator versions' stores; this version's under other switches stay.)
+                let ours = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(rdna::SOURCE_HASH));
+                if p.is_dir() && !ours && std::fs::remove_dir_all(&p).is_ok() {
                     removed += 1;
                 }
             }
@@ -106,7 +148,7 @@ pub fn set_dir(base: PathBuf) {
                 }
             }
         }
-        crate::info!("translation store {}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", rdna::SOURCE_HASH, bytes >> 20);
+        crate::info!("translation store {name}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", bytes >> 20);
     });
 }
 

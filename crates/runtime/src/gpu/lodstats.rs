@@ -69,7 +69,7 @@ static TOTALS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 
 /// Draws of pixel programs deciding their statistics per draw: [without a
 /// counted texture (never measure), measuring, carrying].
-static LATE_DRAWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LATE_DRAWS: [crate::gpu::stat::Sharded; 3] = [const { crate::gpu::stat::Sharded::new() }; 3];
 
 /// One status line on the measured statistics ("" before any).
 pub fn status() -> String {

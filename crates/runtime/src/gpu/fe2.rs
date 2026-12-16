@@ -67,6 +67,35 @@ const ARM_QUIET: u64 = 30;
 const ARM_MAX_LEVEL: u8 = 6;
 /// Epochs a page must have been found clean in since its last write.
 const ARM_USES: u8 = 8;
+
+/// ARM_QUIET, or `DS_FE2_ARM_QUIET=<flips>` (1-240; 2026-12-06): the quiet time before arming,
+/// doubled per level as ever. The hot runs' uploads without a take keep ARM_QUIET for their
+/// windows. Walking on the desktop the graphics CP took ~77M pages in 20 s (0.7 ms a frame), 1.2%
+/// found written; 44% of the pages it took unarmed were written lately, 15% had too few clean
+/// epochs (um34p-k1).
+fn arm_quiet() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("DS_FE2_ARM_QUIET").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(ARM_QUIET, |n| n.clamp(1, 240));
+        if n != ARM_QUIET {
+            crate::info!("fe2: pages armed after {n} quiet flips (`DS_FE2_ARM_QUIET`; {ARM_QUIET} by default)");
+        }
+        n
+    })
+}
+
+/// ARM_USES, or `DS_FE2_ARM_USES=<epochs>` (1-8; 2026-12-06): the clean epochs a word needs
+/// since its last write before its pages are armed.
+fn arm_uses() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("DS_FE2_ARM_USES").ok().and_then(|v| v.trim().parse::<u8>().ok()).map_or(ARM_USES, |n| n.clamp(1, ARM_USES));
+        if n != ARM_USES {
+            crate::info!("fe2: pages armed after {n} clean epochs (`DS_FE2_ARM_USES`; {ARM_USES} by default)");
+        }
+        n
+    })
+}
 /// Faults on armed pages within BURST_MS that disarm a chunk (its own, or
 /// all chunks' together while it had some), the flips its arming then
 /// waits, and how a burst within HOLD_MEMORY flips of the chunk's last hold
@@ -132,6 +161,9 @@ struct Chunk {
     wmax: [AtomicU32; WORDS],
     /// Bumped by every invalidation of a page of the word.
     wgen: [AtomicU32; WORDS],
+    /// Pages made valid by a CPU copy (`uploaded_cpu`): a written placement over them takes a
+    /// fresh copy (`refresh_written`).
+    cpuval: [AtomicU64; WORDS],
     /// The epoch (low 32 bits) a take found the page clean in.
     clean: Box<[AtomicU32]>,
     /// The flip, plus one, a CPU write to the page was last found.
@@ -672,17 +704,17 @@ pub fn callers_keep_memo() -> bool {
     *W.get_or_init(|| std::env::var("DS_FE2_CALLERS_MEMO").ok().as_deref() == Some("1"))
 }
 
-const CALLER_NAMES: [&str; 4] = ["graphics CP", "its parallel workers", "queue 0x50", "other compute queues"];
+const CALLER_NAMES: [&str; 5] = ["graphics CP", "its parallel workers", "queue 0x50", "other compute queues", "queue 0x50's parallel workers"];
 /// Per caller: [checks, range-cache hits, misses with no range covering,
 /// misses on another epoch, misses on chunk generations, misses on host
 /// events, words scanned, takes, TSC cycles in all, placements (the
 /// executor's `fe2_place`), their TSC cycles].
-static BY_CALLER: [[AtomicU64; 25]; 4] = [const { [const { AtomicU64::new(0) }; 25] }; 4];
+static BY_CALLER: [[AtomicU64; 25]; 5] = [const { [const { AtomicU64::new(0) }; 25] }; 5];
 /// The same for placements made while a batch's (or parallel chunk's) first
 /// command is bound (`set_first_command`): first commands cost 100-216 us
 /// against ~20 us for later ones at Castlewall's arrival, most of it
 /// binding (FINDINGS.md 2026-10-31).
-static BY_CALLER_FIRST: [[AtomicU64; 25]; 4] = [const { [const { AtomicU64::new(0) }; 25] }; 4];
+static BY_CALLER_FIRST: [[AtomicU64; 25]; 5] = [const { [const { AtomicU64::new(0) }; 25] }; 5];
 
 thread_local! {
     /// The command being bound opens its batch (`set_first_command`).
@@ -833,7 +865,7 @@ impl Drop for UpKind {
 static UP_LAST: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
 /// By caller and path: [pages uploaded, of them unchanged since an upload
 /// in the same flip, unchanged since their last upload in an earlier flip].
-static UP_COUNTS: [[[AtomicU64; 3]; 5]; 4] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 5] }; 4];
+static UP_COUNTS: [[[AtomicU64; 3]; 5]; 5] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 5] }; 5];
 /// The flip being counted and the flips with the most pages uploaded again
 /// (`up_census_on`).
 struct UpFlips {
@@ -841,13 +873,13 @@ struct UpFlips {
     pages: u64,
     again: u64,
     /// This flip's pages uploaded again by caller and path.
-    by: [[u64; 5]; 4],
+    by: [[u64; 5]; 5],
     /// (again, pages, flip, its largest callers and paths), most first.
     worst: Vec<(u64, u64, u64, String)>,
     flips: u64,
 }
 
-static UP_FLIPS: Mutex<UpFlips> = Mutex::new(UpFlips { flip: 0, pages: 0, again: 0, by: [[0; 5]; 4], worst: Vec::new(), flips: 0 });
+static UP_FLIPS: Mutex<UpFlips> = Mutex::new(UpFlips { flip: 0, pages: 0, again: 0, by: [[0; 5]; 5], worst: Vec::new(), flips: 0 });
 
 /// Pages [a, b) are uploaded into the mirror by this thread's batch
 /// (`up_census_on`).
@@ -891,7 +923,7 @@ pub fn upload_census(a: u64, b: u64) {
     if g.flip != flip {
         if g.flip != 0 {
             // (Its three largest callers and paths of pages uploaded again.)
-            let mut by: Vec<(u64, usize, usize)> = (0..4).flat_map(|i| (0..5).map(move |k| (i, k))).map(|(i, k)| (g.by[i][k], i, k)).filter(|x| x.0 != 0).collect();
+            let mut by: Vec<(u64, usize, usize)> = (0..5).flat_map(|i| (0..5).map(move |k| (i, k))).map(|(i, k)| (g.by[i][k], i, k)).filter(|x| x.0 != 0).collect();
             by.sort_unstable_by(|x, y| y.cmp(x));
             let top: Vec<String> = by.iter().take(3).map(|&(v, i, k)| format!("{} {} {}", CALLER_NAMES[i], UP_KINDS[k], v)).collect();
             let row = (g.again, g.pages, g.flip, top.join(", "));
@@ -900,7 +932,7 @@ pub fn upload_census(a: u64, b: u64) {
             g.worst.truncate(8);
             g.flips += 1;
         }
-        (g.flip, g.pages, g.again, g.by) = (flip, 0, 0, [[0; 5]; 4]);
+        (g.flip, g.pages, g.again, g.by) = (flip, 0, 0, [[0; 5]; 5]);
     }
     g.pages += n;
     g.again += again;
@@ -928,6 +960,10 @@ static RUN_ANY: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static RUN_SHARED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Parts past this share nothing (the entry's field is 8 bits).
 pub const RUN_CHUNKS: u32 = 254;
+/// Claims won over an unchanged page's earlier claim (`DS_FE2_UPCENSUS`):
+/// [by a later part of the same run, by a run 1 id later, 2-8 later, other,
+/// pages uploaded with no run].
+pub static RUN_DUP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn run_up() -> &'static [AtomicU64] {
     // (Zeroed pages: only those of pages a run uploads become resident.)
@@ -980,12 +1016,18 @@ pub fn run_claim(a: u64, b: u64, run: u64, chunk: u32, out: &mut Vec<(u64, u64)>
         let g = page_gen16(p);
         let new = r << 24 | (chunk as u64) << 16 | g;
         let e = &t[((p - MIRROR_BASE) / PAGE) as usize];
-        let won = e
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                let earlier = old >> 24 == r && (old >> 16 & 0xff) as u32 <= chunk && old & 0xffff == g;
-                (!earlier).then_some(new)
-            })
-            .is_ok();
+        let res = e.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            let earlier = old >> 24 == r && (old >> 16 & 0xff) as u32 <= chunk && old & 0xffff == g;
+            (!earlier).then_some(new)
+        });
+        let won = res.is_ok();
+        if let Ok(old) = res {
+            if old != 0 && old & 0xffff == g && up_census_on() {
+                let or = old >> 24;
+                let k = if or == r { 0 } else if r.wrapping_sub(or) == 1 { 1 } else if r > or && r - or <= 8 { 2 } else { 3 };
+                RUN_DUP[k].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if won {
             claimed += 1;
             push(p, p + PAGE);
@@ -1018,12 +1060,7 @@ pub fn run_shared(p: u64, run: u64, chunk: u32) -> bool {
     if !(MIRROR_BASE..MIRROR_END).contains(&p) {
         return false;
     }
-    let i = ((p - MIRROR_BASE) / PAGE) as usize;
-    if words[i / 64].load(Ordering::Acquire) != run & 0xff_ffff_ffff {
-        return false;
-    }
-    let v = t[i].load(Ordering::Acquire);
-    let hit = v >> 24 == run & 0xff_ffff_ffff && (v >> 16 & 0xff) as u32 <= chunk && v & 0xffff == page_gen16(p);
+    let hit = run_hit(t, words, p, run, chunk);
     if hit {
         // (Counted per thread: every worker adding to one word made the
         // lookups slow.)
@@ -1040,6 +1077,101 @@ pub fn run_shared(p: u64, run: u64, chunk: u32) -> bool {
     hit
 }
 
+/// `run_shared`'s lookup, uncounted (`p` within the mirror).
+#[inline]
+fn run_hit(t: &[AtomicU64], words: &[AtomicU64], p: u64, run: u64, chunk: u32) -> bool {
+    let i = ((p - MIRROR_BASE) / PAGE) as usize;
+    if words[i / 64].load(Ordering::Acquire) != run & 0xff_ffff_ffff {
+        return false;
+    }
+    let v = t[i].load(Ordering::Acquire);
+    v >> 24 == run & 0xff_ffff_ffff && (v >> 16 & 0xff) as u32 <= chunk && v & 0xffff == page_gen16(p)
+}
+
+/// `DS_FE2_DEDUP` (boot; 3 by default with the graphics command processor on a core of its own,
+/// `prio::own_core_defaults`, 0 (off) otherwise): a batch's copies into the mirror that its checks
+/// asked for are filtered when its prologue ends (`Exec::fe2_dedup`, `dedup_runs`), its pages
+/// left out where a batch queued before it copies them. Bit 0: pages an earlier part of the
+/// batch's parallel run claimed after this one did (`run_claim`: the lower part's claim wins, and
+/// both copied). Bit 1: pages current in the mirror for the check's view by then (`word_ok`: a
+/// batch queued since the check validated them, `uploaded`). 2026-12-04: walking at 1080p on the
+/// desktop, ~100 MB of a fresh range was copied by six batches in one frame, 7-9.5 ms of GPU time
+/// each; 21% of all uploads were pages copied again in the same flip, unchanged.
+pub fn dedup_mode() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_FE2_DEDUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| if super::prio::own_core_defaults() { 3 } else { 0 }))
+}
+
+/// [pages of copies the filter looked at, left out as current, left out as an earlier part's]
+/// (`dedup_runs`; status).
+pub static DEDUP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The pages of a copy of [a, b) (page-aligned, in the mirror) recorded by a check with view
+/// `want` (None: kept whatever their state) for part `run.1` of parallel run `run.0` (0: none)
+/// that its batch keeps when its prologue ends (`dedup_mode`), pushed onto `keep` as runs; the
+/// rest are left out:
+/// - current for `want` (`word_ok`, `dedup_mode` bit 1): only `uploaded` makes a page valid,
+///   when its uploader's batch is queued, and this batch is queued after that one, its work
+///   behind that one's prologue (a full barrier on the main queue; the compute queue's batches
+///   wait for the main queue's progress);
+/// - claimed by an earlier part of the run, unchanged since (`run_hit` for part `run.1 - 1`,
+///   bit 0): the parts are queued in their order, and the claim's holder copies the page (or
+///   left it out for one of these two reasons in turn: a copy queued earlier still).
+pub fn dedup_runs(a: u64, b: u64, want: Option<u32>, run: (u64, u32), keep: &mut Vec<(u64, u64)>) {
+    let mode = dedup_mode();
+    let mut push = |x: u64, y: u64| match keep.last_mut() {
+        Some(l) if l.1 == x => l.1 = y,
+        _ => keep.push((x, y)),
+    };
+    if a < MIRROR_BASE || b > MIRROR_END {
+        push(a, b);
+        return;
+    }
+    let want = want.filter(|_| mode & 2 != 0);
+    let claims = match (RUN_UP.get(), RUN_WORD.get()) {
+        (Some(t), Some(w)) if mode & 1 != 0 && run.0 != 0 && run.1 > 0 && run_any(run.0) => Some((&t[..], &w[..])),
+        _ => None,
+    };
+    if want.is_none() && claims.is_none() {
+        push(a, b);
+        return;
+    }
+    let mut n = [(b - a) / PAGE, 0, 0];
+    let mut x = a;
+    while x < b {
+        let e = word_end(x, b);
+        let ok = match (want, chunk(x, false)) {
+            (Some(w), Some(c)) => word_ok(c, x, e, w),
+            _ => 0,
+        };
+        if ok == 0 && claims.is_none() {
+            push(x, e);
+            x = e;
+            continue;
+        }
+        let mut p = x;
+        while p < e {
+            let cur = ok >> (idx(p) % 64) & 1 != 0;
+            let left = cur || claims.is_some_and(|(t, w)| run_hit(t, w, p, run.0, run.1 - 1));
+            if !left {
+                push(p, p + PAGE);
+            } else {
+                n[if cur { 1 } else { 2 }] += 1;
+                if let Some(tp) = traced(p, p + PAGE) {
+                    trace_event(tp, &format!("left out of its batch's copies at the prologue's end ({})", if cur { "current" } else { "an earlier part's claim" }));
+                }
+            }
+            p += PAGE;
+        }
+        x = e;
+    }
+    for (k, v) in n.into_iter().enumerate() {
+        if v != 0 {
+            DEDUP[k].fetch_add(v, Ordering::Relaxed);
+        }
+    }
+}
+
 thread_local! {
     /// This thread's lookups served not yet added to RUN_SHARED.
     static RUN_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1051,7 +1183,16 @@ fn run_share_line() -> String {
     if hits == 0 && claimed == 0 {
         return String::new();
     }
-    format!("    front end 2's run-shared uploads (`Exec::fe2_share`): {claimed} pages claimed by parallel runs' parts for their copies, {left} left to an earlier part's claim at the copy; {hits} page lookups found a page claimed by an earlier part or batch of the run\n")
+    format!("    front end 2's run-shared uploads (`Exec::fe2_share`): {claimed} pages claimed by parallel runs' parts for their copies, {left} left to an earlier part's claim at the copy; {hits} page lookups found a page claimed by an earlier part or batch of the run; claims over an unchanged page (same run later part, run +1, +2..8, other; no run) {:?}; CPU-copied pages refreshed for written placements {}; pages copied from whole chunks {}{}\n", RUN_DUP.each_ref().map(|c| c.load(Ordering::Relaxed)), NO_CPU_VALID.load(Ordering::Relaxed), CHUNK_COPIES.load(Ordering::Relaxed), dedup_part() + &claim_part())
+}
+
+/// Status part: `DS_FE2_DEDUP`'s filter.
+fn dedup_part() -> String {
+    if dedup_mode() == 0 {
+        return String::new();
+    }
+    let [seen, cur, claim] = [0, 1, 2].map(|k| DEDUP[k].load(Ordering::Relaxed));
+    format!("; copies filtered at their prologue's end (`DS_FE2_DEDUP={}`): {seen} pages, {cur} left out as current, {claim} as an earlier part's", dedup_mode())
 }
 
 /// Clears the upload census's counts (`profile reset`; the pages' last
@@ -1060,7 +1201,7 @@ fn reset_up_census() {
     for c in UP_COUNTS.iter().flatten().flatten() {
         c.store(0, Ordering::Relaxed);
     }
-    *UP_FLIPS.lock() = UpFlips { flip: 0, pages: 0, again: 0, by: [[0; 5]; 4], worst: Vec::new(), flips: 0 };
+    *UP_FLIPS.lock() = UpFlips { flip: 0, pages: 0, again: 0, by: [[0; 5]; 5], worst: Vec::new(), flips: 0 };
 }
 
 /// The upload census (`DS_FE2_UPCENSUS=1`; "" otherwise).
@@ -1108,7 +1249,7 @@ fn up_census_line() -> String {
 const QUIET_FLIPS: u64 = 300;
 
 /// Per caller: [takes, ns, quiet takes, their ns] (`quiet_census_on`).
-static QUIET_TAKES: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
+static QUIET_TAKES: [[AtomicU64; 4]; 5] = [const { [const { AtomicU64::new(0) }; 4] }; 5];
 
 /// Whether every page of [a, b) is GPU-written and quiet (`QUIET_FLIPS`).
 fn quiet_range(a: u64, b: u64, frame: u64) -> bool {
@@ -1153,6 +1294,9 @@ pub fn set_caller(name: &str) {
         "gpu-gfx" => 0,
         n if n.starts_with("gpu-gfx-par") => 1,
         "gpu-acb0x50" => 2,
+        // (Its parallel workers apart since 2026-12-05: they made most of the "other compute
+        // queues'" checks in the walk.)
+        n if n.starts_with("gpu-acb0x50-par") => 4,
         _ => 3,
     };
     CALLER.with(|c| c.set(k));
@@ -1323,6 +1467,7 @@ fn make_chunk(slot: &'static AtomicPtr<Chunk>) -> &'static Chunk {
         wclean: std::array::from_fn(|_| AtomicU32::new(0)),
         wmax: std::array::from_fn(|_| AtomicU32::new(0)),
         wgen: std::array::from_fn(|_| AtomicU32::new(0)),
+        cpuval: std::array::from_fn(|_| AtomicU64::new(0)),
         clean: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
         wrote: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
         pgen: (0..CHUNK_PAGES).map(|_| AtomicU32::new(0)).collect(),
@@ -1460,6 +1605,71 @@ const S_HOT_PAGES: usize = 27;
 /// View pages the residency armed at its takes, armed here too (`adopt_armed`).
 const S_ADOPTED: usize = 33;
 
+/// `DS_FE2_LEAN=<bits>` (default 0; 15 on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): the checks' shared cache lines, which the graphics CP's
+/// profile in the walk's slow stretch showed as ~40% of its own check time (P572, um-pf-1,
+/// samples landing after locked instructions): 1, the counters of `STATS` kept per thread and
+/// added every LOCAL_STAT_FLUSH adds (`stat_add`); 2, no use counts in `set_clean` where nothing
+/// reads them (no host arming, no census: `uses_wanted`); 4, the takes in flight in slots read
+/// without a lock (`TK`, instead of TAKING's three locks a take); 8, the copy cache's quiet takes
+/// counted per thread (`precache::take_quiet`).
+fn lean_bits() -> u32 {
+    static L: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        let v = std::env::var("DS_FE2_LEAN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if v != 0 {
+            crate::info!("front end 2: lean checks {v} (`DS_FE2_LEAN`: 1 counters per thread, 2 no unread use counts, 4 takes in flight without a lock, 8 quiet takes counted per thread)");
+        }
+        v
+    })
+}
+
+pub(crate) const LEAN_STATS: u32 = 1;
+pub(crate) const LEAN_USES: u32 = 2;
+pub(crate) const LEAN_TAKING: u32 = 4;
+pub(crate) const LEAN_QUIET: u32 = 8;
+
+#[inline]
+pub(crate) fn lean_on(bit: u32) -> bool {
+    lean_bits() & bit != 0
+}
+
+/// `stat_add`'s adds per thread between flushes into STATS.
+const LOCAL_STAT_FLUSH: u32 = 64;
+
+thread_local! {
+    static LOCAL_STATS: std::cell::RefCell<([u64; 34], u32)> = const { std::cell::RefCell::new(([0; 34], 0)) };
+}
+
+/// Adds `n` to counter `k` of STATS (`DS_FE2_LEAN` 1: through this thread's own, added every
+/// LOCAL_STAT_FLUSH adds; status lags by as many).
+#[inline]
+fn stat_add(k: usize, n: u64) {
+    if !lean_on(LEAN_STATS) {
+        STATS[k].fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    LOCAL_STATS.with(|l| {
+        let mut l = l.borrow_mut();
+        l.0[k] += n;
+        l.1 += 1;
+        if l.1 >= LOCAL_STAT_FLUSH {
+            l.1 = 0;
+            for (i, v) in l.0.iter_mut().enumerate() {
+                if *v != 0 {
+                    STATS[i].fetch_add(std::mem::take(v), Ordering::Relaxed);
+                }
+            }
+        }
+    });
+}
+
+/// Whether `set_clean` keeps the words' use counts (`uses`, `use_ep`): read only by host
+/// arming (`try_arm`) and the censuses (`DS_FE2_LEAN` 2: otherwise not).
+#[inline]
+fn uses_wanted() -> bool {
+    !lean_on(LEAN_USES) || crate::hosted::on() || take_census_on() || why_unarmed_pages() != 0
+}
+
 /// Placement checks by size (pages: <16, <256, <4096, more): [checks,
 /// pages, takes, take ns].
 static BY_SIZE: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
@@ -1475,12 +1685,12 @@ fn size_class(pages: u64) -> usize {
 
 /// Counts a write-back the executor recorded.
 pub fn note_scatter() {
-    STATS[S_SCATTERS].fetch_add(1, Ordering::Relaxed);
+    stat_add(S_SCATTERS, 1);
 }
 
 /// Counts a CP write the GPU performs that also went into the mirror.
 pub fn note_cp_mirror() {
-    STATS[S_CP_MIRROR].fetch_add(1, Ordering::Relaxed);
+    stat_add(S_CP_MIRROR, 1);
 }
 
 /// Pages of [lo, hi) GPU work wrote (as far as front end 2 knows: its
@@ -1500,7 +1710,7 @@ pub fn gpu_pages(lo: u64, hi: u64) -> u64 {
 
 /// Counts pages copied into the mirror by the CPU (no import window).
 pub fn note_memcpy(pages: u64) {
-    STATS[S_MEMCPY].fetch_add(pages, Ordering::Relaxed);
+    stat_add(S_MEMCPY, pages);
 }
 
 /// A page of a view window the residency armed through the host at a take
@@ -1518,7 +1728,7 @@ pub fn adopt_armed(page: u64) {
     let Some(c) = chunk(page, false) else { return };
     let i = idx(page);
     c.armed[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
-    STATS[S_ADOPTED].fetch_add(1, Ordering::Relaxed);
+    stat_add(S_ADOPTED, 1);
     if traced(page, page + PAGE).is_some() {
         trace_event(page, "armed (adopted from the host)");
     }
@@ -1527,7 +1737,7 @@ pub fn adopt_armed(page: u64) {
 /// Counts written bindings whose pages no import window covers (their GPU
 /// writes cannot go back).
 pub fn note_unscatterable() {
-    STATS[S_UNSCATTERABLE].fetch_add(1, Ordering::Relaxed);
+    stat_add(S_UNSCATTERABLE, 1);
 }
 
 /// Pages of [a, e) (one word) that need no check for requirement `want`:
@@ -2068,7 +2278,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             }
             return Ok(());
         }
-        let t0 = std::time::Instant::now();
+        let t0 = super::record_opts::Timer::fast();
         let wl = work_laps();
         let rd = || if wl { unsafe { core::arch::x86_64::_rdtsc() } } else { 0 };
         let w0 = rd();
@@ -2090,7 +2300,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             if hot_run(a, b, frame) {
                 probe_add(P_HOT, 1);
                 probe_add(P_HOT_PAGES, (b - a) / PAGE);
-                STATS[S_HOT_RUNS].fetch_add(1, Ordering::Relaxed);
+                stat_add(S_HOT_RUNS, 1);
                 let _k = UpKind::new(1);
                 let tu = tsc();
                 let mut x = a;
@@ -2103,14 +2313,18 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     while y < b && !mine(y) {
                         y += PAGE;
                     }
-                    if !upload(x, y) {
-                        STATS[S_UPLOAD_FAILED].fetch_add(1, Ordering::Relaxed);
-                        STATS[S_SLOW_NS].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    let ok = {
+                        let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Upload);
+                        upload(x, y)
+                    };
+                    if !ok {
+                        stat_add(S_UPLOAD_FAILED, 1);
+                        stat_add(S_SLOW_NS, t0.elapsed().as_nanos() as u64);
                         return Err("an upload into the mirror failed");
                     }
-                    STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
-                    STATS[S_UPLOAD_PAGES].fetch_add((y - x) / PAGE, Ordering::Relaxed);
-                    STATS[S_HOT_PAGES].fetch_add((y - x) / PAGE, Ordering::Relaxed);
+                    stat_add(S_UPLOADS, 1);
+                    stat_add(S_UPLOAD_PAGES, (y - x) / PAGE);
+                    stat_add(S_HOT_PAGES, (y - x) / PAGE);
                     x = y;
                 }
                 caller_since(C_UPLOAD, tu);
@@ -2124,7 +2338,60 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             // least ours, instead of one of our own (`follow_take`).
             let tf = tsc();
             let pf = pt();
-            if follow_take(a, b, want) {
+            // (`follow_mode` 2: a big run's take claimed in the same search.)
+            let mut held: Option<Taking> = None;
+            let follows = if follow_mode() == 2 && (b - a) / PAGE >= CLAIM_PAGES {
+                match claim_take(a, b, want, ep) {
+                    Claim::Follow(id) => {
+                        wait_take(id, a, b);
+                        true
+                    }
+                    Claim::Own(t) => {
+                        held = Some(t);
+                        false
+                    }
+                    Claim::Split(cov, own) => {
+                        caller_since(C_FOLLOW, tf);
+                        // Our pieces first, then the others' (none waits holding a claim).
+                        for (p, q, t) in own {
+                            CLAIMS[3].fetch_add(1, Ordering::Relaxed);
+                            CLAIMS[4].fetch_add((q - p) / PAGE, Ordering::Relaxed);
+                            if let Err(e) = check_run(p, q, ep, frame, !gpu_writes, mine, upload, armable, written, class, Some(t)) {
+                                stat_add(S_SLOW_NS, t0.elapsed().as_nanos() as u64);
+                                return Err(e);
+                            }
+                        }
+                        for (p, q, id) in cov {
+                            CLAIMS[5].fetch_add(1, Ordering::Relaxed);
+                            CLAIMS[6].fetch_add((q - p) / PAGE, Ordering::Relaxed);
+                            wait_take(id, p, q);
+                            let r = {
+                                let _k = UpKind::new(3);
+                                followed(p, q, want, mine, upload)
+                            };
+                            let r = match r {
+                                Ok(true) => Ok(()),
+                                Ok(false) => {
+                                    CLAIMS[7].fetch_add(1, Ordering::Relaxed);
+                                    check_run(p, q, ep, frame, !gpu_writes, mine, upload, armable, written, class, None)
+                                }
+                                Err(e) => Err(e),
+                            };
+                            if let Err(e) = r {
+                                stat_add(S_SLOW_NS, t0.elapsed().as_nanos() as u64);
+                                return Err(e);
+                            }
+                        }
+                        if wl {
+                            work_part(2, rd().wrapping_sub(wr), (b - a) / PAGE);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                follow_take(a, b, want)
+            };
+            if follows {
                 probe_add(P_FOLLOW, 1);
                 let r = {
                     let _k = UpKind::new(3);
@@ -2145,7 +2412,7 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        STATS[S_SLOW_NS].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        stat_add(S_SLOW_NS, t0.elapsed().as_nanos() as u64);
                         return Err(e);
                     }
                 }
@@ -2157,10 +2424,10 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
             probe_add(P_TAKES, 1);
             probe_add(P_TAKE_PAGES, (b - a) / PAGE);
             let pc = pt();
-            let checked = check_run(a, b, ep, frame, !gpu_writes, mine, upload, armable, written, class);
+            let checked = check_run(a, b, ep, frame, !gpu_writes, mine, upload, armable, written, class, held);
             pdone(P_CHECKRUN_NS, pc);
             if let Err(e) = checked {
-                STATS[S_SLOW_NS].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                stat_add(S_SLOW_NS, t0.elapsed().as_nanos() as u64);
                 return Err(e);
             }
             if let Some(k) = reasons {
@@ -2177,9 +2444,10 @@ fn ensure_inner(lo: u64, hi: u64, want: u32, ep: u32, gpu_writes: bool, mine: &d
         if wl {
             work_check(rd().wrapping_sub(w0));
         }
-        STATS[S_SLOW_NS].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let slow_ns = t0.elapsed().as_nanos() as u64;
+        stat_add(S_SLOW_NS, slow_ns);
         // (A long one is a hitch cause: `gpu::hitch`.)
-        super::hitch::note_since(super::hitch::Kind::Mirror, t0, || format!("check of {lo:#x}..{hi:#x}: {} runs, {} pages", bad.len(), bad.iter().map(|r| (r.1 - r.0) / PAGE).sum::<u64>()));
+        super::hitch::note_us(super::hitch::Kind::Mirror, slow_ns / 1000, || format!("check of {lo:#x}..{hi:#x}: {} runs, {} pages", bad.len(), bad.iter().map(|r| (r.1 - r.0) / PAGE).sum::<u64>()));
         Ok(())
     })
 }
@@ -2197,14 +2465,15 @@ impl Drop for ProbeRuns {
 }
 
 /// Arms (`arm`: hosted, where allowed) and takes [a, b), uploads its pages
-/// M lacks (not `mine`), and marks its valid pages clean in epoch `ep`.
+/// M lacks (not `mine`), and marks its valid pages clean in epoch `ep`. `held`: [a, b)
+/// registered already (`claim_take`; not widened).
 #[allow(clippy::too_many_arguments)]
-fn check_run(a: u64, b: u64, ep: u32, frame: u64, arm: bool, mine: &dyn Fn(u64) -> bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable, written: &mut Vec<u64>, class: &[AtomicU64; 4]) -> Result<(), &'static str> {
+fn check_run(a: u64, b: u64, ep: u32, frame: u64, arm: bool, mine: &dyn Fn(u64) -> bool, upload: &mut dyn FnMut(u64, u64) -> bool, armable: &Armable, written: &mut Vec<u64>, class: &[AtomicU64; 4], held: Option<Taking>) -> Result<(), &'static str> {
     let pw = (slow_place_us() != 0).then(std::time::Instant::now);
-    let (ta, tb) = widen(a, b);
+    let (ta, tb) = if held.is_some() { (a, b) } else { widen(a, b) };
     probe_ns(P_WIDEN_NS, pw);
     // (Until its pages are stamped: `follow_take`.)
-    let _taking = Taking::new(ta, tb, ep);
+    let _taking = held.unwrap_or_else(|| Taking::new(ta, tb, ep));
     let pr = (slow_place_us() != 0).then(std::time::Instant::now);
     take_run(a, b, ta, tb, frame, arm, armable, written, class);
     probe_ns(P_TAKERUN_NS, pr);
@@ -2364,7 +2633,7 @@ fn armable_now(a: u64, b: u64, frame: u64, not: &mut [u64; 6]) -> u64 {
             not[2] += cand.count_ones() as u64;
             cand = 0;
         }
-        if cand != 0 && c.uses[w].load(Ordering::Relaxed) < ARM_USES {
+        if cand != 0 && c.uses[w].load(Ordering::Relaxed) < arm_uses() {
             not[3] += cand.count_ones() as u64;
             cand = 0;
         }
@@ -2374,7 +2643,7 @@ fn armable_now(a: u64, b: u64, frame: u64, not: &mut [u64; 6]) -> u64 {
             let k = r.trailing_zeros() as usize;
             r &= r - 1;
             let wrote = c.wrote[base + k].load(Ordering::Acquire) as u64;
-            let need = ARM_QUIET << c.level[base + k].load(Ordering::Acquire);
+            let need = arm_quiet() << c.level[base + k].load(Ordering::Acquire);
             if wrote == 0 || frame.saturating_sub(wrote - 1) < need {
                 not[4] += 1;
                 cand &= !(1u64 << k);
@@ -2480,7 +2749,7 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
     written.clear();
     let quiet = quiet_census_on().then(|| quiet_range(ta, tb, frame));
     hole_snapshot(ta, tb);
-    let tt = std::time::Instant::now();
+    let tt = super::record_opts::Timer::fast();
     let t = tsc();
     let r = super::precache::take_written_for(ta, tb - ta, written, None, crate::mem::WW_WHO_FE2);
     if slow_place_us() != 0 {
@@ -2498,10 +2767,10 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
             note_wb_pages(&WB_CPU_PAGES, pg, PAGE);
         }
     }
-    super::hitch::note_since(super::hitch::Kind::Mirror, tt, || format!("take of {ta:#x}..{tb:#x} ({} pages, {} written)", (tb - ta) / PAGE, written.len()));
     let tns = tt.elapsed().as_nanos() as u64;
-    STATS[S_TAKE_NS].fetch_add(tns, Ordering::Relaxed);
-    STATS[S_TAKES].fetch_add(1, Ordering::Relaxed);
+    super::hitch::note_us(super::hitch::Kind::Mirror, tns / 1000, || format!("take of {ta:#x}..{tb:#x} ({} pages, {} written)", (tb - ta) / PAGE, written.len()));
+    stat_add(S_TAKE_NS, tns);
+    stat_add(S_TAKES, 1);
     if callers_on() {
         caller_count(C_TAKES, 1);
     }
@@ -2516,7 +2785,7 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
             s[3].fetch_add(tns, Ordering::Relaxed);
         }
     }
-    STATS[S_TAKE_WRITTEN].fetch_add(written.len() as u64, Ordering::Relaxed);
+    stat_add(S_TAKE_WRITTEN, written.len() as u64);
     if take_census_on() && crate::hosted::on() {
         let role = super::prio::role();
         if matches!(role, 0 | 2) {
@@ -2550,7 +2819,7 @@ fn take_run(a: u64, b: u64, ta: u64, tb: u64, frame: u64, arm: bool, armable: &A
         super::fe2census::note_take(ta, tb, written, CALLER.with(|c| c.get()));
     }
     if r.is_none() {
-        STATS[S_TAKE_FAILED].fetch_add(1, Ordering::Relaxed);
+        stat_add(S_TAKE_FAILED, 1);
         invalidate(ta, tb - ta);
     } else if take_all() {
         // Diagnosis: as if the take found every page written (what takes
@@ -2885,9 +3154,9 @@ fn fix_run(a: u64, b: u64, ep: u32, mine: &dyn Fn(u64) -> bool, upload: &mut dyn
     };
     // Valid pages are clean in this epoch (uploaded ones become valid when
     // the caller's batch is queued: `uploaded`).
-    let tc = std::time::Instant::now();
+    let tc = super::record_opts::Timer::fast();
     set_clean(a, b, ep, false);
-    super::hitch::note_since(super::hitch::Kind::Mirror, tc, || format!("clean marks of {a:#x}..{b:#x}"));
+    super::hitch::note_us(super::hitch::Kind::Mirror, tc.elapsed().as_micros() as u64, || format!("clean marks of {a:#x}..{b:#x}"));
     if failed {
         return Err("an upload into the mirror failed");
     }
@@ -3017,18 +3286,22 @@ pub fn audit_still(p: u64) -> bool {
 /// (pages, whether an upload failed; the rest of the range is still made
 /// current).
 fn upload_lacking(a: u64, b: u64, mine: &dyn Fn(u64) -> bool, upload: &mut dyn FnMut(u64, u64) -> bool) -> (u64, bool) {
-    let tu = std::time::Instant::now();
+    let tu = super::record_opts::Timer::fast();
     let mut failed = false;
     let mut pages = 0u64;
     let mut run: Option<(u64, u64)> = None;
     let mut flush = |run: &mut Option<(u64, u64)>, failed: &mut bool, pages: &mut u64| {
         if let Some((x, y)) = run.take() {
-            if !upload(x, y) {
-                STATS[S_UPLOAD_FAILED].fetch_add(1, Ordering::Relaxed);
+            let ok = {
+                let _cpu = crate::gpu::cpu_profile::scope(crate::gpu::cpu_profile::Part::Fe2Upload);
+                upload(x, y)
+            };
+            if !ok {
+                stat_add(S_UPLOAD_FAILED, 1);
                 *failed = true;
             } else {
-                STATS[S_UPLOADS].fetch_add(1, Ordering::Relaxed);
-                STATS[S_UPLOAD_PAGES].fetch_add((y - x) / PAGE, Ordering::Relaxed);
+                stat_add(S_UPLOADS, 1);
+                stat_add(S_UPLOAD_PAGES, (y - x) / PAGE);
                 *pages += (y - x) / PAGE;
             }
         }
@@ -3059,7 +3332,7 @@ fn upload_lacking(a: u64, b: u64, mine: &dyn Fn(u64) -> bool, upload: &mut dyn F
     }
     flush(&mut run, &mut failed, &mut pages);
     // (Long parts are hitch causes: `gpu::hitch`.)
-    super::hitch::note_since(super::hitch::Kind::Mirror, tu, || format!("uploads of {a:#x}..{b:#x} into the mirror"));
+    super::hitch::note_us(super::hitch::Kind::Mirror, tu.elapsed().as_micros() as u64, || format!("uploads of {a:#x}..{b:#x} into the mirror"));
     (pages, failed)
 }
 
@@ -3081,24 +3354,278 @@ static FOLLOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `DS_FE2_FOLLOW=0` (A/B): every check takes for itself, as before
 /// 2026-10-28 evening.
 fn follow_on() -> bool {
-    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *W.get_or_init(|| std::env::var("DS_FE2_FOLLOW").ok().as_deref() != Some("0"))
+    follow_mode() != 0
 }
 
-/// Takes in flight from here until dropped.
-struct Taking(u64);
+/// `DS_FE2_FOLLOW`: 0 off, 1 a check follows a take in flight that contains its run; 2 (the
+/// default) also a run of CLAIM_PAGES or more claims its take in the search for others' (`claim_take`),
+/// and follows the takes in flight it overlaps for their pieces, taking only the rest. The
+/// parts of a parallel run wake together: on the desktop walk four of queue 0x50's parts took
+/// the same ~100 MB range at once (same start, other ends), each finding none in flight
+/// before the others registered; at 0.5-0.7 ms each against ~0.15 ms alone, 20-27% of all
+/// take time overlapped another take in flight (2026-12-04). The default on Windows with its own
+/// core from then (`prio::own_core_defaults`), everywhere from 2026-12-07: the Steam machine
+/// (Ryzen 9600X, RADV), P618 at the benchmark spot, interleaved, 9 runs against 17: 58.48 fps against
+/// 58.21, 1% lows 45.1 against 44.0, alike in both rounds.
+fn follow_mode() -> u32 {
+    static W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *W.get_or_init(|| match std::env::var("DS_FE2_FOLLOW").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Runs claimed with the search (`follow_mode` 2): at least this many pages (past `widen`'s).
+const CLAIM_PAGES: u64 = 1024;
+
+/// [runs claimed whole, runs that followed a take containing them, runs split, pieces taken
+/// of split runs, their pages, pieces followed, their pages, followed pieces that took anyway]
+/// (`claim_take`; status).
+static CLAIMS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// A big run's take, claimed in the search for the takes in flight (`follow_mode` 2).
+enum Claim {
+    /// Another's take in flight contains it (its id).
+    Follow(u64),
+    /// None overlaps it: registered for its take.
+    Own(Taking),
+    /// Pieces overlapped by others' takes (start, end, id), and the rest registered.
+    Split(Vec<(u64, u64, u64)>, Vec<(u64, u64, Taking)>),
+}
+
+/// Claims [a, b)'s take for epoch `ep` against the takes in flight whose stamps meet `want`.
+fn claim_take(a: u64, b: u64, want: u32, ep: u32) -> Claim {
+    if lean_on(LEAN_TAKING) {
+        return claim_take_lean(a, b, want, ep);
+    }
+    let mut g = TAKING.lock();
+    if let Some(e) = g.iter().find(|e| e.0 <= a && b <= e.1 && e.2 >= want) {
+        CLAIMS[1].fetch_add(1, Ordering::Relaxed);
+        return Claim::Follow(e.3);
+    }
+    let mut over: Vec<(u64, u64, u64)> = g.iter().filter(|e| e.2 >= want && e.0 < b && a < e.1).map(|e| (e.0.max(a), e.1.min(b), e.3)).collect();
+    let mut reg = |p: u64, q: u64, g: &mut Vec<(u64, u64, u32, u64)>| {
+        let id = TAKING_IDS.fetch_add(1, Ordering::Relaxed);
+        g.push((p, q, ep, id));
+        Taking(id, TK_LEGACY)
+    };
+    if over.is_empty() {
+        CLAIMS[0].fetch_add(1, Ordering::Relaxed);
+        return Claim::Own(reg(a, b, &mut g));
+    }
+    let (cov, own) = split_over(a, b, &mut over);
+    let own: Vec<(u64, u64, Taking)> = own.into_iter().map(|(p, q)| (p, q, reg(p, q, &mut g))).collect();
+    CLAIMS[2].fetch_add(1, Ordering::Relaxed);
+    Claim::Split(cov, own)
+}
+
+/// `claim_take` with the takes in flight in slots (`DS_FE2_LEAN` 4): claims among themselves
+/// under TK_CLAIM, read without a lock. (A small take registering meanwhile may be missed: both
+/// then take, as every check did with `DS_FE2_FOLLOW=0`.)
+fn claim_take_lean(a: u64, b: u64, want: u32, ep: u32) -> Claim {
+    let _g = TK_CLAIM.lock();
+    let mut inside = None;
+    let mut over: Vec<(u64, u64, u64)> = Vec::new();
+    tk_each(|p, q, e, id| {
+        if e >= want && p < b && a < q {
+            if p <= a && b <= q && inside.is_none() {
+                inside = Some(id);
+            }
+            over.push((p.max(a), q.min(b), id));
+        }
+    });
+    if let Some(id) = inside {
+        CLAIMS[1].fetch_add(1, Ordering::Relaxed);
+        return Claim::Follow(id);
+    }
+    if over.is_empty() {
+        CLAIMS[0].fetch_add(1, Ordering::Relaxed);
+        return Claim::Own(Taking::new(a, b, ep));
+    }
+    let (cov, own) = split_over(a, b, &mut over);
+    let own: Vec<(u64, u64, Taking)> = own.into_iter().map(|(p, q)| (p, q, Taking::new(p, q, ep))).collect();
+    CLAIMS[2].fetch_add(1, Ordering::Relaxed);
+    Claim::Split(cov, own)
+}
+
+/// The takes in flight without a lock (`DS_FE2_LEAN` 4): a slot a line, a bit of TK_MASK each
+/// while held. Its id, 0 when free, is stored after its range and read before and after it (ids
+/// never repeat: a change means another take's range).
+const TK_SLOTS: usize = 64;
+
+#[repr(align(64))]
+struct TkSlot {
+    id: AtomicU64,
+    a: AtomicU64,
+    b: AtomicU64,
+    ep: AtomicU32,
+}
+
+static TK: [TkSlot; TK_SLOTS] = [const { TkSlot { id: AtomicU64::new(0), a: AtomicU64::new(0), b: AtomicU64::new(0), ep: AtomicU32::new(0) } }; TK_SLOTS];
+static TK_MASK: AtomicU64 = AtomicU64::new(0);
+static TK_CLAIM: Mutex<()> = Mutex::new(());
+/// Threads given a first slot to try (`tk_claim`).
+static TK_THREADS: AtomicU64 = AtomicU64::new(0);
+/// Takes not registered: every slot held (status).
+static TK_FULL: AtomicU64 = AtomicU64::new(0);
+/// `Taking`'s second field: registered in TAKING, or nowhere (else its slot).
+const TK_LEGACY: u8 = 0xff;
+const TK_NONE: u8 = 0xfe;
+
+thread_local! {
+    static TK_FIRST: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+/// A free slot, held from here (None: all held).
+fn tk_claim() -> Option<usize> {
+    let first = TK_FIRST.with(|c| {
+        if c.get() == u32::MAX {
+            c.set((TK_THREADS.fetch_add(1, Ordering::Relaxed) as u32).wrapping_mul(7) % TK_SLOTS as u32);
+        }
+        c.get()
+    });
+    loop {
+        let free = !TK_MASK.load(Ordering::Relaxed);
+        if free == 0 {
+            return None;
+        }
+        // (The first free one from this thread's own.)
+        let s = (free.rotate_right(first).trailing_zeros() + first) % TK_SLOTS as u32;
+        let bit = 1u64 << s;
+        if TK_MASK.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+            return Some(s as usize);
+        }
+    }
+}
+
+/// Calls `f(start, end, epoch, id)` for each take in flight in a slot (as read: one registered
+/// meanwhile may be missed, as one registered after a look at TAKING was).
+#[inline]
+fn tk_each(mut f: impl FnMut(u64, u64, u32, u64)) {
+    let mut m = TK_MASK.load(Ordering::Acquire);
+    while m != 0 {
+        let t = &TK[m.trailing_zeros() as usize];
+        m &= m - 1;
+        let id = t.id.load(Ordering::Acquire);
+        if id == 0 {
+            continue;
+        }
+        let (a, b, ep) = (t.a.load(Ordering::Relaxed), t.b.load(Ordering::Relaxed), t.ep.load(Ordering::Relaxed));
+        std::sync::atomic::fence(Ordering::Acquire);
+        if t.id.load(Ordering::Relaxed) != id {
+            continue;
+        }
+        f(a, b, ep, id);
+    }
+}
+
+/// Whether take `id` is in flight in a slot.
+fn tk_has(id: u64) -> bool {
+    let mut m = TK_MASK.load(Ordering::Acquire);
+    while m != 0 {
+        let t = &TK[m.trailing_zeros() as usize];
+        m &= m - 1;
+        if t.id.load(Ordering::Acquire) == id {
+            return true;
+        }
+    }
+    false
+}
+
+/// [a, b) split by the takes `over` overlapping it (start, end, id; clipped to it): the pieces
+/// they cover, each to the earliest-starting one, and the rest, both in order and together
+/// [a, b) exactly.
+fn split_over(a: u64, b: u64, over: &mut [(u64, u64, u64)]) -> (Vec<(u64, u64, u64)>, Vec<(u64, u64)>) {
+    over.sort_unstable();
+    let (mut cov, mut own) = (Vec::new(), Vec::new());
+    let mut x = a;
+    for &(p, q, id) in over.iter() {
+        let (p, q) = (p.max(x), q.min(b));
+        if q <= p {
+            continue;
+        }
+        if p > x {
+            own.push((x, p));
+        }
+        cov.push((p, q, id));
+        x = q;
+    }
+    if x < b {
+        own.push((x, b));
+    }
+    (cov, own)
+}
+
+/// Waits until take `id` (over [a, b), for the timeline) has ended.
+fn wait_take(id: u64, a: u64, b: u64) {
+    let mut k = 0u32;
+    let tl = super::timeline::mark();
+    loop {
+        // (Read before the list: an end after it shows as a change.)
+        let seen = TAKING_ENDED.load(Ordering::Acquire);
+        let still = if lean_on(LEAN_TAKING) { tk_has(id) } else { TAKING.lock().iter().any(|e| e.3 == id) };
+        if !still {
+            super::timeline::end_min(tl, 100, || format!("wait: another thread's take around {a:#x}..{b:#x} ({} pages)", (b - a) / PAGE));
+            return;
+        }
+        while TAKING_ENDED.load(Ordering::Acquire) == seen {
+            k += 1;
+            if k < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Status part: `follow_mode` 2's claims.
+fn claim_part() -> String {
+    if follow_mode() != 2 {
+        return String::new();
+    }
+    let c = CLAIMS.each_ref().map(|x| x.load(Ordering::Relaxed));
+    let lean = if lean_on(LEAN_TAKING) { format!("; takes in flight in slots (`DS_FE2_LEAN` 4): {} with every slot held", TK_FULL.load(Ordering::Relaxed)) } else { String::new() };
+    format!("; big runs' takes claimed with the search (`DS_FE2_FOLLOW=2`): {} whole, {} followed a take containing them, {} split ({} pieces taken, {} pages; {} pieces followed, {} pages, {} of them took anyway){lean}", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
+}
+
+/// Takes in flight from here until dropped: (id, its slot or TK_LEGACY, TK_NONE).
+struct Taking(u64, u8);
 
 impl Taking {
     fn new(ta: u64, tb: u64, ep: u32) -> Taking {
         let id = TAKING_IDS.fetch_add(1, Ordering::Relaxed);
-        TAKING.lock().push((ta, tb, ep, id));
-        Taking(id)
+        if !lean_on(LEAN_TAKING) {
+            TAKING.lock().push((ta, tb, ep, id));
+            return Taking(id, TK_LEGACY);
+        }
+        let Some(s) = tk_claim() else {
+            TK_FULL.fetch_add(1, Ordering::Relaxed);
+            return Taking(id, TK_NONE);
+        };
+        let t = &TK[s];
+        // (After the claim, which saw the last holder's id cleared: a reader of that id that
+        // reads any of these sees it changed.)
+        std::sync::atomic::fence(Ordering::Release);
+        t.a.store(ta, Ordering::Relaxed);
+        t.b.store(tb, Ordering::Relaxed);
+        t.ep.store(ep, Ordering::Relaxed);
+        t.id.store(id, Ordering::Release);
+        Taking(id, s as u8)
     }
 }
 
 impl Drop for Taking {
     fn drop(&mut self) {
-        TAKING.lock().retain(|e| e.3 != self.0);
+        match self.1 {
+            TK_LEGACY => TAKING.lock().retain(|e| e.3 != self.0),
+            TK_NONE => return,
+            s => {
+                TK[s as usize].id.store(0, Ordering::Release);
+                TK_MASK.fetch_and(!(1u64 << s), Ordering::Release);
+            }
+        }
         TAKING_ENDED.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -3110,31 +3637,26 @@ fn follow_take(a: u64, b: u64, want: u32) -> bool {
     if !follow_on() {
         return false;
     }
-    let id = {
+    let id = if lean_on(LEAN_TAKING) {
+        let mut found = None;
+        tk_each(|p, q, e, id| {
+            if found.is_none() && p <= a && b <= q && e >= want {
+                found = Some(id);
+            }
+        });
+        match found {
+            Some(id) => id,
+            None => return false,
+        }
+    } else {
         let g = TAKING.lock();
         match g.iter().find(|e| e.0 <= a && b <= e.1 && e.2 >= want) {
             Some(e) => e.3,
             None => return false,
         }
     };
-    let mut k = 0u32;
-    let tl = super::timeline::mark();
-    loop {
-        // (Read before the list: an end after it shows as a change.)
-        let seen = TAKING_ENDED.load(Ordering::Acquire);
-        if !TAKING.lock().iter().any(|e| e.3 == id) {
-            super::timeline::end_min(tl, 100, || format!("wait: another thread's take around {a:#x}..{b:#x} ({} pages)", (b - a) / PAGE));
-            return true;
-        }
-        while TAKING_ENDED.load(Ordering::Acquire) == seen {
-            k += 1;
-            if k < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
+    wait_take(id, a, b);
+    true
 }
 
 /// After another's take over [a, b) (`follow_take`): Ok(true) when nothing
@@ -3238,12 +3760,17 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
             for k in i..i + ((e - x) / PAGE) as usize {
                 c.clean[k].store(ep, Ordering::Release);
             }
-            c.wmax[w].fetch_max(ep, Ordering::AcqRel);
+            // (Epochs only grow: a stamp at `ep` or later already there needs no locked
+            // instruction. This and the two below were ~0.5% of the graphics CP's samples as
+            // unconditional read-modify-writes, P89 2026-12-02.)
+            if c.wmax[w].load(Ordering::Acquire) < ep {
+                c.wmax[w].fetch_max(ep, Ordering::AcqRel);
+            }
         }
         // A take's first look at the word in this epoch counts as a use.
-        if !validate && c.use_ep[w].swap(ep, Ordering::AcqRel) != ep {
+        if !validate && uses_wanted() && c.use_ep[w].load(Ordering::Acquire) != ep && c.use_ep[w].swap(ep, Ordering::AcqRel) != ep {
             let u = &c.uses[w];
-            if u.load(Ordering::Relaxed) < ARM_USES {
+            if u.load(Ordering::Relaxed) < arm_uses() {
                 u.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -3257,7 +3784,7 @@ fn set_clean(a: u64, b: u64, ep: u32, validate: bool) {
             }
             c.seen[w].fetch_or(unseen, Ordering::AcqRel);
         }
-        if validate {
+        if validate && c.valid[w].load(Ordering::Acquire) & mask != mask {
             c.valid[w].fetch_or(mask, Ordering::AcqRel);
         }
         stamp(x, e, if validate { STAMP_VALID } else { STAMP_CLEAN });
@@ -3302,7 +3829,7 @@ fn note_arming_ended(a: u64, b: u64) {
                     let _ = l.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some((v + 1).min(ARM_MAX_LEVEL)));
                     c.wrote[base + k].store(f, Ordering::Release);
                 }
-                STATS[S_ARM_ENDED].fetch_add(gone.count_ones() as u64, Ordering::Relaxed);
+                stat_add(S_ARM_ENDED, gone.count_ones() as u64);
             }
         }
         x = e;
@@ -3428,7 +3955,7 @@ fn try_arm(a: u64, b: u64, frame: u64, armable: &Armable) {
             not[R_GPU] += g.count_ones() as u64;
             cand &= !g;
         }
-        if cand != 0 && c.uses[w].load(Ordering::Relaxed) < ARM_USES {
+        if cand != 0 && c.uses[w].load(Ordering::Relaxed) < arm_uses() {
             not[R_USES] += cand.count_ones() as u64;
             cand = 0;
         }
@@ -3438,7 +3965,7 @@ fn try_arm(a: u64, b: u64, frame: u64, armable: &Armable) {
             let k = r.trailing_zeros() as usize;
             r &= r - 1;
             let wrote = c.wrote[base + k].load(Ordering::Acquire) as u64;
-            let need = ARM_QUIET << (c.level[base + k].load(Ordering::Acquire) + quiet_shift).min(16);
+            let need = arm_quiet() << (c.level[base + k].load(Ordering::Acquire) + quiet_shift).min(16);
             if wrote == 0 || frame.saturating_sub(wrote - 1) < need {
                 not[R_QUIET] += 1;
                 cand &= !(1u64 << k);
@@ -3531,7 +4058,7 @@ fn why_unarmed(a: u64, b: u64, frame: u64, armable: &Armable) {
             not[R_GPU] += g.count_ones() as u64;
             cand &= !g;
         }
-        if cand != 0 && c.uses[w].load(Ordering::Relaxed) < ARM_USES {
+        if cand != 0 && c.uses[w].load(Ordering::Relaxed) < arm_uses() {
             not[R_USES] += cand.count_ones() as u64;
             cand = 0;
         }
@@ -3542,7 +4069,7 @@ fn why_unarmed(a: u64, b: u64, frame: u64, armable: &Armable) {
             r &= r - 1;
             let wrote = c.wrote[base + k].load(Ordering::Acquire) as u64;
             let level = c.level[base + k].load(Ordering::Acquire);
-            let need = ARM_QUIET << level;
+            let need = arm_quiet() << level;
             if wrote == 0 || frame.saturating_sub(wrote - 1) < need {
                 not[R_QUIET] += 1;
                 cand &= !(1u64 << k);
@@ -4020,7 +4547,7 @@ fn watch() {
                 let v = c.level[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some((v + 1).min(ARM_MAX_LEVEL))).unwrap_or(0);
                 c.cgen.fetch_add(1, Ordering::AcqRel);
                 FAULTS[F_ENDED].fetch_add(1, Ordering::Relaxed);
-                STATS[S_ARM_ENDED].fetch_add(1, Ordering::Relaxed);
+                stat_add(S_ARM_ENDED, 1);
                 let wa = page & !(64 * PAGE - 1);
                 let lv = (v + 1).min(ARM_MAX_LEVEL);
                 match hit.iter_mut().find(|h| h.0 == wa) {
@@ -4226,12 +4753,12 @@ fn arm_part(x: u64, y: u64, frame: u64) {
         hold_part(x, y);
         return;
     }
-    STATS[S_ARM_RUNS].fetch_add(1, Ordering::Relaxed);
+    stat_add(S_ARM_RUNS, 1);
     let t = std::time::Instant::now();
     let r = crate::hosted::arm(x, y - x);
     super::hitch::note_since(super::hitch::Kind::Mirror, t, || format!("arming {x:#x}+{:#x}", y - x));
     if r.is_err() {
-        STATS[S_ARM_FAILED].fetch_add(1, Ordering::Relaxed);
+        stat_add(S_ARM_FAILED, 1);
         return;
     }
     let mut p = x;
@@ -4251,7 +4778,7 @@ fn arm_part(x: u64, y: u64, frame: u64) {
         }
         p = e;
     }
-    STATS[S_ARMED].fetch_add((y - x) / PAGE, Ordering::Relaxed);
+    stat_add(S_ARMED, (y - x) / PAGE);
     if C4_ARMING.with(|f| f.get()) {
         c4_note_armed(x, y);
     } else if BEHIND_ARMING.with(|f| f.get()) {
@@ -4300,12 +4827,12 @@ fn hold_part(x: u64, y: u64) {
             continue;
         }
         let g = k == 1;
-        STATS[S_ARM_RUNS].fetch_add(1, Ordering::Relaxed);
+        stat_add(S_ARM_RUNS, 1);
         let t = std::time::Instant::now();
         let r = if g { crate::hosted::hold(p, q - p) } else { crate::hosted::arm(p, q - p) };
         super::hitch::note_since(super::hitch::Kind::Mirror, t, || format!("{} {p:#x}+{:#x}", if g { "holding" } else { "arming" }, q - p));
         if r.is_err() {
-            STATS[S_ARM_FAILED].fetch_add(1, Ordering::Relaxed);
+            stat_add(S_ARM_FAILED, 1);
             if g {
                 HOLD[H_FAILED].fetch_add(1, Ordering::Relaxed);
             }
@@ -4338,7 +4865,7 @@ fn hold_part(x: u64, y: u64) {
             crate::engine::note_value(crate::engine::C_HELD, p, n);
             crate::engine::note_held_record(p, n);
         }
-        STATS[S_ARMED].fetch_add((q - p) / PAGE, Ordering::Relaxed);
+        stat_add(S_ARMED, (q - p) / PAGE);
         p = q;
     }
 }
@@ -4385,6 +4912,93 @@ pub fn generations(runs: &[(u64, u64)], out: &mut Vec<u32>) {
     }
 }
 
+/// Page `p` is about to be copied into the mirror's staging by the CPU (`Exec::fe2_upload`'s
+/// pages without an import window): its word's generation now, taken BEFORE the copy (an
+/// invalidation after it then shows at `uploaded`), or None when the copy may not make the page
+/// valid (`DS_FE2_CPU_VALID=0`; GPU writes the CPU has yet to store there, `fallback_any_over`:
+/// the copy lacks them). Its contents are as of the copy, not of the batch's execution, so a
+/// generation taken at the queueing (`generations`) would miss an invalidation between: until
+/// 2026-11-26 such pages were never made valid, and every later check copied them again (85%
+/// of the uploads a flip in the tutorial's courtyard on the AMD Linux machine were unchanged
+/// pages, ~210 MiB; 7 fps there, 27 with them valid).
+pub fn cpu_copy_gen(p: u64) -> Option<u32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_FE2_CPU_VALID").ok().as_deref() != Some("0")) {
+        return None;
+    }
+    let c = chunk(p, true)?;
+    let g = c.wgen[idx(p) / 64].load(Ordering::Acquire);
+    (!fallback_any_over(p, p + PAGE)).then_some(g)
+}
+
+/// A written placement over [lo, hi) (`Exec::fe2_place_inner`, before its check): its pages a
+/// CPU copy made valid (`uploaded_cpu`) stop being, so this batch copies them afresh. Their
+/// copies are as of the copy, not of the batch's execution (`cpu_copy_gen`): GPU work that reads
+/// and writes such a page then stored stale words over the CPU's newer ones, through the CPU's
+/// stores of its writes without an import (the title's job objects in its heap, 2026-11-26: a BPE
+/// job worker read a list pointer 0x0100000004980000 at eboot+0xa18892 after ~5,000 flips, in 6
+/// of 6 runs; never with every such page copied at every check, as before). Read-only uses keep
+/// them valid.
+pub fn refresh_written(lo: u64, hi: u64) {
+    let lo = (lo & !(PAGE - 1)).max(MIRROR_BASE);
+    let hi = hi.next_multiple_of(PAGE).min(MIRROR_END);
+    let mut x = lo;
+    while x < hi {
+        let e = word_end(x, hi);
+        if let Some(c) = chunk(x, false) {
+            let w = idx(x) / 64;
+            let mask = word_mask(x, e);
+            if c.cpuval[w].load(Ordering::Acquire) & mask != 0 {
+                let m = c.cpuval[w].fetch_and(!mask, Ordering::AcqRel) & mask;
+                if c.valid[w].fetch_and(!m, Ordering::AcqRel) & m != 0 {
+                    c.cgen.fetch_add(1, Ordering::AcqRel);
+                }
+                // (A CPU copy in flight does not validate them either.)
+                c.wgen[w].fetch_add(1, Ordering::AcqRel);
+                NO_CPU_VALID.fetch_add(m.count_ones() as u64, Ordering::Relaxed);
+            }
+        }
+        x = e;
+    }
+}
+
+/// Pages copied on the GPU from driver-owned chunks' whole buffers where no import covered their
+/// window (`Exec::fe2_upload`, `vk::Ctx::dmabuf_chunk_src`; status).
+pub static CHUNK_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Pages a written placement took from their CPU copies' validity (`refresh_written`; status).
+pub static NO_CPU_VALID: AtomicU64 = AtomicU64::new(0);
+
+/// `uploaded` for pages copied by the CPU (`note_cpu_copy`): those it validates are marked
+/// (`refresh_written`).
+pub fn uploaded_cpu(runs: &[(u64, u64)], gens: &[u32], ep: u32) {
+    uploaded(runs, gens, ep);
+    for &(a, b) in runs {
+        if let Some(c) = chunk(a, false) {
+            let w = idx(a) / 64;
+            let mask = word_mask(a, b) & c.valid[w].load(Ordering::Acquire);
+            if mask != 0 {
+                c.cpuval[w].fetch_or(mask, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Page `p` was copied by the CPU with its word's generation `g` before the copy
+/// (`cpu_copy_gen`): appended to `runs` (`gens`, one per run: runs stay within a word), for
+/// `uploaded` at its batch's queueing.
+pub fn note_cpu_copy(p: u64, g: u32, runs: &mut Vec<(u64, u64)>, gens: &mut Vec<u32>) {
+    if let Some(l) = runs.last_mut() {
+        if l.1 == p && (l.1 - PAGE) & !(64 * PAGE - 1) == p & !(64 * PAGE - 1) {
+            // (The word's generation at its first page's copy: older, so at most stricter.)
+            l.1 = p + PAGE;
+            return;
+        }
+    }
+    runs.push((p, p + PAGE));
+    gens.push(g);
+}
+
 /// The batch whose prologue uploads `runs` was queued: their pages are
 /// valid and clean in epoch `ep` (loaded before it was queued), except in
 /// words invalidated since `gens` (`generations`) were taken (the upload may
@@ -4400,12 +5014,12 @@ pub fn uploaded(runs: &[(u64, u64)], gens: &[u32], ep: u32) {
             if let Some(c) = chunk(x, true) {
                 if Some(c.wgen[idx(x) / 64].load(Ordering::Acquire)) == g {
                     set_clean(x, e, ep, true);
-                    STATS[S_VALIDATED].fetch_add((e - x) / PAGE, Ordering::Relaxed);
+                    stat_add(S_VALIDATED, (e - x) / PAGE);
                     if let Some(p) = traced(x, e) {
                         trace_event(p, &format!("its upload's batch queued: validated in epoch {ep}"));
                     }
                 } else {
-                    STATS[S_RACED].fetch_add((e - x) / PAGE, Ordering::Relaxed);
+                    stat_add(S_RACED, (e - x) / PAGE);
                     if let Some(p) = traced(x, e) {
                         trace_event(p, &format!("its upload's batch queued: raced (word generation {g:?} then)"));
                     }
@@ -4497,7 +5111,7 @@ pub fn cpu_written(pages: &[u64]) {
             trace_event(p, "a take found it written (cpu_written)");
         }
     }
-    STATS[S_INVAL_TAKEN].fetch_add(n, Ordering::Relaxed);
+    stat_add(S_INVAL_TAKEN, n);
 }
 
 /// Guest [base, base+len) may have changed without a write mark (file
@@ -4512,7 +5126,7 @@ pub fn invalidate(base: u64, len: u64) {
     if lo >= hi {
         return;
     }
-    STATS[S_INVAL_CALLS].fetch_add(1, Ordering::Relaxed);
+    stat_add(S_INVAL_CALLS, 1);
     let f = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
     let mut x = lo;
     while x < hi {
@@ -4522,7 +5136,8 @@ pub fn invalidate(base: u64, len: u64) {
             let mask = word_mask(x, e);
             // (The chunk's generation only where a page was valid, as
             // `cpu_written`.)
-            if c.valid[w].fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
+            let was = c.valid[w].fetch_and(!mask, Ordering::AcqRel) & mask;
+            if was != 0 {
                 c.cgen.fetch_add(1, Ordering::AcqRel);
             }
             c.wgen[w].fetch_add(1, Ordering::AcqRel);
@@ -6391,7 +7006,7 @@ pub fn callers_line() -> String {
         return quiet;
     }
     let hz = super::threadcpu::tsc_hz();
-    let line = |rows: &[[AtomicU64; 25]; 4]| -> Vec<String> {
+    let line = |rows: &[[AtomicU64; 25]; 5]| -> Vec<String> {
         CALLER_NAMES
         .iter()
         .zip(rows.iter())
@@ -7512,6 +8127,8 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         break g;
     };
     let t0 = std::time::Instant::now();
+    // (The note gate held from here to the end: batches' pushes wait meanwhile, `exec::note_gate_read`.)
+    let _trace = super::timeline::section("C4 release (the note gate held)");
     // (C5: no other copy of the held map to the GPU until the host's bits
     // of these pages are clear; this one-off clears their GPU bits first.)
     let c5_guard = c5_wanted().then(|| C5_LOCK.lock());
@@ -7522,7 +8139,7 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     let maps: Vec<vk::Buffer> = [false, true].iter().filter_map(|&on_c| super::resident::marks_for(on_c)).collect();
     let (mbuf, _) = super::resident::mirror_buffer().ok_or("no mirror")?;
     let staged = if cpu.is_empty() { None } else { Some(c.host_buffer(cpu.len() as u64 * PAGE, vk::BufferUsageFlags::TRANSFER_DST)?) };
-    let r = super::resident::one_off_now(|cmd| unsafe {
+    let rec = |cmd: vk::CommandBuffer| unsafe {
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         // (C5: the GPU marks stores into these pages again from here, so a
@@ -7565,7 +8182,8 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
         }
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
-    });
+    };
+    let r = super::resident::one_off_now(rec);
     if let Err(e) = r {
         if let Some((sbuf, smem, _)) = staged {
             unsafe {
@@ -7871,6 +8489,12 @@ pub fn fallback_over(lo: u64, hi: u64) -> u64 {
     FB_PENDING.lock().iter().filter(|e| e.3 != 0 && e.0 < hi && lo < e.1).map(|e| e.3).max().unwrap_or(0)
 }
 
+/// Whether a fallback over [lo, hi), pushed or not, has not stored yet.
+#[inline]
+pub fn fallback_any_over(lo: u64, hi: u64) -> bool {
+    FB_PENDING_N.load(Ordering::Acquire) != 0 && FB_PENDING.lock().iter().any(|e| e.0 < hi && lo < e.1)
+}
+
 /// The newest pushed batch whose fallback has not stored yet, anywhere (0: none): a deferred
 /// batch submitted now waits for those stores (`Exec::submit_closed_list`).
 pub fn fallback_newest_pending() -> u64 {
@@ -8163,6 +8787,8 @@ fn c4_line() -> String {
     );
     *l = (frame, now, dw, pg, all);
     drop(l);
+    let gw: [u64; 3] = std::array::from_fn(|k| super::exec::NOTE_GATE_WAITS[k].load(Ordering::Relaxed));
+    let line = line + &format!("    C4 releases' note gate (since boot): {} batch pushes waited for a release ({:.1} ms, longest {:.2} ms)\n", gw[0], gw[1] as f64 / 1e6, gw[2] as f64 / 1e6);
     let line = if c4_arm_wanted() {
         let na: [u64; 8] = std::array::from_fn(|k| C4_NOT_ARMED[k].load(Ordering::Relaxed));
         line + &format!(
@@ -8368,4 +8994,19 @@ fn audit_report(p: u64, off: usize, flip: u64, words: &str) {
         super::exec::import_diag(p)
     );
     crate::warn!("fe2 audit: page {p:#x} through its imports: {}", super::exec::import_contents(p));
+}
+
+#[cfg(test)]
+#[test]
+fn split_over_covers_the_run_once() {
+    let p = PAGE;
+    // Same start, a shorter take in flight: it covers the front, the rest is ours.
+    assert_eq!(split_over(0, 10 * p, &mut [(0, 4 * p, 7)]), (vec![(0, 4 * p, 7)], vec![(4 * p, 10 * p)]));
+    // Two overlapping takes inside, a gap between: the earliest-starting one keeps the overlap.
+    assert_eq!(
+        split_over(0, 20 * p, &mut [(8 * p, 12 * p, 2), (2 * p, 6 * p, 1), (5 * p, 9 * p, 3)]),
+        (vec![(2 * p, 6 * p, 1), (6 * p, 9 * p, 3), (9 * p, 12 * p, 2)], vec![(0, 2 * p), (12 * p, 20 * p)])
+    );
+    // One take contained in another: the outer covers it, nothing left to the inner.
+    assert_eq!(split_over(4 * p, 8 * p, &mut [(4 * p, 8 * p, 5), (5 * p, 6 * p, 6)]), (vec![(4 * p, 8 * p, 5)], vec![]));
 }
