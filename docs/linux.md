@@ -2,8 +2,9 @@
 
 Regaliant runs the decrypted PS5 executable natively on Linux x86-64, with Vulkan graphics
 and SDL3 windowing, input and audio. Gameplay, save resumption, fractional-scale fullscreen
-and the full shader-preparation tour have been exercised on Linux. Performance and hardware
-coverage remain limited; steady 60 fps is not guaranteed. Optional
+and the full shader-preparation tour have been exercised on Linux. On the AMD test PC (Ryzen 5
+9600X, Radeon RX 9060 XT) the game holds 60 fps at 1080p with the Low preset
+([what changed](performance.md)); other hardware is less tested. Optional
 [FSR3 frame generation](linux-frame-generation.md) is experimental and off by default.
 
 ## Build and play
@@ -45,6 +46,17 @@ On first start, select a language, adjust brightness, choose Continue Offline, a
 character. Shaders compile as new scenes and effects appear, so initial visits can stutter.
 Preparation can compile those shaders before playing; its duration depends on hardware and
 cooling. No game files, keys or shader binaries are supplied by this repository.
+
+## AMD graphics
+
+With AMD graphics (and no NVIDIA card), Regaliant starts with the settings the AMD test PC was
+measured with: parallel command recording tuned for it, presents from a compute queue paced by the
+display's refreshes, and guest memory made of the GPU driver's own buffers. The log names them on
+one line ("AMD graphics: the measured Linux defaults ..."). Each one is an environment switch,
+and a value you set yourself, in the environment or in `diagnostics.txt`, wins. The
+[switches page](technical/switches.md) lists them. Some need a recent kernel: Linux 6.11 for
+rejoining guest memory mappings, 6.12 for the command processors' time slice; older kernels skip
+those parts.
 
 ## Controls, display and sound
 
@@ -217,7 +229,11 @@ MCP. See [linux-control.md](linux-control.md).
   hardware watchpoints and DLL-injection diagnostics. Linux has its own thread/mapping reports.
 - Windows save relocation, custom themed cursor, full IME composition, bidirectional text and
   font fallback. Controller and movie-audio hardware coverage remains limited.
-- Whole-run parallel recording (`DS_PAR_WHOLE_RUN=1`) is visually incorrect; keep it off.
+- Whole-run parallel recording (`DS_PAR_WHOLE_RUN`) is on by default with AMD graphics only, and off
+  with frame generation. It drew incorrectly in this port's earlier tests; on the AMD test PC, after
+  the pending-clear fix ([changes](technical/changes.md#fixes-found-along-the-way)), a watch for
+  one-frame changes over seven walks found only leaves, fire and enemies crossing the view. It has
+  not been checked again with NVIDIA graphics: keep it off there.
   C4 held pages remain disabled on Linux, so eager FE2 write-back still costs copies and waits.
 
 For fixed-flip brightness comparisons across binaries and tracking backends, use the
@@ -229,5 +245,4 @@ For a bounded six-case comparison of frame generation, depth clears and texture 
 see [play-session diagnostics](linux-play-diagnostics.md).
 
 The [three-run Nexus check](linux-nexus-check.md) verifies prepared pipeline reuse, captures
-early streaming, and compares the opt-in `DS_FG_PACING=adaptive` presenter. Legacy FG pacing
-remains the default pending visual and latency validation.
+early streaming, and checks the frame generation presenter.

@@ -23,4 +23,4 @@ python3 scripts/linux-nexus-test.py \
 The suite prints its output directory under `local-data/linux-port/nexus/`. Read
 `summary.txt` there and the linked child summaries. The adaptive CSV counts fresh images,
 repeated slots and source age, including periods when the compositor holds its previous
-buffer. These are application-side measurements. FG defaults to legacy pacing.
+buffer. These are application-side measurements.

@@ -31,7 +31,7 @@ done
 | Case | Difference and evidence |
 | --- | --- |
 | `off` | Real frames only; reference for geometry, texture appearance and fps. |
-| `fg` | Normal FSR3, generated/real PNG pairs and exact input dumps at relay checkpoints. |
+| `fg` | FSR3 with the first implementation's pacing (`DS_FG_PACING=legacy`), generated/real PNG pairs and exact input dumps at relay checkpoints. `fg-adaptive` is the same with the default pacing. |
 | `fg-real-only` | Still runs FSR and history, but skips the generated presentation and both pacing sleeps (`DS_FG_REAL_ONLY=1`). Separates interpolation computation/capture from two-present FIFO backpressure. |
 | `depth-off` | FG off, metadata claims 0 instead of Linux default 2. Tests the remaining depth handoff; colour handoff stays off. |
 | `cpu-detile` | FG off, `DS_GPU_DETILE=0`. Tests GPU vs CPU texture detiling without treating unmapped pages as readable. |
@@ -50,11 +50,10 @@ F9 requests a scene probe if a defect depends on the camera angle; use it once a
 Moving the camera makes that arm unsuitable for a fixed-camera comparison. Keep screenshots
 of the same angle with FG off/on rather than comparing unrelated frames.
 
-With FG enabled, the current presenter displays two images per real frame. Its two pacing
-steps at 60 Hz cap real throughput near 30 fps, even when simulation could run faster.
-This is not fixed by more shader preparation. The real-only case diagnoses the cost; it
-is not a new player-facing frame-generation mode. Adaptive generated-frame selection for
-60 Hz remains work. At 120 Hz there is room for two presentations per real frame at up to 60.
+The first implementation (`fg` here) displays two images per real frame inside the game's flip. Its
+two pacing steps at 60 Hz cap real throughput near 30 fps, even when simulation could run faster.
+The real-only case diagnoses that cost; it is not a player-facing mode. The default pacing does not
+hold the flip ([frame generation](linux-frame-generation.md#pacing-and-acceptance)).
 
 For a normal play session's optional one-second counters, add `DS_PLAY_TELEMETRY=1` to the
 usual launch command. `Linux play:` reports cumulative pipeline creates/reuse, FG work/pacing,
