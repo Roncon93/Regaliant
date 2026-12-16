@@ -499,6 +499,12 @@ impl Lists {
     pub fn has_main(&self) -> bool {
         self.0[0].0 != 0 && self.0[0].1.is_some()
     }
+
+    /// The commands its lists hold (its commands' and its prologue's): what its replay costs
+    /// (~300 ns each on the desktop, 2026-12-06).
+    pub fn ops(&self) -> u64 {
+        self.0.iter().map(|(_, l)| l.as_ref().map_or(0, |l| l.ops.len() as u64)).sum()
+    }
 }
 
 /// Seamless chunks: a batch's close write-back, leading full barrier and host
@@ -740,7 +746,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                         x.p_buffer_info = rebase(x.p_buffer_info as usize, base);
                         x.p_texel_buffer_view = rebase(x.p_texel_buffer_view as usize, base);
                     }
-                    (c.push_desc.fp().cmd_push_descriptor_set_khr)(cb, bp, layout, set, w.n, writes);
+                    let n = w.n;
+                    if n > 0 {
+                        (c.push_desc.fp().cmd_push_descriptor_set_khr)(cb, bp, layout, set, n, writes);
+                    }
                 }
                 Op::LabelBegin(s) => {
                     if let Some(lb) = &c.labels {
@@ -755,6 +764,8 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                 Op::Checkpoint(m) => {
                     if let Some(cp) = &c.checkpoints {
                         cp.cmd_set_checkpoint(cb, m as *const c_void);
+                    } else if m & super::AMD_DEFERRED != 0 {
+                        super::amd_mark_record(cb, m as u32);
                     }
                 }
                 Op::External(i) => {
@@ -1076,7 +1087,7 @@ unsafe extern "system" fn clear_attachments(cb: vk::CommandBuffer, n: u32, att: 
 
 #[allow(clippy::too_many_arguments)]
 /// Barriers merged into the barrier before them (`pipeline_barrier`).
-pub static MERGED_BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MERGED_BARRIERS: crate::gpu::stat::Sharded = crate::gpu::stat::Sharded::new();
 
 unsafe extern "system" fn pipeline_barrier(
     cb: vk::CommandBuffer,

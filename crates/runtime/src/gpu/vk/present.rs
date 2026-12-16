@@ -72,6 +72,232 @@ struct Presenter {
     /// Swapchains not made in a row (their own count: exclusive fullscreen's give-up counts the
     /// refusals' recoveries alone).
     create_fails: u32,
+    /// `DS_PRESENT_COMPUTE=1`: the compute family's copy (made on first use; `cq_failed` after an
+    /// error), and whether this swapchain can take it (`cq_ok`: storage usage, the family
+    /// presents to the surface).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    cq: Option<ComputePresent>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    cq_failed: bool,
+    cq_ok: bool,
+}
+
+/// A frame's readback for a window shot: buffer, memory, mapping, width, height.
+type Shot = (vk::Buffer, vk::DeviceMemory, *mut u8, u32, u32);
+
+/// `DS_PRESENT_COMPUTE=1` (Linux; on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): the frame copied into the window's image by a compute
+/// kernel (`rdna::kernels::present_copy`) on a compute family's queue (`Ctx::present_cq`), and
+/// presented from there. The main queue's blit runs after every batch submitted before it: with
+/// the next frame's work queued, the Steam machine's walk presents waited 2.5-7 ms for it and
+/// most of the 1% low was those waits (f2m, P785 fade 200, 2026-12-10).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ComputePresent {
+    pool: vk::CommandPool,
+    cmds: Vec<vk::CommandBuffer>,
+    dsl: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    dpool: vk::DescriptorPool,
+    sets: Vec<vk::DescriptorSet>,
+    /// Per frame slot, the views its last copy used: destroyed once the slot's fence is seen.
+    views: Vec<Vec<vk::ImageView>>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ComputePresent {
+    unsafe fn new(family: u32) -> Result<ComputePresent, String> {
+        let c = ctx();
+        let d = &c.device;
+        unsafe {
+            let pool = d
+                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                .map_err(|e| format!("command pool: {e}"))?;
+            let cmds = d
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(FRAMES as u32))
+                .map_err(|e| format!("command buffers: {e}"))?;
+            let bindings = [
+                vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ];
+            let dsl = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| format!("set layout: {e}"))?;
+            let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 8 }];
+            let dsls = [dsl];
+            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("layout: {e}"))?;
+            let code = rdna::kernels::present_copy();
+            let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("module: {e}"))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("pipeline: {e}"));
+            d.destroy_shader_module(module, None);
+            let pipeline = pipeline?[0];
+            let sizes = [
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: FRAMES as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: FRAMES as u32 },
+            ];
+            let dpool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(FRAMES as u32).pool_sizes(&sizes), None).map_err(|e| format!("descriptor pool: {e}"))?;
+            let all: Vec<vk::DescriptorSetLayout> = (0..FRAMES).map(|_| dsl).collect();
+            let sets = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&all)).map_err(|e| format!("descriptor sets: {e}"))?;
+            Ok(ComputePresent { pool, cmds, dsl, layout, pipeline, dpool, sets, views: vec![Vec::new(); FRAMES] })
+        }
+    }
+}
+
+/// `DS_PRESENT_COMPUTE=1`: frame slot `f`'s copy of `src` into the window's image `idx` recorded
+/// and submitted on the compute family's queue (waiting for the acquire, signalling the image's
+/// `done` and the slot's fence). None: not taken (the main queue's blit then): no such queue or
+/// swapchain, an HDR frame, a frame of another size than the window's, or something the blit
+/// path draws over the frame (sharpening, the frame watch, frame generation, the text box, the
+/// performance overlay). Some(Err): the submission failed.
+#[cfg(target_os = "linux")]
+unsafe fn present_cq(p: &mut Presenter, f: usize, idx: u32, src: &Source, buffer: Option<u64>) -> Option<Result<Option<Shot>, String>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = ctx();
+    let (family, queue) = c.present_cq.as_ref()?;
+    if !p.cq_ok || p.cq_failed || p.proxy.is_some() || p.hdr {
+        return None;
+    }
+    let Source::Image { image, format, layout, width, height, hdr, .. } = src else { return None };
+    let (image, format, width, height) = (*image, *format, *width, *height);
+    if *hdr || *layout != vk::ImageLayout::GENERAL || (width, height) != (p.extent.width, p.extent.height) || image == vk::Image::null() {
+        return None;
+    }
+    if super::sharpen::amount() > 0.0
+        || super::framewatch::ON.load(Relaxed)
+        || buffer.is_some_and(|_| crate::gpu::upscale::framegen::active())
+        || crate::hle::libs::ime_dialog::overlay().is_some()
+        || crate::hle::libs::savedata::overlay().is_some()
+        || crate::perfhud::picture(height, false).is_some()
+    {
+        return None;
+    }
+    unsafe {
+        if p.cq.is_none() {
+            match ComputePresent::new(*family) {
+                Ok(x) => {
+                    crate::info!("present: the frame copied and presented on compute family {family}'s queue (`DS_PRESENT_COMPUTE=1`)");
+                    p.cq = Some(x);
+                }
+                Err(e) => {
+                    crate::warn!("present: no compute present ({e}): the main queue's blit");
+                    p.cq_failed = true;
+                    return None;
+                }
+            }
+        }
+        let cp = p.cq.as_mut().unwrap();
+        // (The slot's last copy is done: its fence was waited at the present's start.)
+        for v in cp.views[f].drain(..) {
+            c.device.destroy_image_view(v, None);
+        }
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let mut su = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+        let sv = match c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range).push_next(&mut su), None) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("present: no view of the frame for the compute copy ({e}): the main queue's blit");
+                p.cq_failed = true;
+                return None;
+            }
+        };
+        cp.views[f].push(sv);
+        let dst = p.images[idx as usize];
+        let mut du = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+        let dv = match c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(dst).view_type(vk::ImageViewType::TYPE_2D).format(p.format).subresource_range(range).push_next(&mut du), None) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("present: no storage view of the window's image ({e}): the main queue's blit");
+                p.cq_failed = true;
+                return None;
+            }
+        };
+        cp.views[f].push(dv);
+        let si = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: sv, image_layout: vk::ImageLayout::GENERAL }];
+        let di = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: dv, image_layout: vk::ImageLayout::GENERAL }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(cp.sets[f]).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&si),
+            vk::WriteDescriptorSet::default().dst_set(cp.sets[f]).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&di),
+        ];
+        c.device.update_descriptor_sets(&writes, &[]);
+        let cmd = cp.cmds[f];
+        c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+        c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        // (The frame's writes: the main queue's batches, ordered by the batch timeline's wait
+        // below; the window's image from whatever it held.)
+        let mem = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
+        let to_general = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(dst)
+            .subresource_range(range)];
+        c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mem, &[], &to_general);
+        c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, cp.pipeline);
+        c.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, cp.layout, 0, &[cp.sets[f]], &[]);
+        let mut pc = [0u8; 8];
+        pc[..4].copy_from_slice(&width.to_ne_bytes());
+        pc[4..].copy_from_slice(&height.to_ne_bytes());
+        c.device.cmd_push_constants(cmd, cp.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        let g = rdna::kernels::PRESENT_COPY_LOCAL;
+        c.device.cmd_dispatch(cmd, width.div_ceil(g), height.div_ceil(g), 1);
+        let after = |old: vk::ImageLayout, new: vk::ImageLayout, src_access: vk::AccessFlags, dst_access: vk::AccessFlags| {
+            [vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(old)
+                .new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dst)
+                .subresource_range(range)]
+        };
+        // Window shot: the window's image to a host buffer.
+        let mut shot = None;
+        if window_shot(p.frame) {
+            let (w, h) = (p.extent.width, p.extent.height);
+            match c.host_buffer(w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST) {
+                Ok((buf, mem, ptr)) => {
+                    c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &after(vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ));
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                    c.device.cmd_copy_image_to_buffer(cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                    c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &after(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::empty()));
+                    shot = Some((buf, mem, ptr, w, h));
+                }
+                Err(e) => crate::warn!("window shot: {e}"),
+            }
+        }
+        if shot.is_none() {
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &after(vk::ImageLayout::GENERAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::empty()));
+        }
+        c.device.end_command_buffer(cmd).ok();
+        c.device.reset_fences(&[p.fences[f]]).ok();
+        let waits = [
+            vk::SemaphoreSubmitInfo::default().semaphore(p.acquire[f]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+            // (Reached already: the flip shown was ready, its batches complete. A wait on the
+            // main queue's timeline orders their writes before this queue's reads.)
+            vk::SemaphoreSubmitInfo::default().semaphore(c.batches).value(crate::gpu::exec::completed_seq()).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+        ];
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let sig = [vk::SemaphoreSubmitInfo::default().semaphore(p.done[idx as usize]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let info = vk::SubmitInfo2::default().wait_semaphore_infos(&waits).command_buffer_infos(&cbs).signal_semaphore_infos(&sig);
+        let r = {
+            let q = queue.lock();
+            c.device.queue_submit2(*q, &[info], p.fences[f])
+        };
+        if let Err(e) = r {
+            if let Some((buf, mem, _, _, _)) = shot {
+                c.device.destroy_buffer(buf, None);
+                c.device.unmap_memory(mem);
+                c.device.free_tracked(mem, None);
+            }
+            p.cq_failed = true;
+            return Some(Err(format!("present: compute copy submission: {e}")));
+        }
+        Some(Ok(shot))
+    }
 }
 
 /// On-screen frame times (`DS_PRESENT_STATS=1`): each present's id goes to a thread that waits
@@ -112,8 +338,10 @@ fn present_waiter(rx: std::sync::mpsc::Receiver<(u64, u64, u64, std::time::Insta
             match r {
                 Ok(()) => {
                     let now = std::time::Instant::now();
-                    #[cfg(target_os = "linux")]
                     crate::platform::present_timing::completed(id);
+                    // (Linux: the display's refreshes from these, `DS_LINUX_VBLANK_CLOCK=1`.)
+                    #[cfg(target_os = "linux")]
+                    crate::displayclock::note_shown(now);
                     let q = (now.saturating_duration_since(at).as_secs_f64() * 4000.0) as usize;
                     PW_LATENCY.lock()[q.min(256)] += 1;
                     if let Some(p) = prev {
@@ -578,7 +806,12 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
                     }
                     s
                 }
+                #[cfg(windows)]
                 None => c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?,
+                // (Linux's surface is the window's, made once with it: `frontend`. Never here:
+                // no proxies, so the surface is never dropped above.)
+                #[cfg(not(windows))]
+                None => return Err("the window's surface is made only with the window on Linux".into()),
             };
             p.proxy = want;
             if !c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, p.surface).unwrap_or(false) {
@@ -671,6 +904,19 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             crate::info!("Linux swapchain modes {modes:?}; requested {:?}, selected {mode:?}; title pacing uses its own timer (no compositor vblank clock)", requested.as_deref().unwrap_or("fifo"));
             mode
         };
+        // (`DS_PRESENT_COMPUTE=1`: storage usage for the compute family's copy, where that family
+        // presents to the surface and the format takes storage writes.)
+        #[cfg(target_os = "linux")]
+        let cq_usage = c.present_cq.as_ref().is_some_and(|(fam, _)| {
+            let presents = c.surface_i.get_physical_device_surface_support(c.pdev, *fam, p.surface).unwrap_or(false);
+            let usage = caps.supported_usage_flags.contains(vk::ImageUsageFlags::STORAGE);
+            let storage = c.instance.get_physical_device_format_properties(c.pdev, fmt.format).optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::info!("present: compute family {fam}: presents to the surface {presents}, storage usage offered {usage}, {:?} storage {storage}", fmt.format));
+            presents && usage && storage
+        }) && want.is_none() && fmt.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        #[cfg(not(target_os = "linux"))]
+        let cq_usage = false;
         // (`DS_PRESENT_MODE`, a diagnosis: the mode above unless the surface offers the one asked
         // for.)
         let mode = present_mode_diag()
@@ -683,7 +929,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             .image_color_space(fmt.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_SRC))
+            .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT | (caps.supported_usage_flags & vk::ImageUsageFlags::TRANSFER_SRC) | if cq_usage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() })
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -715,6 +961,9 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
             {
                 let q = c.queue.lock();
                 c.device.queue_wait_idle(*q).ok();
+            }
+            if let Some((_, q)) = c.present_cq.as_ref() {
+                c.device.queue_wait_idle(*q.lock()).ok();
             }
             // (No present wait on it meanwhile, and none after: `present_waiter`.)
             let _pw = PW_LOCK.lock();
@@ -792,6 +1041,7 @@ unsafe fn create_swapchain_once(p: &mut Presenter) -> Result<(), String> {
         p.images = images;
         p.done = done;
         p.format = fmt.format;
+        p.cq_ok = cq_usage;
         p.extent = extent;
         p.exclusive = None;
         if let (Some(f), Some(mon)) = (c.fse.as_ref(), exclusive) {
@@ -953,7 +1203,8 @@ fn headless_present() {
     // holding its video memory, until a restart (2026-11-20, 2026-11-24 night, and 2026-11-26
     // morning: an FSR boot at a 3840x2160 render, -075115; the drivers' runs had to set
     // `DS_HEADLESS_PRESENT=0` by hand, and one did not). Such a run's GPU clock may stay low.
-    if !crate::gpu::upscale::streamline_loaded() {
+    // (Windows only: the hang is in NVIDIA's Windows present path; Linux presents as before.)
+    if cfg!(windows) && !crate::gpu::upscale::streamline_loaded() {
         static NOTED: std::sync::Once = std::sync::Once::new();
         NOTED.call_once(|| crate::info!("present: no window and Streamline not loaded: no hidden present (NVIDIA's present hangs without it; the GPU's clock may stay low)"));
         return;
@@ -1136,6 +1387,9 @@ pub fn init(title: &str) -> Result<(), String> {
             recoveries: 0,
             next_try: None,
             create_fails: 0,
+            cq: None,
+            cq_failed: false,
+            cq_ok: false,
         };
         super::framewatch::init_from_env();
         create_swapchain(&mut p)?;
@@ -1169,8 +1423,25 @@ fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::Imag
     }
 }
 
+/// Windows: the fence of the blit the last `present` submitted (its raw handle; 0 when that call
+/// submitted none). The blit reads the display buffer once; after the fence the buffer is free
+/// (`videoout::scanout_release`). Read by the vblank thread right after its `present` returns.
+#[cfg(windows)]
+pub static BLIT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Windows: whether a blit's fence (`BLIT_FENCE`) has signalled. The fence is reset only when its
+/// slot is used again, `FRAMES` presents on: `videoout` asks only while the flip it was
+/// presented for is still the last.
+#[cfg(windows)]
+pub fn blit_done(raw: u64) -> bool {
+    use ash::vk::Handle;
+    unsafe { ctx().device.get_fence_status(vk::Fence::from_raw(raw)) }.unwrap_or(false)
+}
+
 /// Presents one frame. Returns false if presentation is not possible (minimized).
 pub fn present(src: Source) -> bool {
+    #[cfg(windows)]
+    BLIT_FENCE.store(0, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "linux")]
     if !crate::gpu::framegen::bypass_present_hook() && ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(ok) = crate::gpu::framegen::adaptive_present(&src) { return ok; }
@@ -1228,7 +1499,6 @@ pub fn present(src: Source) -> bool {
         if p.swapchain == vk::SwapchainKHR::null() {
             return false;
         }
-        #[cfg(target_os = "linux")]
         let frame_start = std::time::Instant::now();
         let f = p.frame % FRAMES;
         p.frame += 1;
@@ -1236,7 +1506,6 @@ pub fn present(src: Source) -> bool {
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
-        #[cfg(target_os = "linux")]
         let acquire_start = std::time::Instant::now();
         let acquired = match p.proxy {
             Some(fns) => {
@@ -1260,8 +1529,20 @@ pub fn present(src: Source) -> bool {
                 return false;
             }
         };
-        #[cfg(target_os = "linux")]
         let record_start = std::time::Instant::now();
+        let done = p.done[idx as usize];
+        #[cfg(target_os = "linux")]
+        let cq_shot = present_cq(p, f, idx, &src, buffer);
+        #[cfg(not(target_os = "linux"))]
+        let cq_shot: Option<Result<Option<Shot>, String>> = None;
+        let on_cq = cq_shot.is_some();
+        let shot = match cq_shot {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                crate::error!("{e}");
+                return false;
+            }
+            None => {
         c.device.reset_fences(&[p.fences[f]]).ok();
         let cmd = p.cmds[f];
         c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
@@ -1432,7 +1713,7 @@ pub fn present(src: Source) -> bool {
             None
         };
         c.device.end_command_buffer(cmd).ok();
-        let done = p.done[idx as usize];
+        // The acquire orders the first layout transition as well as the blit.
         let submitted = match shared_done {
             // (The shared picture's reads done: its timeline value, which the other device reads.)
             Some((sem, v)) => c.submit_timeline(false, &[cmd], &[(p.acquire[f], 0, if cfg!(target_os = "linux") { vk::PipelineStageFlags2::ALL_COMMANDS } else { vk::PipelineStageFlags2::TRANSFER })], &[(done, 0), (sem, v)], p.fences[f]),
@@ -1442,7 +1723,14 @@ pub fn present(src: Source) -> bool {
             crate::error!("{e}");
             return false;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(windows)]
+        {
+            use ash::vk::Handle;
+            BLIT_FENCE.store(p.fences[f].as_raw(), std::sync::atomic::Ordering::Relaxed);
+        }
+        shot
+            }
+        };
         let ready_start = std::time::Instant::now();
         // Earlier queue submissions can wait on cpu_done, signalled from the completion
         // thread after their CPU effects. WSI binary waits cannot depend on a timeline
@@ -1453,7 +1741,6 @@ pub fn present(src: Source) -> bool {
             crate::error!("present completion fence: {e}");
             return false;
         }
-        #[cfg(target_os = "linux")]
         let ready_end = std::time::Instant::now();
         // The census used to drain only through optional framewatch. Instrumentation
         // alone then logged shader identities but never any measured positions.
@@ -1502,12 +1789,16 @@ pub fn present(src: Source) -> bool {
         if pw {
             pi = pi.push_next(&mut pid);
         }
-        let q = c.queue.lock();
+        // (The present's hold on the queue's lock timed as a submission's is, `note_submit`.)
+        let lock_t0 = std::time::Instant::now();
+        let q = match c.present_cq.as_ref().filter(|_| on_cq) {
+            Some((_, cq)) => cq.lock(),
+            None => c.queue.lock(),
+        };
         // (Frame generation's markers for the frame this buffer shows, and its options.)
         let fg_frame = crate::gpu::upscale::framegen::present_begin(buffer);
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
-        #[cfg(target_os = "linux")]
-        let present_start = std::time::Instant::now();
+        let present_start = super::lock_taken();
         let presented = {
             match crate::gpu::upscale::present_hook() {
             Some(f) => {
@@ -1525,14 +1816,13 @@ pub fn present(src: Source) -> bool {
         };
         crate::gpu::upscale::framegen::present_end(fg_frame);
         drop(q);
-        // (The simulated refusal: the frame presented, so its image goes back to the swapchain
-        // and the acquires go on as the player's did, and reported refused.)
-        let presented = if sim_present_lost(p.frame) { Err(vk::Result::ERROR_DEVICE_LOST) } else { presented };
+        super::note_submit("vkQueuePresentKHR", lock_t0, present_start);
+        // (The save measurement's presentation samples, on every platform.)
+        if presented.is_ok() {
+            crate::platform::present_timing::submit(if pw { p.present_id } else { p.frame as u64 }, [frame_start, acquire_start, record_start, ready_start, ready_end, present_start, std::time::Instant::now()]);
+        }
         #[cfg(target_os = "linux")]
         {
-            if presented.is_ok() {
-                crate::platform::present_timing::submit(if pw { p.present_id } else { p.frame as u64 }, [frame_start, acquire_start, record_start, ready_start, ready_end, present_start, std::time::Instant::now()]);
-            }
             use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static CALLS: AtomicU64 = AtomicU64::new(0);
             static NS: AtomicU64 = AtomicU64::new(0);
@@ -1548,6 +1838,9 @@ pub fn present(src: Source) -> bool {
                     (present_start - ready_end).as_secs_f64() * 1000.0, stats_line());
             }
         }
+        // (The simulated refusal: the frame presented, so its image goes back to the swapchain
+        // and the acquires go on as the player's did, and reported refused.)
+        let presented = if sim_present_lost(p.frame) { Err(vk::Result::ERROR_DEVICE_LOST) } else { presented };
         if pw && presented.is_ok() {
             use ash::vk::Handle;
             let mut tx = PW_TX.lock();

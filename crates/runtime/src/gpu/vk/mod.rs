@@ -19,6 +19,15 @@ use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The device imports driver-owned guest memory's dma-bufs (`platform::dmabuf`, Linux).
+static DMABUF_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Driver-owned chunks imported into the device, by (section, chunk): kept for the session.
+static DMABUF_MEMS: Mutex<std::collections::BTreeMap<(u32, u32), vk::DeviceMemory>> = Mutex::new(std::collections::BTreeMap::new());
+/// Guest imports made as buffers in driver-owned chunks (`Ctx::import_dmabuf`).
+pub static DMABUF_IMPORTS: AtomicU64 = AtomicU64::new(0);
+/// Host-pointer imports of driver-owned memory refused at once (`import_host`).
+pub static HOST_IMPORTS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
 /// VK_KHR_external_memory_win32 is enabled on the device: memory another
 /// device on this GPU exported can be imported (`native_rt::present`).
 pub static EXT_MEM_WIN32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -30,10 +39,26 @@ pub struct Ctx {
     pub device: ash::Device,
     pub queue: Mutex<vk::Queue>,
     pub queue_family: u32,
+    /// A queue of a sparse-binding-only family (RADV's, Linux), for the mirror's binds of new
+    /// pages (`resident::back_in`): on the main queue each one waited behind the queued GPU
+    /// work, ~150 ms on an RX 9060 XT where the bind itself takes ~0.05 ms. The pages are not
+    /// used before the CPU sees the bind's fence, so no ordering with other queues is needed.
+    /// Unbinds stay on the main queue (they follow its use). `DS_BIND_QUEUE=0`: none.
+    pub bind_queue: Option<Mutex<vk::Queue>>,
     /// A second queue of the graphics family, for the hidden present of runs without a window
     /// (`present::Hidden`) alone: its submissions never wait behind the main queue's work and
     /// its presents never hold the main queue's lock (None: the family has one queue).
     pub present_queue: Option<Mutex<vk::Queue>>,
+    /// `DS_PRESENT_COMPUTE=1` (Linux; on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): a queue of a compute-only family (its index) for
+    /// the window's presents (`present::present`): the frame's copy into the window's image
+    /// runs beside the main queue's work instead of after every batch submitted before it,
+    /// which in the Steam machine's walks held 2.5-7 ms presents (the next frame's work) and
+    /// made most of the 1% low (2026-12-10).
+    pub present_cq: Option<(u32, Mutex<vk::Queue>)>,
+    /// A second queue of that family, for Linux frame generation alone (`framegen::adaptive`): the
+    /// generated frames are made beside the main queue's work and do not hold up the presents.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fg_cq: Option<Mutex<vk::Queue>>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
     pub surface_i: ash::khr::surface::Instance,
@@ -48,6 +73,9 @@ pub struct Ctx {
     /// VK_NV_device_diagnostic_checkpoints (DS_GPU_CHECKPOINTS=1): markers
     /// read back after a device loss.
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// VK_AMD_buffer_marker (DS_GPU_CHECKPOINTS=1 where the NV extension is missing): each
+    /// checkpoint's number written at the top and the bottom of the pipe (`amd_marks`).
+    pub amd_marker: Option<ash::amd::buffer_marker::Device>,
     /// VK_KHR_pipeline_executable_properties (DS_PIPELINE_STATS=1, `gpu::pstats`).
     pub exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
     pub device_name: String,
@@ -166,6 +194,13 @@ pub struct ComputeQueue {
 /// Ordered async compute is set up at boot (`DS_ASYNC_COMPUTE` 2 or more
 /// when the device is made): the compute family's queue, the second
 /// written-bit map, images shared between the families.
+/// `DS_PRESENT_COMPUTE=1` (Linux; on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): presents through a compute family's queue
+/// (`Ctx::present_cq`).
+pub fn present_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PRESENT_COMPUTE").ok().as_deref() == Some("1"))
+}
+
 pub fn async_compute_boot() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::tune::async_compute() >= 2)
@@ -557,6 +592,108 @@ fn init_inner() -> Result<(), String> {
             props.device_id,
             if checked { "on: a design they were checked on" } else { "off: not checked on this design, every compute program in the portable translation" }
         );
+        // AMD: compute dispatches are not batched (`tune batch_cs` 0, unless DS_BATCH_CS says): a
+        // batched program reads its buffers by device address, with its bounds checked in the
+        // shader, where a plain one is bound by descriptor and bounds-checked by the hardware. On the
+        // RX 9060 XT (RADV) the save ran 53.1 fps with them unbatched against 51.4 batched, the
+        // GPU's busy time per frame 14.9 ms against 15.4, the same picture (seven runs each way,
+        // 1080p Low, 2026-12-02). NVIDIA keeps the batching it was measured faster with.
+        if props.vendor_id == 0x1002 && std::env::var_os("DS_BATCH_CS").is_none() {
+            super::tune::set_default("batch_cs", 0);
+            crate::info!("AMD GPU: compute dispatches unbatched (`tune batch_cs` 0; DS_BATCH_CS=1 batches them)");
+        }
+        // NVIDIA on Windows: indexed multi-draws whose records GPU work still writes read them on
+        // the GPU (`cp::gpu_mdi`; DS_GPU_MDI=0 off). The desktop's measurements all ran with it,
+        // and with it the fusion defaults' DS_GPU_DII (`cp::gpu_dii`).
+        #[cfg(windows)]
+        if props.vendor_id == 0x10de {
+            super::cp::MDI_DEFAULT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // AMD on Linux: the write-mark maps' blocks zeroed whole at their first page
+        // (`resident::mark_block_zero`; DS_MARK_BLOCK_ZERO=0 zeroes each page as it is bound).
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            super::resident::MARK_BLOCK_ZERO_DEFAULT.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::info!("AMD GPU: write-mark blocks zeroed whole at their first page (DS_MARK_BLOCK_ZERO=0 zeroes each page as it is bound)");
+        }
+        // AMD on Linux: spare staging buffers of 1-32 MiB made ahead on a thread of their own
+        // (`images::staging_spares`; DS_STAGING_SPARE=0 makes them on the uploading thread),
+        // once in the boot (`images::STAGING_TABLE_AMD_LINUX`; DS_STAGING_SPARES=0 keeps them
+        // topped up in play as before).
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            super::images::STAGING_SPARE_DEFAULT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // AMD on Linux: the forwarded copies' readers share one copy of the entries per change
+        // (`forward::shared_on`; DS_FORWARD_SHARED=0 makes one per thread).
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            super::forward::SHARED_DEFAULT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // AMD on Linux: the compute queues' stage reads do not wait for submitted copies whose
+        // words memory already holds (`tune forward_compute`, `forward::enable_compute`;
+        // DS_FORWARD_COMPUTE=0 off).
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            super::tune::set_default("forward_compute", 1);
+            crate::info!("AMD GPU: compute queues skip waits for copies already landed (`tune forward_compute`; DS_FORWARD_COMPUTE=0 waits for them)");
+        }
+        // AMD on Linux: the graphics CP's ring of 12 batch slots (`tune slots_gfx`; DS_GPU_SLOTS_GFX
+        // overrides). In the Steam machine's backdrop stretch it waited ~2 ms a flip for a free slot
+        // at 8. Three interleaved sets (P620, P565 twice): 59.04 fps against 58.77 at 8, 1% low 47.5
+        // against 46.4, frames over 33 ms 1 against 13 in 11 and 12 walks; 24 no better than 12
+        // (2026-12-07).
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            super::tune::set_default("slots_gfx", 12);
+            crate::info!("AMD GPU: graphics batch ring of 12 slots (`tune slots_gfx`; DS_GPU_SLOTS_GFX overrides)");
+        }
+        // AMD on Linux: page table updates through one host ring with command buffers and fences
+        // kept (`pagetable::ring_on`; DS_PT_RING=0 makes a staging buffer per update, or takes a
+        // spare).
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            super::pagetable::set_ring_default();
+        }
+        // AMD on Linux: fused groups cut at 64 commands while the main queue has two submissions
+        // or fewer in flight (`exec::fuse_slice`; DS_FUSE_SLICE overrides, 0 off). Three
+        // interleaved sets on the Steam machine (P565-P567, 2026-12-07): 59.09 fps against 58.80
+        // (17 and 14 walks, p 0.05), 1% low 47.0 against 45.4, frames over 33 ms 1.1 a walk
+        // against 2.1, walks with three or more 2 against 6.
+        #[cfg(target_os = "linux")]
+        if props.vendor_id == 0x1002 {
+            // (And front end 2's takes of unflagged ranges answered without the copy cache's
+            // lock: `precache::quiet_takes`, P571, DS_QUIET_TAKES=0 off.)
+            super::precache::set_quiet_default();
+            // (And the title's write faults during mapping changes of other ranges answered in
+            // the signal handler: `resident::WRITE_FAULT_RANGED`, P575, DS_WRITE_FAULT_RANGED=0 off.)
+            super::resident::set_write_fault_default();
+            // (And whole graphics runs on workers while frame generation is off, and staging
+            // buffers in CPU-visible video memory: `par::whole_run`, `images::staging_bar`, P631.)
+            super::par::set_whole_run_default();
+            super::images::set_staging_bar_default();
+            // (And the graphics command processor's copy kernels left out when memory already
+            // holds their words: `forward::skip_on`, P705, DS_COPY_SKIP=0 off.)
+            super::forward::set_skip_default();
+            // (And import lookups kept out of the title's mapping changes: a failed window stays
+            // failed until its own range changes, mapping runs from the readable-run caches;
+            // `exec::set_import_lookup_defaults`, P577, DS_FAILED_RANGED=0 / DS_IMPORT_RUN_CACHED=0 off.)
+            super::exec::set_import_lookup_defaults();
+            // (And the buffers a session makes in play made ahead in the boot: batch slots' rings
+            // and snapshot segments, image slabs. Every new buffer holds the driver's VM lock
+            // through its creation, and binds, submissions and presents wait behind it;
+            // `exec::set_reserve_defaults`, `slab::set_reserve_default`, P636 rb/rv,
+            // DS_RING_RESERVE / DS_SNAP_RESERVE / DS_SLAB_RESERVE override.)
+            super::exec::set_reserve_defaults();
+            super::slab::set_reserve_default();
+            // (And the mirror's spare blocks kept two ahead, made on their own thread rather
+            // than on the command processor that took the last one; `resident::spare_keep`,
+            // DS_MIRROR_SPARES overrides, 1 as before.)
+            super::resident::set_spare_defaults();
+            super::exec::set_fuse_slice_default(64, 2);
+            crate::jobidle::set_kick_default();
+            crate::info!("AMD GPU: fused groups cut at 64 commands with two submissions or fewer in flight (DS_FUSE_SLICE overrides, 0 off)");
+        }
         // (The driver's version and pipeline cache id: players' logs are compared by them.)
         let driver_desc = {
             let v = props.driver_version;
@@ -585,6 +722,19 @@ fn init_inner() -> Result<(), String> {
         } else {
             None
         };
+        // (`DS_PRESENT_COMPUTE=1`, Linux: a queue of a compute-only family for the window's
+        // presents alone, `Ctx::present_cq`; not with the ordered async compute's queue.)
+        let present_cfamily = if cfg!(target_os = "linux") && present_compute() && compute_family.is_none() {
+            instance
+                .get_physical_device_queue_family_properties(pdev)
+                .iter()
+                .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .map(|f| f as u32)
+        } else {
+            None
+        };
+        // (A second queue there when the family has one: `Ctx::fg_cq`.)
+        let fg_queue = present_cfamily.is_some_and(|f| instance.get_physical_device_queue_family_properties(pdev).get(f as usize).is_some_and(|q| q.queue_count >= 2));
         // (Two queues of the graphics family when it has them: the second for the hidden
         // present, `Ctx::present_queue`.)
         let prio2 = [1.0f32, 0.5];
@@ -599,6 +749,36 @@ fn init_inner() -> Result<(), String> {
         if let Some(f) = compute_family {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
+        let prio_cq = [1.0f32, 1.0];
+        if let Some(f) = present_cfamily {
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(if fg_queue { &prio_cq[..] } else { &prio[..] }));
+        }
+        // A sparse-binding-only family for the mirror's binds (`Ctx::bind_queue`).
+        let bind_family = if cfg!(target_os = "linux") && std::env::var("DS_BIND_QUEUE").ok().as_deref() != Some("0") {
+            instance
+                .get_physical_device_queue_family_properties(pdev)
+                .iter()
+                .position(|q| {
+                    q.queue_count > 0
+                        && q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+                        && !q.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER)
+                })
+                .map(|f| f as u32)
+        } else {
+            None
+        };
+        if let Some(f) = bind_family {
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
+        }
+        // `DS_BIND_QUEUE=2` (a test; no sparse-only family, as on NVIDIA): the mirror's binds of
+        // new pages on a third queue of the graphics family, so that each one's call (2-17 ms of
+        // NVIDIA's paging on the desktop) holds neither the main queue nor its lock, where
+        // submissions waited 10-14 ms for that lock behind a bind (um-15p's hitch lines).
+        let prio3 = [1.0f32, 0.5, 0.5];
+        let bind_third = bind_family.is_none() && gfx_queues >= 3 && std::env::var("DS_BIND_QUEUE").ok().as_deref() == Some("2");
+        if bind_third {
+            qci[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio3);
+        }
         let host_import = instance
             .enumerate_device_extension_properties(pdev)
             .unwrap_or_default()
@@ -607,6 +787,19 @@ fn init_inner() -> Result<(), String> {
         let mut dexts = vec![ash::khr::swapchain::NAME.as_ptr(), ash::khr::push_descriptor::NAME.as_ptr()];
         if host_import {
             dexts.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        // Importing driver-owned guest memory's dma-bufs (`platform::dmabuf`, Linux).
+        #[cfg(target_os = "linux")]
+        if crate::platform::dmabuf::on() {
+            let have = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = |n: &CStr| have.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+            if has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME) {
+                dexts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+                dexts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+                DMABUF_IMPORT.store(true, Ordering::Release);
+            } else {
+                crate::warn!("Vulkan: the device cannot import dma-bufs: guest memory imported as host memory");
+            }
         }
         // Exclusive fullscreen under the application's control, and borderless windows the
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
@@ -624,13 +817,16 @@ fn init_inner() -> Result<(), String> {
         }
         // On-screen frame times (`DS_PRESENT_STATS=1`, diagnosis): each present's id waited for
         // until it is shown (VK_KHR_present_id, VK_KHR_present_wait; `present::stats_line`).
-        let has_pw = std::env::var("DS_PRESENT_STATS").ok().as_deref() == Some("1") && dev_has(ash::khr::present_id::NAME) && dev_has(ash::khr::present_wait::NAME) && {
+        // (Linux: also for the display clock, the presents' shown times, `DS_LINUX_VBLANK_CLOCK=1` or 2.)
+        let linux_clock = cfg!(target_os = "linux") && matches!(std::env::var("DS_LINUX_VBLANK_CLOCK").ok().as_deref().map(str::trim), Some("1" | "2"));
+        let pw_supported = dev_has(ash::khr::present_id::NAME) && dev_has(ash::khr::present_wait::NAME) && {
             let mut a = vk::PhysicalDevicePresentIdFeaturesKHR::default();
             let mut b = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a).push_next(&mut b);
             instance.get_physical_device_features2(pdev, &mut f2);
             a.present_id != 0 && b.present_wait != 0
         };
+        let has_pw = (std::env::var("DS_PRESENT_STATS").ok().as_deref() == Some("1") || linux_clock) && pw_supported;
         if has_pw {
             dexts.push(ash::khr::present_id::NAME.as_ptr());
             dexts.push(ash::khr::present_wait::NAME.as_ptr());
@@ -708,10 +904,20 @@ fn init_inner() -> Result<(), String> {
                 .unwrap_or_default()
                 .iter()
                 .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::nv::device_diagnostic_checkpoints::NAME);
+        let has_amd_mark = want_ckpt
+            && !has_ckpt
+            && instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::amd::buffer_marker::NAME);
         if has_ckpt {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+        } else if has_amd_mark {
+            dexts.push(ash::amd::buffer_marker::NAME.as_ptr());
+            crate::info!("DS_GPU_CHECKPOINTS=1: checkpoints as AMD buffer markers (VK_AMD_buffer_marker)");
         } else if want_ckpt {
-            crate::warn!("DS_GPU_CHECKPOINTS=1 but VK_NV_device_diagnostic_checkpoints is unavailable");
+            crate::warn!("DS_GPU_CHECKPOINTS=1 but neither VK_NV_device_diagnostic_checkpoints nor VK_AMD_buffer_marker is available");
         }
         let want_stats = std::env::var("DS_PIPELINE_STATS").ok().as_deref() == Some("1");
         let has_stats = want_stats
@@ -1110,8 +1316,21 @@ fn init_inner() -> Result<(), String> {
         // Value-only compatibility identity, before push_next links these feature structs.
         // Driver UUID/version alone does not distinguish enabled robustness/subgroup features.
         let mut binary_extensions: Vec<_> = dexts.iter().map(|&p| CStr::from_ptr(p).to_string_lossy().into_owned()).collect();
+        // Linux: present waits (VK_KHR_present_id and _wait, `has_pw`) counted as on wherever the
+        // device has them. They touch no shader compile, and with them in the identity every
+        // switch between a run with present waits (the display clock, DS_PRESENT_STATS) and one
+        // without left the whole store unusable: ~1,600-1,800 pipelines compiled again in the next
+        // session, the player's own store among them (a 787 ms compile in a walk; UM, Steam
+        // machine, 2026-12-11). As counted the identity is the one a run with them on had.
+        // (Windows: as it was.)
+        let pw_in_identity = if cfg!(target_os = "linux") { pw_supported } else { has_pw };
+        if pw_in_identity && !has_pw {
+            binary_extensions.push(ash::khr::present_id::NAME.to_string_lossy().into_owned());
+            binary_extensions.push(ash::khr::present_wait::NAME.to_string_lossy().into_owned());
+            crate::info!("Vulkan pipeline compatibility: present waits counted as on (the store's identity whatever the present waits)");
+        }
         binary_extensions.sort();
-        let binary_present_wait = has_pw;
+        let binary_present_wait = pw_in_identity;
         let binary_features = format!("{features:?}|{f11:?}|{f12:?}|{f13:?}|{}|{:?}|{barycentric}|{max_reconv}|{}|{pbins}|{binary_present_wait}|{has_fault}|{has_stats}",
             has_robust2, if has_robust2 { Some(r2) } else { None }, up_dev.mutable_descriptor);
         let binary_compatibility = format!("contract1|{binary_extensions:?}|{binary_features}");
@@ -1206,6 +1425,19 @@ fn init_inner() -> Result<(), String> {
         );
         let queue = device.get_device_queue(qf, 0);
         let present_queue = (gfx_queues >= 2).then(|| Mutex::new(device.get_device_queue(qf, 1)));
+        let present_cq = present_cfamily.map(|f| (f, Mutex::new(device.get_device_queue(f, 0))));
+        let fg_cq = present_cfamily.filter(|_| fg_queue).map(|f| Mutex::new(device.get_device_queue(f, 1)));
+        if let Some(f) = present_cfamily {
+            crate::info!("Vulkan: present queue in compute family {f} (`DS_PRESENT_COMPUTE=1`: the window's copy and present beside the main queue's work)");
+        } else if present_compute() {
+            crate::info!("Vulkan: no present queue of a compute family (`DS_PRESENT_COMPUTE=1`: {})", if compute_family.is_some() { "the ordered async compute has the family" } else { "none on this device or platform" });
+        }
+        let bind_queue = bind_family.map(|f| Mutex::new(device.get_device_queue(f, 0))).or_else(|| bind_third.then(|| Mutex::new(device.get_device_queue(qf, 2))));
+        if let Some(f) = bind_family {
+            crate::info!("Vulkan: bind queue in family {f} (the mirror's binds of new pages beside the main queue)");
+        } else if bind_third {
+            crate::info!("Vulkan: bind queue: the graphics family's third queue (`DS_BIND_QUEUE=2`; the mirror's binds of new pages beside the main queue)");
+        }
         let timeline = || {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("timeline semaphore: {e}"))
@@ -1281,6 +1513,7 @@ fn init_inner() -> Result<(), String> {
             max_push,
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
             checkpoints: has_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
+            amd_marker: has_amd_mark.then(|| ash::amd::buffer_marker::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
             fault: has_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
@@ -1305,7 +1538,10 @@ fn init_inner() -> Result<(), String> {
             device,
             queue: Mutex::new(queue),
             queue_family: qf,
+            bind_queue,
             present_queue,
+            present_cq,
+            fg_cq,
             mem_props,
             limits: props.limits,
             device_name,
@@ -1689,18 +1925,84 @@ pub fn note_alloc(what: &str, size: u64, t0: std::time::Instant) {
     }
 }
 
+/// A queue's lock taken: the call's start for `note_submit` (Linux: with this thread's CPU time
+/// then, so a slow call shows how much of it ran on the CPU).
+pub fn lock_taken() -> std::time::Instant {
+    let t = std::time::Instant::now();
+    #[cfg(target_os = "linux")]
+    CALL_CPU.with(|c| c.set((Some(t), thread_cpu_ns())));
+    t
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// `lock_taken`'s last mark on this thread: when, and the thread's CPU time then (ns).
+    static CALL_CPU: std::cell::Cell<(Option<std::time::Instant>, u64)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+/// This thread's CPU time (user and kernel), in nanoseconds.
+#[cfg(target_os = "linux")]
+fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 /// A main-queue call that took 2 ms or more (the queue's lock from `t0` to `t1`, the call after
 /// it) as a hitch cause, with the pipeline creations running meanwhile (diagnosis: submissions
 /// stalled while the driver compiles).
+/// Queue submission calls by queue [main, compute, copy, other]: [calls, ns in the call after the
+/// queue's lock, of it on the thread's CPU (Linux; user and kernel), longest ns] (`note_submit`).
+pub static SUBMIT_AGG: [[std::sync::atomic::AtomicU64; 4]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 4];
+
+/// `SUBMIT_AGG` for the end-of-run statistics.
+pub fn submit_stats_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let part = |k: usize, name: &str| {
+        let a = &SUBMIT_AGG[k];
+        let n = a[0].load(Relaxed).max(1) as f64;
+        format!("{name} {} calls, {:.1} us each ({:.1} us on the CPU), longest {:.0} us", a[0].load(Relaxed), a[1].load(Relaxed) as f64 / n / 1e3, a[2].load(Relaxed) as f64 / n / 1e3, a[3].load(Relaxed) as f64 / 1e3)
+    };
+    format!("    queue submission calls (after the queue lock): {}; {}; {}; {}
+", part(0, "main"), part(1, "compute"), part(2, "copy"), part(3, "other"))
+}
+
 pub fn note_submit(what: &'static str, t0: std::time::Instant, t1: std::time::Instant) {
     let all = t0.elapsed();
     let lock = t1 - t0;
+    {
+        // (`submit_stats_line`: the call after the queue's lock, wall and this thread's CPU.)
+        use std::sync::atomic::Ordering::Relaxed;
+        let k = if what.contains("copy queue") { 2 } else if what.contains("compute queue") { 1 } else if what.starts_with("vkQueueSubmit2") { 0 } else { 3 };
+        let call = all.saturating_sub(lock).as_nanos() as u64;
+        let a = &SUBMIT_AGG[k];
+        a[0].fetch_add(1, Relaxed);
+        a[1].fetch_add(call, Relaxed);
+        a[3].fetch_max(call, Relaxed);
+        #[cfg(target_os = "linux")]
+        {
+            let (at, c0) = CALL_CPU.with(|c| c.get());
+            if at == Some(t1) {
+                a[2].fetch_add(thread_cpu_ns().saturating_sub(c0), Relaxed);
+            }
+        }
+    }
     if super::timeline::on() {
         super::timeline::split_back(&format!("Vulkan / {}", crate::log::thread_name()), lock, all.saturating_sub(lock), what);
     }
     if all.as_micros() < 2000 {
         return;
     }
+    // (Linux: the call's time on the CPU when `lock_taken` marked its start, user and kernel: well
+    // under the call's, it slept in the kernel or waited for a CPU.)
+    #[cfg(target_os = "linux")]
+    let on_cpu = {
+        let (at, c0) = CALL_CPU.with(|c| c.get());
+        (at == Some(t1)).then(|| format!(" ({:.1} ms of it on the CPU)", thread_cpu_ns().saturating_sub(c0) as f64 / 1e6))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let on_cpu: Option<String> = None;
+    let on_cpu = on_cpu.unwrap_or_default();
     // (`DS_IMPORT_LOG=1`: each such call logged, to line up with the imports logged beside it.)
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *LOG.get_or_init(|| std::env::var("DS_IMPORT_LOG").ok().as_deref() == Some("1")) {
@@ -1708,7 +2010,7 @@ pub fn note_submit(what: &'static str, t0: std::time::Instant, t1: std::time::In
     }
     crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::GpuWait, t0, || {
         format!(
-            "{what} held up: queue lock {:.1} ms, call {:.1} ms; pipeline creations running {}",
+            "{what} held up: queue lock {:.1} ms, call {:.1} ms{on_cpu}; pipeline creations running {}",
             lock.as_secs_f64() * 1e3,
             (all - lock).as_secs_f64() * 1e3,
             crate::gpu::pcache::CREATING.load(Ordering::Relaxed)
@@ -2063,20 +2365,138 @@ pub fn label_end(cmd: vk::CommandBuffer) {
 /// 56-bit value (shader or guest address, sequence number).
 /// Diagnostic checkpoints are recorded (VK_NV_device_diagnostic_checkpoints).
 pub fn checkpoints_on() -> bool {
-    try_ctx().is_some_and(|c| c.checkpoints.is_some())
+    try_ctx().is_some_and(|c| c.checkpoints.is_some() || c.amd_marker.is_some())
 }
 
 pub fn checkpoint(cmd: vk::CommandBuffer, kind: u64, value: u64) {
     if let Some(c) = try_ctx() {
+        let marker = (kind << 56) | (value & ((1 << 56) - 1));
         if let Some(cp) = &c.checkpoints {
-            let marker = (kind << 56) | (value & ((1 << 56) - 1));
             if defer::checkpoint(cmd, marker) {
                 return;
             }
             defer::direct(cmd);
             unsafe { cp.cmd_set_checkpoint(cmd, marker as *const std::ffi::c_void) };
+        } else if c.amd_marker.is_some() {
+            let Some(m) = amd_marks() else { return };
+            let seq = m.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let i = (seq % AMD_SLOTS) as usize;
+            m.table[i].0.store(seq as u64, std::sync::atomic::Ordering::Relaxed);
+            m.table[i].1.store(marker, std::sync::atomic::Ordering::Relaxed);
+            m.table[i].2.store(ash::vk::Handle::as_raw(cmd), std::sync::atomic::Ordering::Relaxed);
+            if defer::checkpoint(cmd, AMD_DEFERRED | seq as u64) {
+                return;
+            }
+            defer::direct(cmd);
+            amd_mark_record(cmd, seq);
         }
     }
+}
+
+/// Checkpoint slots of the AMD markers (reused round robin).
+const AMD_SLOTS: u32 = 1 << 16;
+/// A deferred checkpoint's marker is an AMD checkpoint's number (`defer`'s replay).
+pub(crate) const AMD_DEFERRED: u64 = 1 << 63;
+
+/// The AMD markers' buffer (per slot: the number written at the top of the pipe, then at the
+/// bottom) and each slot's checkpoint: number, marker, command buffer.
+pub(crate) struct AmdMarks {
+    buf: vk::Buffer,
+    words: *const u32,
+    seq: std::sync::atomic::AtomicU32,
+    table: Vec<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
+}
+unsafe impl Send for AmdMarks {}
+unsafe impl Sync for AmdMarks {}
+
+fn amd_marks() -> Option<&'static AmdMarks> {
+    use std::sync::atomic::AtomicU64;
+    static M: std::sync::OnceLock<Option<AmdMarks>> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let c = try_ctx()?;
+        c.amd_marker.as_ref()?;
+        match c.host_buffer(8 * AMD_SLOTS as u64, vk::BufferUsageFlags::TRANSFER_DST) {
+            Ok((buf, _mem, ptr)) => {
+                unsafe { std::ptr::write_bytes(ptr, 0, 8 * AMD_SLOTS as usize) };
+                Some(AmdMarks { buf, words: ptr as *const u32, seq: std::sync::atomic::AtomicU32::new(1), table: (0..AMD_SLOTS).map(|_| (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0))).collect() })
+            }
+            Err(e) => {
+                crate::warn!("DS_GPU_CHECKPOINTS=1: no buffer for AMD markers: {e}");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Records AMD checkpoint `seq`'s two marker writes into `cmd` (a command buffer recorded
+/// directly, or `defer`'s replay).
+pub(crate) fn amd_mark_record(cmd: vk::CommandBuffer, seq: u32) {
+    let (Some(c), Some(m)) = (try_ctx(), amd_marks()) else { return };
+    let Some(d) = &c.amd_marker else { return };
+    let off = 8 * (seq % AMD_SLOTS) as u64;
+    unsafe {
+        d.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, m.buf, off, seq);
+        d.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, m.buf, off + 4, seq);
+    }
+}
+
+fn mark_name(m: u64) -> String {
+    let kind = match m >> 56 {
+        mark::DISPATCH => "dispatch cs",
+        mark::DRAW => "draw ps",
+        mark::SHADOW_IN => "shadow copy in",
+        mark::SHADOW_OUT => "shadow copy out",
+        mark::UPLOAD => "image upload",
+        mark::BATCH => "batch",
+        mark::RUN => "GPU-resolved run #",
+        _ => "?",
+    };
+    format!("{kind} {:#x}", m & ((1 << 56) - 1))
+}
+
+/// After a device loss, the AMD markers: the checkpoints the command processor reached whose
+/// earlier work never finished (the oldest first, each with the checkpoints before it in its
+/// command buffer: the command after the last finished one is the one that stopped).
+fn amd_report() -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m = amd_marks()?;
+    let n = AMD_SLOTS as usize;
+    let mut open: Vec<(u32, usize)> = Vec::new();
+    let mut done_max = 0u32;
+    for i in 0..n {
+        let (top, bot) = unsafe { (std::ptr::read_volatile(m.words.add(2 * i)), std::ptr::read_volatile(m.words.add(2 * i + 1))) };
+        let seq = m.table[i].0.load(Relaxed) as u32;
+        if top == 0 || top != seq {
+            continue;
+        }
+        if bot == seq {
+            done_max = done_max.max(seq);
+        } else {
+            open.push((seq, i));
+        }
+    }
+    open.sort();
+    let mut out = vec![format!("AMD markers: {} checkpoints reached but not finished; newest finished #{done_max}", open.len())];
+    for &(seq, i) in open.iter().take(6) {
+        let cb = m.table[i].2.load(Relaxed);
+        // This command buffer's checkpoints just before (finished or not).
+        let mut before: Vec<String> = Vec::new();
+        for k in 1..=64u32 {
+            let s = seq.wrapping_sub(k);
+            let j = (s % AMD_SLOTS) as usize;
+            if m.table[j].0.load(Relaxed) as u32 != s || m.table[j].2.load(Relaxed) != cb {
+                continue;
+            }
+            let bot = unsafe { std::ptr::read_volatile(m.words.add(2 * j + 1)) };
+            before.push(format!("#{s} {}{}", mark_name(m.table[j].1.load(Relaxed)), if bot == s { " done" } else { "" }));
+            if before.len() >= 4 {
+                break;
+            }
+        }
+        out.push(format!("#{seq} {} (cmd {cb:#x}; before it: {})", mark_name(m.table[i].1.load(Relaxed)), before.join(", ")));
+    }
+    Some(out.join("; "))
 }
 
 /// GPU address ranges of guest imports and video-memory homes, for device
@@ -2220,7 +2640,14 @@ pub fn fault_report() -> String {
 pub fn checkpoint_report() -> String {
     let fault = fault_report();
     let Some(c) = try_ctx() else { return String::new() };
-    let Some(cp) = &c.checkpoints else { return format!("(DS_GPU_CHECKPOINTS=1 names the failing command); {fault}") };
+    let Some(cp) = &c.checkpoints else {
+        if c.amd_marker.is_some() {
+            if let Some(r) = amd_report() {
+                return format!("{r}; {fault}");
+            }
+        }
+        return format!("(DS_GPU_CHECKPOINTS=1 names the failing command); {fault}");
+    };
     let q = c.queue.lock();
     unsafe {
         let n = cp.get_queue_checkpoint_data_len(*q);
@@ -2482,7 +2909,7 @@ impl Ctx {
 
     /// `bi` with the buffer shared by the families of the main, copy and
     /// compute queues (concurrent; exclusive with the main queue's alone).
-    fn shared<'a>(&'a self, bi: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
+    pub(crate) fn shared<'a>(&'a self, bi: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
         if self.families.len() > 1 {
             bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.families)
         } else {
@@ -2520,6 +2947,31 @@ impl Ctx {
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
+        // Driver-owned guest memory: a buffer bound into its chunk's imported dma-buf, no
+        // userptr (`platform::dmabuf`). Its memory is the chunk's, kept for the session: the
+        // null memory returned frees nothing (vkFreeMemory ignores VK_NULL_HANDLE).
+        #[cfg(target_os = "linux")]
+        if DMABUF_IMPORT.load(Ordering::Acquire) {
+            if let Some((key, fd, off, bo_size)) = crate::platform::dmabuf::resolve(ptr, size) {
+                match self.import_dmabuf(key, fd, off, bo_size, size, usage) {
+                    Ok(r) => return Ok(r),
+                    Err(e) => {
+                        static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::warn!("gpu: dma-buf import of {ptr:#x}+{size:#x} failed: {e} (imported as host memory)");
+                        }
+                    }
+                }
+            } else if crate::platform::dmabuf::is_view(ptr as usize) {
+                // (Driver-owned memory no one chunk holds whole (across chunks, or views of
+                // other offsets): a host-pointer import of it can only fail (amdgpu cannot pin a
+                // dma-buf mapping's pages, ERROR_INVALID_EXTERNAL_HANDLE), and each attempt went
+                // into the kernel: 70,000-93,000 of them in a walking run. Refused here at once;
+                // callers fall back as on that failure.)
+                HOST_IMPORTS_REFUSED.fetch_add(1, Ordering::Relaxed);
+                return Err("driver-owned memory across chunks or views (no host import)".into());
+            }
+        }
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         unsafe {
@@ -2565,6 +3017,115 @@ impl Ctx {
             }
             let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
             Ok((buf, mem, va))
+        }
+    }
+
+    /// A buffer of `size` bytes bound at `off` in the driver-owned chunk `key` (dma-buf `fd`,
+    /// `bo_size` bytes), the chunk imported into this device on first use (`import_host`).
+    #[cfg(target_os = "linux")]
+    fn import_dmabuf(&self, key: (u32, u32), fd: i32, off: u64, bo_size: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        static FD_FNS: std::sync::OnceLock<ash::khr::external_memory_fd::Device> = std::sync::OnceLock::new();
+        let fns = FD_FNS.get_or_init(|| ash::khr::external_memory_fd::Device::new(&self.instance, &self.device));
+        let ht = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        unsafe {
+            let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
+            let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
+            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let req = self.device.get_buffer_memory_requirements(buf);
+            if off % req.alignment.max(1) != 0 {
+                self.device.destroy_buffer(buf, None);
+                return Err(format!("offset {off:#x} not aligned to {:#x}", req.alignment));
+            }
+            let mem = {
+                let mut g = DMABUF_MEMS.lock();
+                match g.get(&key) {
+                    Some(&m) => m,
+                    None => {
+                        // (Vulkan owns the descriptor it imports: a duplicate of the module's.)
+                        let dup = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+                        if dup < 0 {
+                            self.device.destroy_buffer(buf, None);
+                            return Err(format!("dup: {}", std::io::Error::last_os_error()));
+                        }
+                        let mut fdp = vk::MemoryFdPropertiesKHR::default();
+                        let bits = match fns.get_memory_fd_properties(ht, dup, &mut fdp) {
+                            Ok(()) => fdp.memory_type_bits & req.memory_type_bits,
+                            Err(e) => {
+                                libc::close(dup);
+                                self.device.destroy_buffer(buf, None);
+                                return Err(format!("vkGetMemoryFdPropertiesKHR: {e}"));
+                            }
+                        };
+                        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                        let Some(ty) = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv)).or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) else {
+                            libc::close(dup);
+                            self.device.destroy_buffer(buf, None);
+                            return Err(format!("no memory type for the dma-buf (bits {bits:#x})"));
+                        };
+                        let mut imp = vk::ImportMemoryFdInfoKHR::default().handle_type(ht).fd(dup);
+                        let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                        let ai = vk::MemoryAllocateInfo::default().allocation_size(bo_size).memory_type_index(ty).push_next(&mut imp);
+                        let ai = if self.device_addresses { ai.push_next(&mut fl) } else { ai };
+                        let m = match self.device.allocate_memory(&ai, None) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                libc::close(dup);
+                                self.device.destroy_buffer(buf, None);
+                                return Err(format!("vkAllocateMemory(dma-buf {} MiB): {e}", bo_size >> 20));
+                            }
+                        };
+                        g.insert(key, m);
+                        m
+                    }
+                }
+            };
+            if let Err(e) = self.device.bind_buffer_memory(buf, mem, off) {
+                self.device.destroy_buffer(buf, None);
+                return Err(format!("binding into the dma-buf: {e}"));
+            }
+            let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
+            DMABUF_IMPORTS.fetch_add(1, Ordering::Relaxed);
+            Ok((buf, vk::DeviceMemory::null(), va))
+        }
+    }
+
+    /// A transfer-source buffer over the whole driver-owned chunk at host `ptr` (`platform::
+    /// dmabuf::resolve` of [ptr, ptr+size)) and where the range lies in it, made once per chunk
+    /// and kept for the session: front end 2 copies a window's pages from it on the GPU where no
+    /// import covers the window (its pages across mappings of other offsets or chunks), instead
+    /// of through the CPU (`Exec::fe2_upload`). None: not such memory.
+    #[cfg(target_os = "linux")]
+    pub fn dmabuf_chunk_src(&self, ptr: u64, size: u64) -> Option<(vk::Buffer, u64)> {
+        self.dmabuf_chunk(ptr, size).map(|(b, off, _)| (b, off))
+    }
+
+    /// `dmabuf_chunk_src` with the whole-chunk buffer's GPU address (0 without
+    /// bufferDeviceAddress): the guest page table can lead into it (`exec::import_written`).
+    #[cfg(target_os = "linux")]
+    pub fn dmabuf_chunk(&self, ptr: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+        static WHOLE: Mutex<std::collections::BTreeMap<(u32, u32), (vk::Buffer, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+        if !DMABUF_IMPORT.load(Ordering::Acquire) {
+            return None;
+        }
+        let (key, fd, off, bo_size) = crate::platform::dmabuf::resolve(ptr, size)?;
+        let mut g = WHOLE.lock();
+        if let Some(&(b, va)) = g.get(&key) {
+            return Some((b, off, va));
+        }
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER;
+        let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
+        match self.import_dmabuf(key, fd, 0, bo_size, bo_size, usage) {
+            Ok((b, _, va)) => {
+                g.insert(key, (b, va));
+                Some((b, off, va))
+            }
+            Err(e) => {
+                static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("gpu: a whole-chunk buffer over {ptr:#x} failed: {e}");
+                }
+                None
+            }
         }
     }
 
@@ -2695,6 +3256,7 @@ impl Ctx {
         Some((t[0], t[1] as i64))
     }
 
+    #[track_caller]
     pub fn submit(&self, cmd: vk::CommandBuffer, wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         self.submit_cmds(&[cmd], wait, signal, fence)
     }
@@ -2702,30 +3264,47 @@ impl Ctx {
     /// Submits command buffers to the main queue, or the copy queue, with
     /// timeline semaphore waits (semaphore, value, stages that wait) and
     /// signals (semaphore, value).
+    #[track_caller]
     pub fn submit_timeline(&self, on_copy: bool, cmds: &[vk::CommandBuffer], waits: &[(vk::Semaphore, u64, vk::PipelineStageFlags2)], signals: &[(vk::Semaphore, u64)], fence: vk::Fence) -> Result<(), String> {
         self.submit_timeline_on(on_copy, false, cmds, waits, signals, fence)
     }
 
     /// `submit_timeline`, on the compute family's queue when `on_compute`
     /// (ordered async compute).
+    #[track_caller]
     pub fn submit_timeline_on(&self, on_copy: bool, on_compute: bool, cmds: &[vk::CommandBuffer], waits: &[(vk::Semaphore, u64, vk::PipelineStageFlags2)], signals: &[(vk::Semaphore, u64)], fence: vk::Fence) -> Result<(), String> {
+        // (Timed on the GPU for the timeline: `OneOffStamps`.)
+        // (Batches, which signal the batch timeline, have their own stamps.)
+        let stamp = if on_compute || signals.iter().any(|&(sem, _)| sem == self.batches) { None } else { self.one_off_begin(on_copy) };
+        let caller = std::panic::Location::caller();
+        let stamped: Vec<vk::CommandBuffer>;
+        let cmds: &[vk::CommandBuffer] = match stamp {
+            Some((b, e, _)) => {
+                stamped = std::iter::once(b).chain(cmds.iter().copied()).chain(std::iter::once(e)).collect();
+                &stamped
+            }
+            None => cmds,
+        };
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
         let ws: Vec<vk::SemaphoreSubmitInfo> = waits.iter().map(|&(s, v, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(st)).collect();
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signals.iter().map(|&(s, v)| vk::SemaphoreSubmitInfo::default().semaphore(s).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         if on_copy {
             let t0 = std::time::Instant::now();
             let q = self.copy.as_ref().ok_or("no copy queue")?.queue.lock();
-            let t1 = std::time::Instant::now();
+            let t1 = lock_taken();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
             let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
             drop(q);
             note_submit("vkQueueSubmit2 (copy queue)", t0, t1);
+            if let Some((_, _, k)) = stamp {
+                self.one_off_end(true, k, r.is_ok(), caller);
+            }
             return r;
         }
         if on_compute {
             let t0 = std::time::Instant::now();
             let q = self.compute.as_ref().ok_or("no compute queue")?.queue.lock();
-            let t1 = std::time::Instant::now();
+            let t1 = lock_taken();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
             let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2 (compute queue): {e}"));
             drop(q);
@@ -2751,12 +3330,15 @@ impl Ctx {
         };
         let t0 = std::time::Instant::now();
         let q = self.queue.lock();
-        let t1 = std::time::Instant::now();
+        let t1 = lock_taken();
         ss.extend(self.progress_signal());
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         drop(q);
         note_submit("vkQueueSubmit2", t0, t1);
+        if let Some((_, _, k)) = stamp {
+            self.one_off_end(false, k, r.is_ok(), caller);
+        }
         if log && t0.elapsed().as_micros() >= 2000 {
             crate::info!("gpu: the slow submission had {} command buffers, {} waits ({} not signalled when made: {})", cmds.len(), waits.len(), unsignalled.len(), unsignalled.join(", "));
         }
@@ -2791,7 +3373,7 @@ impl Ctx {
         let ws: Vec<Vec<vk::SemaphoreSubmitInfo>> = batches
             .iter()
             .map(|b| {
-                let mut w = Vec::new();
+                let mut w: Vec<vk::SemaphoreSubmitInfo> = Vec::new();
                 if let (Some(s), true) = (copied, b.1 > 0) {
                     w.push(vk::SemaphoreSubmitInfo::default().semaphore(s).value(b.1).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
                 }
@@ -2803,7 +3385,7 @@ impl Ctx {
             .collect();
         let t0 = std::time::Instant::now();
         let q = self.queue.lock();
-        let t1 = std::time::Instant::now();
+        let t1 = lock_taken();
         let ss: Vec<Vec<vk::SemaphoreSubmitInfo>> = (0..batches.len())
             .map(|k| {
                 let mut v = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.batches).value(batches[k].2).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
@@ -2861,16 +3443,150 @@ impl Ctx {
     }
 
     /// Submits command buffers that execute in order (binary semaphores).
+    #[track_caller]
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
+        // (Timed on the GPU for the timeline: `OneOffStamps`.)
+        let stamp = self.one_off_begin(false);
+        let caller = std::panic::Location::caller();
+        let stamped: Vec<vk::CommandBuffer>;
+        let cmds: &[vk::CommandBuffer] = match stamp {
+            Some((b, e, _)) => {
+                stamped = std::iter::once(b).chain(cmds.iter().copied()).chain(std::iter::once(e)).collect();
+                &stamped
+            }
+            None => cmds,
+        };
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
         let ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signal.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
+        // (Timed as the batches' submissions are, so a one-off submission that holds the queue's
+        // lock long names itself in a hitch's causes: fight-start hitches on the Steam machine showed
+        // the batches' submission held up 12-19 ms on the lock with no submission of theirs slow,
+        // 2026-12-05; the desktop's walks show the same, 6-8 ms.)
+        let t0 = std::time::Instant::now();
         let q = self.queue.lock();
+        let t1 = lock_taken();
         ss.extend(self.progress_signal());
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
-        unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"))
+        let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+        drop(q);
+        note_submit("vkQueueSubmit2 (one-off)", t0, t1);
+        if let Some((_, _, k)) = stamp {
+            self.one_off_end(false, k, r.is_ok(), caller);
+        }
+        r
+    }
+
+    /// A slot of the one-off stamps of the main queue or the copy queue (`copy`), its command
+    /// buffers to submit first and last: (begin, end, slot). None without the timeline, or with
+    /// the slot's earlier submission unread. Reads what completed first.
+    fn one_off_begin(&self, copy: bool) -> Option<(vk::CommandBuffer, vk::CommandBuffer, usize)> {
+        if !super::timeline::on() || !super::exec::batch_stamps() {
+            return None;
+        }
+        let family = if copy { self.copy.as_ref()?.family } else { self.queue_family };
+        let mut g = ONE_OFF_STAMPS[copy as usize].lock();
+        if g.is_none() {
+            if ONE_OFF_FAILED[copy as usize].load(Ordering::Relaxed) != 0 {
+                return None;
+            }
+            *g = self.one_off_make(family);
+            if g.is_none() {
+                ONE_OFF_FAILED[copy as usize].store(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        let st = g.as_mut()?;
+        self.one_off_drain(copy, st);
+        let k = st.next;
+        if st.busy[k] {
+            return None;
+        }
+        st.busy[k] = true;
+        st.next = (k + 1) % ONE_OFF_SLOTS;
+        Some((st.begin[k], st.end[k], k))
+    }
+
+    /// The stamped submission of slot `k` was made (`ok`) by `caller`, or not (the slot freed).
+    fn one_off_end(&self, copy: bool, k: usize, ok: bool, caller: &'static std::panic::Location<'static>) {
+        let mut g = ONE_OFF_STAMPS[copy as usize].lock();
+        let Some(st) = g.as_mut() else { return };
+        if ok {
+            st.seq += 1;
+            let n = st.seq;
+            st.pending.push_back((k, n, caller));
+        } else {
+            st.busy[k] = false;
+        }
+    }
+
+    /// The completed stamped submissions (in submission order) onto the timeline's GPU track.
+    fn one_off_drain(&self, copy: bool, st: &mut OneOffStamps) {
+        while let Some(&(k, n, caller)) = st.pending.front() {
+            let mut r = [[0u64; 2]; 2];
+            let _ = unsafe { self.device.get_query_pool_results(st.pool, 2 * k as u32, &mut r, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY) };
+            // (Read before the GPU ran the slot's reset, a slot keeps its last use's stamps.)
+            if r[0][1] == 0 || r[1][1] == 0 || st.last[k] == (r[0][0], r[1][0]) {
+                break;
+            }
+            st.pending.pop_front();
+            st.busy[k] = false;
+            st.last[k] = (r[0][0], r[1][0]);
+            if self.host_query_reset {
+                unsafe { self.device.reset_query_pool(st.pool, 2 * k as u32, 2) };
+            }
+            let file = caller.file().rsplit(['/', '\\']).next().unwrap_or(caller.file());
+            super::timeline::gpu(if copy { "copy queue" } else { "one-off" }, n, r[0][0], r[1][0], &format!(" {file}:{}", caller.line()));
+        }
+    }
+
+    /// The one-off stamps for queue family `family`: a query pool of two timestamps a slot and
+    /// each slot's command buffers (reset and the first timestamp; the second), recorded once.
+    fn one_off_make(&self, family: u32) -> Option<OneOffStamps> {
+        unsafe {
+            let n = ONE_OFF_SLOTS as u32;
+            let pool = self.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * n), None).ok()?;
+            if self.host_query_reset {
+                self.device.reset_query_pool(pool, 0, 2 * n);
+            }
+            let cmdpool = self.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None).ok()?;
+            let cbs = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cmdpool).command_buffer_count(2 * n)).ok()?;
+            let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+            for k in 0..ONE_OFF_SLOTS {
+                let (b, e) = (cbs[k], cbs[ONE_OFF_SLOTS + k]);
+                self.device.begin_command_buffer(b, &bi).ok()?;
+                self.device.cmd_reset_query_pool(b, pool, 2 * k as u32, 2);
+                self.device.cmd_write_timestamp(b, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 2 * k as u32);
+                self.device.end_command_buffer(b).ok()?;
+                self.device.begin_command_buffer(e, &bi).ok()?;
+                self.device.cmd_write_timestamp(e, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * k as u32 + 1);
+                self.device.end_command_buffer(e).ok()?;
+            }
+            Some(OneOffStamps { pool, begin: cbs[..ONE_OFF_SLOTS].to_vec(), end: cbs[ONE_OFF_SLOTS..].to_vec(), next: 0, busy: vec![false; ONE_OFF_SLOTS], last: vec![(0, 0); ONE_OFF_SLOTS], pending: Default::default(), seq: 0 })
+        }
     }
 }
+
+/// While the timeline records (diagnosis): GPU timestamps around the main queue's and the copy queue's
+/// one-off submissions (`Ctx::submit_cmds`, `Ctx::submit_timeline_on`), on the timeline's GPU
+/// track as "one-off #n file:line" and "copy queue #n file:line" (the caller): work there that
+/// holds a queue up shows. The begin stamp is taken once the submission's waits are met.
+struct OneOffStamps {
+    pool: vk::QueryPool,
+    begin: Vec<vk::CommandBuffer>,
+    end: Vec<vk::CommandBuffer>,
+    next: usize,
+    busy: Vec<bool>,
+    /// Each slot's stamps as last read (a read that returns them again is too early).
+    last: Vec<(u64, u64)>,
+    pending: std::collections::VecDeque<(usize, u64, &'static std::panic::Location<'static>)>,
+    seq: u64,
+}
+
+const ONE_OFF_SLOTS: usize = 256;
+/// [main queue, copy queue].
+static ONE_OFF_STAMPS: [Mutex<Option<OneOffStamps>>; 2] = [const { Mutex::new(None) }; 2];
+static ONE_OFF_FAILED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[cfg(test)]
 mod validation_switch_tests {

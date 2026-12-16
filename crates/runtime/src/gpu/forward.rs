@@ -55,6 +55,9 @@ struct Entry {
     write_backs: u64,
     /// The flip it was recorded at (diagnostics).
     flip: u64,
+    /// What readers take of it, shared (`LocalEntry`): a thread's copy of the entries holds one
+    /// reference per entry instead of three (`with_local_span`).
+    core: Arc<LocalEntry>,
 }
 
 /// A copy's inputs as read when it was recorded.
@@ -68,7 +71,15 @@ pub struct Inputs {
     modulus: u64,
 }
 
+impl Inputs {
+    /// The ranges `compute` read: the control block and the source's words.
+    pub fn ranges(&self) -> [(u64, u64); 2] {
+        [(self.cb, 8), (self.src, (self.src_words.len() as u64).saturating_sub(1) * self.stride + 4)]
+    }
+}
+
 static ENTRIES: RwLock<Vec<Entry>> = RwLock::new(Vec::new());
+
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 static GEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -86,8 +97,11 @@ fn note_span(g: &[Entry]) {
     SPAN[0].store(lo, Ordering::Release);
     SPAN[1].store(hi, Ordering::Release);
 }
-/// At most this many entries live (the oldest goes first).
-const MAX_ENTRIES: usize = 64;
+/// At most this many entries live (the oldest goes first). 64 until 2026-11-26: entries retire
+/// only with their batch, the GPU a frame behind, and the oldest (the per-view block's image
+/// descriptors, read for each of its draws) went before their reads, which then waited for the
+/// copy on the GPU (~2 ms a flip at 1080p in the tutorial courtyard on the AMD Linux machine).
+const MAX_ENTRIES: usize = 1024;
 
 /// [copies forwarded, entries ended by a later write, entries retired after
 /// their batch, words served, stage reads that needed no wait thanks to
@@ -171,6 +185,14 @@ pub fn note_dispatch(p: &Prepared, groups: [u32; 3], queue: &str) -> Option<(u64
     let r = roles(p)?;
     let Some(Resolved::Buffer(dst)) = p.found.resources.get(r.dst) else { return None };
     let bytes = (groups[0] as u64 * 64).min(dst.num_records as u64) * 4;
+    if copy_ring_on() {
+        let e = &COPY_RING[(COPY_RING_AT.fetch_add(1, Ordering::Relaxed) % COPY_RING_LEN as u64) as usize];
+        e[0].store(ring_queue_id(queue) + 1, Ordering::Relaxed);
+        e[1].store(dst.base, Ordering::Relaxed);
+        e[2].store(bytes, Ordering::Relaxed);
+        e[3].store(super::FRAMES.load(Ordering::Relaxed), Ordering::Relaxed);
+        return Some((dst.base, bytes));
+    }
     let mut g = RECENT_COPIES.lock();
     if g.len() >= 512 {
         g.pop_front();
@@ -179,8 +201,64 @@ pub fn note_dispatch(p: &Prepared, groups: [u32; 3], queue: &str) -> Option<(u64
     Some((dst.base, bytes))
 }
 
-/// The recent copies over [a, a+n) (`RECENT_COPIES`), newest first.
+/// `DS_COPY_RING=1` (on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`; off elsewhere): `note_dispatch` writes `COPY_RING` (no lock, no allocation)
+/// instead of `RECENT_COPIES`. Its step on the graphics workers' dispatches was 1.19 us of 4.0
+/// (0.04 on the compute queues): a shared lock, an `Arc<str>` made and one freed a ring back,
+/// whose lines are cold a flip later (tc48-1, P748, 2026-12-10).
+fn copy_ring_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_COPY_RING").ok().as_deref().map(str::trim) == Some("1"))
+}
+
+const COPY_RING_LEN: usize = 512;
+/// `DS_COPY_RING=1`: recent copy-kernel dispatches, [queue id + 1 (0: empty), destination,
+/// bytes, flip], slot `COPY_RING_AT % COPY_RING_LEN` the next (diagnostics: a slot may be read
+/// mid-write).
+static COPY_RING: [[AtomicU64; 4]; COPY_RING_LEN] = [const { [const { AtomicU64::new(0) }; 4] }; COPY_RING_LEN];
+static COPY_RING_AT: AtomicU64 = AtomicU64::new(0);
+/// `COPY_RING`'s queue names by id.
+static COPY_RING_NAMES: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
+thread_local! {
+    /// This thread's last queue name and its `COPY_RING_NAMES` id.
+    static RING_QUEUE: RefCell<Option<(Arc<str>, u64)>> = const { RefCell::new(None) };
+}
+
+fn ring_queue_id(queue: &str) -> u64 {
+    RING_QUEUE.with(|c| {
+        if let Some((n, id)) = c.borrow().as_ref() {
+            if &**n == queue {
+                return *id;
+            }
+        }
+        let mut g = COPY_RING_NAMES.lock();
+        let (name, id) = match g.iter().position(|n| &**n == queue) {
+            Some(i) => (g[i].clone(), i as u64),
+            None => {
+                let n: Arc<str> = Arc::from(queue);
+                g.push(n.clone());
+                (n, g.len() as u64 - 1)
+            }
+        };
+        drop(g);
+        *c.borrow_mut() = Some((name, id));
+        id
+    })
+}
+
+/// The recent copies over [a, a+n) (`RECENT_COPIES`, or `COPY_RING`), newest first.
 fn copies_over(a: u64, n: u64) -> String {
+    if copy_ring_on() {
+        let at = COPY_RING_AT.load(Ordering::Relaxed);
+        let names = COPY_RING_NAMES.lock();
+        let v: Vec<String> = (0..at.min(COPY_RING_LEN as u64))
+            .map(|j| &COPY_RING[((at - 1 - j) % COPY_RING_LEN as u64) as usize])
+            .map(|e| [e[0].load(Ordering::Relaxed), e[1].load(Ordering::Relaxed), e[2].load(Ordering::Relaxed), e[3].load(Ordering::Relaxed)])
+            .filter(|c| c[0] != 0 && c[1] < a + n && a < c[1] + c[2])
+            .take(8)
+            .map(|c| format!("{} {:#x}+{:#x} at flip {}", names.get(c[0] as usize - 1).map_or("?", |s| &**s), c[1], c[2], c[3]))
+            .collect();
+        return if v.is_empty() { "none in the ring".into() } else { v.join("; ") };
+    }
     let g = RECENT_COPIES.lock();
     let v: Vec<String> = g.iter().rev().filter(|c| c.1 < a + n && a < c.1 + c.2).take(8).map(|c| format!("{} {:#x}+{:#x} at flip {}", c.0, c.1, c.2, c.3)).collect();
     if v.is_empty() { "none in the ring".into() } else { v.join("; ") }
@@ -195,9 +273,85 @@ static DISTRUSTED: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
 thread_local! {
     /// This thread reads guest memory for the graphics queue.
     static HERE: Cell<bool> = const { Cell::new(false) };
-    /// This thread's copy of the entries: (generation, [(base, bytes,
-    /// copied words, old words)], the span [lo, hi) they lie in).
-    static LOCAL: RefCell<(u64, Vec<LocalEntry>, (u64, u64))> = const { RefCell::new((0, Vec::new(), (0, 0))) };
+    /// This thread reads guest memory for a compute queue (`enable_compute`).
+    static COMPUTE: Cell<bool> = const { Cell::new(false) };
+    /// This thread's copy of the entries (`Local`): the one all threads share for a generation,
+    /// or its own with a held view.
+    static LOCAL: RefCell<Option<Arc<Local>>> = const { RefCell::new(None) };
+}
+
+/// A copy of the entries: as of `generation`, [(base, bytes, copied words, old words, earlier
+/// words)] in the entries' order, the span [lo, hi) they lie in, and their positions by base with
+/// the longest one's bytes (`View::each_over`).
+struct Local {
+    generation: u64,
+    entries: Vec<Arc<LocalEntry>>,
+    span: (u64, u64),
+    by_base: Vec<(u64, u32)>,
+    longest: u64,
+}
+
+impl Local {
+    fn build(generation: u64, entries: Vec<Arc<LocalEntry>>) -> Local {
+        let span = entries.iter().fold((u64::MAX, 0), |(lo, hi), e| (lo.min(e.0), hi.max(e.0 + e.1)));
+        let mut by_base: Vec<(u64, u32)> = entries.iter().enumerate().map(|(i, e)| (e.0, i as u32)).collect();
+        by_base.sort_unstable();
+        let longest = entries.iter().map(|e| e.1).max().unwrap_or(0);
+        Local { generation, entries, span, by_base, longest }
+    }
+}
+
+/// The latest generation's copy of the global entries, made by the first thread that reads after
+/// a change and shared by the others (`with_local_span`).
+static SHARED: Mutex<Option<Arc<Local>>> = Mutex::new(None);
+
+/// A thread's copy of the entries as its readers look them up (`with_local_span`).
+struct View<'a> {
+    v: &'a [Arc<LocalEntry>],
+    by_base: &'a [(u64, u32)],
+    longest: u64,
+}
+
+impl View<'_> {
+    /// Calls `f` with each entry overlapping [a, end), in the entries' order (as a scan of them
+    /// would). Found by base: every reader looked through all of the entries, and readers take
+    /// a few words at a time (`forward::overlay` and the scans like it were ~3% of the graphics
+    /// command processor's samples, P78 2026-12-02).
+    #[inline]
+    fn each_over(&self, a: u64, end: u64, mut f: impl FnMut(&LocalEntry)) {
+        const FEW: usize = 16;
+        let scan = |f: &mut dyn FnMut(&LocalEntry)| {
+            for e in self.v {
+                if e.0 < end && a < e.0 + e.1 {
+                    f(&**e);
+                }
+            }
+        };
+        if self.v.len() <= FEW {
+            return scan(&mut f);
+        }
+        // (No entry below `from` reaches `a`: its base and the longest entry's bytes end at or
+        // before it.)
+        let from = self.by_base.partition_point(|&(b, _)| b.saturating_add(self.longest) <= a);
+        let (mut hits, mut n) = ([0u32; FEW], 0);
+        for &(b, i) in &self.by_base[from..] {
+            if b >= end {
+                break;
+            }
+            let e = &self.v[i as usize];
+            if a < e.0 + e.1 {
+                if n == FEW {
+                    return scan(&mut f);
+                }
+                hits[n] = i;
+                n += 1;
+            }
+        }
+        hits[..n].sort_unstable();
+        for &i in &hits[..n] {
+            f(&*self.v[i as usize]);
+        }
+    }
 }
 
 /// Diagnostics (traced waits): the forwarding state over [a, a+n) as this
@@ -205,7 +359,15 @@ thread_local! {
 pub fn describe(a: u64, n: u64) -> String {
     let here = HERE.with(|h| h.get());
     let global: Vec<String> = ENTRIES.read().iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64).map(|e| format!("{:#x}+{:#x} batch {}", e.base, 4 * e.words.len(), e.seq)).collect();
-    let local = if active() { with_local_span(|v, _| v.iter().filter(|e| e.0 < a + n && a < e.0 + e.1).count()) } else { 0 };
+    let local = if active() {
+        with_local_span(|v, _| {
+            let mut c = 0;
+            v.each_over(a, a + n, |_| c += 1);
+            c
+        })
+    } else {
+        0
+    };
     format!("forwarding here {here}, entries {} (global: {}), this thread's copy {local}", COUNT.load(Ordering::Acquire), if global.is_empty() { "none".to_string() } else { global.join(", ") })
 }
 
@@ -284,6 +446,69 @@ pub fn enable_here() {
     HERE.with(|h| h.set(true));
 }
 
+/// The calling thread records for a compute queue (its command processor or one of its parallel
+/// workers): with `tune forward_compute`, a stage read that would wait for another queue's batch
+/// does not when that batch is a submitted copy whose words memory already holds (`landed`).
+/// Queue 0x38's and 0x50's dispatches waited 1-5 ms each for the per-view blocks' descriptors
+/// (a buffer descriptor and samplers), which the graphics queue's copy kernel rewrites with the
+/// same values every frame (walking at the benchmark save point, P526f, 2026-12-03; 8.25 ms a flip
+/// of 0x50's workers in the backdrop stretch, P606). (Taking the forwarded words on every compute
+/// read instead, each thread's copy of the entries made again at every submission, cost 0.5 fps
+/// and 1.5 of the 1% low there: P527, four rounds of four.)
+pub fn enable_compute() {
+    COMPUTE.with(|c| c.set(true));
+}
+
+/// Whether this thread reads for a compute queue with `tune forward_compute` on.
+#[inline]
+pub fn compute_reader() -> bool {
+    COMPUTE.with(|c| c.get()) && super::tune::forward_compute()
+}
+
+/// [compute queues' waits for another queue's batch left out (`landed`), waits checked].
+pub static LANDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether every one of `reads` (which batches in flight write) lies within copies of submitted
+/// batches whose words guest memory already holds: what the reader would find after waiting for
+/// them. A live entry means no later write over its destination was recorded on any queue
+/// (`written` ends it), so the copy is the last writer there; an earlier copy still to run over
+/// it, with other words, would show as memory not matching. Dword-aligned reads only.
+pub fn landed(reads: &[(u64, u64)]) -> bool {
+    if reads.is_empty() || COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    LANDED[1].fetch_add(1, Ordering::Relaxed);
+    let g = ENTRIES.read();
+    let ok = reads.iter().all(|&(a, n)| {
+        if a % 4 != 0 || n % 4 != 0 || !super::cp::guest_readable(a, n) {
+            return false;
+        }
+        let end = a + n;
+        let mut at = a;
+        while at < end {
+            // (Global entries do not overlap: `add` and `publish` end those a new one covers.)
+            let hit = g.iter().find(|e| e.base <= at && at < e.base + 4 * e.words.len() as u64).and_then(|e| (e.seq != 0).then_some((e.base, &e.words)));
+            let (base, words) = match hit {
+                Some(x) => x,
+                None => return false,
+            };
+            let hi = end.min(base + 4 * words.len() as u64);
+            let k0 = ((at - base) / 4) as usize;
+            for (j, x) in (at..hi).step_by(4).enumerate() {
+                if unsafe { std::ptr::read_volatile(x as *const u32) } != words[k0 + j] {
+                    return false;
+                }
+            }
+            at = hi;
+        }
+        true
+    });
+    if ok {
+        LANDED[0].fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
 /// Whether reads on this thread may take forwarded words now (cheap).
 #[inline]
 pub fn active() -> bool {
@@ -310,29 +535,67 @@ fn before_copy(old: &[u32], earlier: &[Arc<[u32]>], k: usize, mem: u32) -> bool 
 
 /// This thread's copy of the entries with the span they lie in (a read
 /// outside it overlaps none: the entries are destinations within the
-/// per-view block).
-fn with_local_span<R>(f: impl FnOnce(&[LocalEntry], (u64, u64)) -> R) -> R {
+/// per-view block). Made again after every change of the entries (~720 copies a flip in the fight
+/// at the benchmark spot): each reading thread took three references to each entry's words on
+/// shared counts, and dropped as many, in every copy it made (`forward::overlay` ~4.6% of the
+/// graphics command processor's samples, P114 2026-12-04). Now a copy takes one reference per
+/// entry (`Entry::core`), and on AMD Linux the first reader after a change makes the
+/// generation's copy for all (`SHARED`, `shared_on`).
+fn with_local_span<R>(f: impl FnOnce(&View, (u64, u64)) -> R) -> R {
     // A held view's own generation is mixed in (its entries and hidden ones).
     let held_gen = HELD.with(|h| h.borrow().as_ref().map_or(0, |x| x.version.wrapping_add(1) << 40));
     let generation = GEN.load(Ordering::Acquire) ^ held_gen;
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
-        if l.0 != generation {
-            let g = ENTRIES.read();
-            l.1 = HELD.with(|h| match h.borrow().as_ref() {
-                None => g.iter().map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone())).collect(),
-                Some(x) => x
-                    .entries
-                    .iter()
-                    .chain(g.iter().filter(|e| !x.hidden.contains(&e.id) && !x.entries.iter().any(|p| p.base < e.base + 4 * e.words.len() as u64 && e.base < p.base + 4 * p.words.len() as u64)))
-                    .map(|e| (e.base, 4 * e.words.len() as u64, e.words.clone(), e.old.clone(), e.earlier.clone()))
-                    .collect(),
+        if l.as_ref().is_none_or(|x| x.generation != generation) {
+            *l = None;
+            *l = Some(if held_gen == 0 && shared_on() { shared_copy(generation) } else {
+                let g = ENTRIES.read();
+                let entries: Vec<Arc<LocalEntry>> = HELD.with(|h| match h.borrow().as_ref() {
+                    None => g.iter().map(|e| e.core.clone()).collect(),
+                    Some(x) => x.entries
+                        .iter()
+                        .chain(g.iter().filter(|e| !x.hidden.contains(&e.id) && !x.entries.iter().any(|p| p.base < e.base + 4 * e.words.len() as u64 && e.base < p.base + 4 * p.words.len() as u64)))
+                        .map(|e| e.core.clone())
+                        .collect(),
+                });
+                Arc::new(Local::build(generation, entries))
             });
-            l.2 = l.1.iter().fold((u64::MAX, 0), |(lo, hi), e| (lo.min(e.0), hi.max(e.0 + e.1)));
-            l.0 = generation;
         }
-        f(&l.1, l.2)
+        let l = l.as_ref().expect("this thread's copy");
+        f(&View { v: &l.entries, by_base: &l.by_base, longest: l.longest }, l.span)
     })
+}
+
+/// Whether readers share one copy of the global entries per generation (`SHARED`): on by
+/// default for AMD on Linux (`SHARED_DEFAULT`, set by `vk`; P542 against P541 at the benchmark spot,
+/// 3 pairs: 57.87 / 41.6 against 57.67 / 40.6, late fight frames 89 against 102, 2026-12-04),
+/// `DS_FORWARD_SHARED=0` off, `=1` on. Elsewhere each thread makes its own, as before.
+fn shared_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_FORWARD_SHARED").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => SHARED_DEFAULT.load(Ordering::Relaxed),
+    })
+}
+pub static SHARED_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The global entries' copy for `generation` or a later one (`SHARED`).
+fn shared_copy(generation: u64) -> Arc<Local> {
+    let mut s = SHARED.lock();
+    if let Some(x) = s.as_ref().filter(|x| x.generation >= generation) {
+        return x.clone();
+    }
+    let g = ENTRIES.read();
+    // (Read under the entries' lock: every change bumps it under their write lock.)
+    let now = GEN.load(Ordering::Acquire);
+    let copy = Arc::new(Local::build(now, g.iter().map(|e| e.core.clone()).collect()));
+    drop(g);
+    let old = s.replace(copy.clone());
+    drop(s);
+    drop(old);
+    copy
 }
 
 /// The entry at `base` is stale: a reader found a destination word that is
@@ -380,10 +643,14 @@ pub fn word_or(addr: u64, mem: u32) -> u32 {
         if addr < lo || hi <= addr {
             return None;
         }
-        v.iter().find(|e| e.0 <= addr && addr < e.0 + e.1).map(|e| {
-            let k = ((addr - e.0) / 4) as usize;
-            (e.0, e.2[k], before_copy(&e.3, &e.4, k, mem))
-        })
+        let mut hit = None;
+        v.each_over(addr, addr + 1, |e| {
+            if hit.is_none() {
+                let k = ((addr - e.0) / 4) as usize;
+                hit = Some((e.0, e.2[k], before_copy(&e.3, &e.4, k, mem)));
+            }
+        });
+        hit
     });
     match hit {
         Some((_, w, known)) if mem == w || known => {
@@ -412,10 +679,10 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
             return 0;
         }
         let mut n = 0u64;
-        for (base, bytes, words, old, earlier) in v {
+        v.each_over(addr, end, |(base, bytes, words, old, earlier)| {
             let (lo, hi) = (addr.max(*base), end.min(base + bytes));
             if lo >= hi {
-                continue;
+                return;
             }
             let ok = (lo..hi).step_by(4).all(|a| {
                 let (i, k) = (((a - addr) / 4) as usize, ((a - base) / 4) as usize);
@@ -423,13 +690,13 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
             });
             if !ok {
                 stale.push(*base);
-                continue;
+                return;
             }
             for a in (lo..hi).step_by(4) {
                 out[((a - addr) / 4) as usize] = words[((a - base) / 4) as usize];
                 n += 1;
             }
-        }
+        });
         n
     });
     for base in stale {
@@ -456,7 +723,12 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
         return None;
     }
     with_local_span(|v, (lo, hi)| {
-        if !reads.iter().any(|&(a, n)| a < hi && lo < a + n && v.iter().any(|e| e.0 < a + n && a < e.0 + e.1)) {
+        let over_any = |a: u64, n: u64| {
+            let mut any = false;
+            v.each_over(a, a + n, |_| any = true);
+            any
+        };
+        if !reads.iter().any(|&(a, n)| a < hi && lo < a + n && over_any(a, n)) {
             return None;
         }
         let mut out = Vec::with_capacity(reads.len());
@@ -468,7 +740,7 @@ pub fn uncovered(reads: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
         for &(a, n) in reads {
             let end = a + n;
             over.clear();
-            over.extend(v.iter().filter(|e| e.0 < end && a < e.0 + e.1).map(|e| (e.0.max(a), (e.0 + e.1).min(end))));
+            v.each_over(a, end, |e| over.push((e.0.max(a), (e.0 + e.1).min(end))));
             if over.is_empty() {
                 out.push((a, n));
                 continue;
@@ -570,6 +842,21 @@ pub fn written(a: u64, n: u64) {
             }
         }
     }
+    // (Census, `DS_HS_CENSUS`: entries this write covers only in part, and the words of
+    // theirs it leaves, which ending the whole entry drops: readers then wait for the copy.)
+    if super::hscensus::on() {
+        for e in g.iter().filter(|e| e.base < a + n && a < e.base + 4 * e.words.len() as u64) {
+            let (lo, hi) = (e.base, e.base + 4 * e.words.len() as u64);
+            let (cl, ch) = (lo.max(a), hi.min(a + n));
+            let left = (hi - lo - (ch - cl)) / 4;
+            if left > 0 {
+                PARTIAL_ENDS[0].fetch_add(1, Ordering::Relaxed);
+                PARTIAL_ENDS[1].fetch_add(left, Ordering::Relaxed);
+            } else {
+                PARTIAL_ENDS[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     g.retain(|e| !(e.base < a + n && a < e.base + 4 * e.words.len() as u64));
     let ended = before - g.len();
     if ended > 0 {
@@ -621,11 +908,82 @@ pub fn is_copy_kernel(p: &Prepared) -> bool {
     roles(p).is_some()
 }
 
+/// `DS_COPY_SKIP=1` (default with AMD on Linux, `set_skip_default`; 0 off): the graphics command processor leaves out a copy-kernel
+/// dispatch whose words guest memory already holds, nothing earlier in program order still to
+/// write its destination (`Exec::dispatch_inner`): no binding, dispatch, write notes or forwarded
+/// entry. (The cks-1 census on the Steam machine, P5883, 2026-12-09: ~230 copies a flip on the
+/// graphics command processor at 5.3 us each, ~1.2 ms of its serial time, forwarding 2.2 us and
+/// binding 1.8 us of each; their words matched what the GPU wrote in all 406,114 copies.)
+pub fn skip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_COPY_SKIP").ok().map_or(SKIP_DEFAULT.load(Ordering::Acquire), |v| v.trim() == "1");
+        if on {
+            crate::info!("gpu: copy-kernel dispatches whose words memory already holds are left out (`DS_COPY_SKIP`; 0 off)");
+        }
+        on
+    })
+}
+
+/// `skip_on`'s default (`set_skip_default`).
+static SKIP_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// AMD on Linux (`vk::init`): `skip_on` on unless `DS_COPY_SKIP` says otherwise.
+pub fn set_skip_default() {
+    SKIP_DEFAULT.store(true, Ordering::Release);
+}
+
+/// `skip_on`: [copies checked, left out, not computed (inputs still written or odd shapes),
+/// their destination still to be written (pending or in-flight work, a CP write, a home, a
+/// resident shadow or a live entry), their words not memory's].
+pub static SKIP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether a live entry (global, or this thread's held view's) overlaps [base, base + bytes).
+/// (Only the graphics command processor's thread adds them.)
+pub fn overlaps_entries(base: u64, bytes: u64) -> bool {
+    let end = base + bytes;
+    let ov = |e: &Entry| e.base < end && base < e.base + 4 * e.words.len() as u64;
+    if HELD.with(|h| h.borrow().as_ref().is_some_and(|x| x.entries.iter().any(ov))) {
+        return true;
+    }
+    if COUNT.load(Ordering::Acquire) == 0 || end <= SPAN[0].load(Ordering::Acquire) || base >= SPAN[1].load(Ordering::Acquire) {
+        return false;
+    }
+    ENTRIES.read().iter().any(ov)
+}
+
+/// Whether guest memory at `base` holds `words` now.
+pub fn holds(base: u64, words: &[u32]) -> bool {
+    if !super::cp::guest_readable(base, 4 * words.len() as u64) {
+        return false;
+    }
+    let mut buf = [0u32; 64];
+    for (k, part) in words.chunks(64).enumerate() {
+        let b = &mut buf[..part.len()];
+        unsafe { read_words(base + 256 * k as u64, b) };
+        if b != part {
+            return false;
+        }
+    }
+    true
+}
+
+thread_local! {
+    /// This thread's memo of `PROGRAMS` (a program's role never changes once recognized): the
+    /// global map's lock and SipHash only at a thread's first sight of a program. Each stage
+    /// prepared asked under that lock, every command processor at once (2026-11-29).
+    static ROLES_MEMO: std::cell::RefCell<super::fx::Map<u64, Option<Roles>>> = std::cell::RefCell::new(Default::default());
+}
+
 fn roles(p: &Prepared) -> Option<Roles> {
     let insts = &p.found.insts;
     let key = p.code_hash;
+    if let Some(r) = ROLES_MEMO.with(|m| m.borrow().get(&key).copied()) {
+        return r;
+    }
     let known = PROGRAMS.lock().get_or_insert_with(HashMap::new).get(&key).copied();
     if let Some(r) = known {
+        ROLES_MEMO.with(|m| m.borrow_mut().insert(key, r));
         return r;
     }
     let r = recognize(insts, &p.found.tr.plan);
@@ -634,6 +992,7 @@ fn roles(p: &Prepared) -> Option<Roles> {
         crate::info!("gpu: cs {:#x} (code hash {key:#018x}) is a guarded modulo copy: its results are forwarded to later reads (`tune forward_copies`)", p.addr);
     }
     PROGRAMS.lock().get_or_insert_with(HashMap::new).insert(key, r);
+    ROLES_MEMO.with(|m| m.borrow_mut().insert(key, r));
     r
 }
 
@@ -867,7 +1226,9 @@ pub fn add(base: u64, words: Vec<u32>, program: u64, hash: u64, from: Inputs, ho
     if trace_on(base, 4 * n) {
         trace_life(format_args!("entry {id} {base:#x}+{:#x} made by {queue}", 4 * n));
     }
-    g.push(Entry { id, base, words: words.into(), seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
+    let words: Arc<[u32]> = words.into();
+    let core = Arc::new((base, 4 * n, words.clone(), old.clone(), earlier.clone()));
+    g.push(Entry { id, base, words, seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed), core });
     COUNT.store(g.len(), Ordering::Release);
     note_span(&g);
     GEN.fetch_add(1, Ordering::AcqRel);
@@ -913,7 +1274,9 @@ fn add_held(id: u64, base: u64, words: Vec<u32>, program: u64, hash: u64, from: 
         if trace_on(base, 4 * n) {
             trace_life(format_args!("entry {id} {base:#x}+{:#x} made by {queue} (held)", 4 * n));
         }
-        x.entries.push(Entry { id, base, words: words.into(), seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed) });
+        let words: Arc<[u32]> = words.into();
+        let core = Arc::new((base, 4 * n, words.clone(), old.clone(), earlier.clone()));
+        x.entries.push(Entry { id, base, words, seq: 0, program, hash, from, old, earlier, how, queue: queue.into(), write_backs: super::homes::WRITE_BACKS.load(Ordering::Relaxed), flip: super::FRAMES.load(Ordering::Relaxed), core });
         x.version += 1;
     });
     STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -1230,6 +1593,10 @@ fn complete_checks(done: u64) {
     }
 }
 
+/// Census (`DS_HS_CENSUS`): [entries ended by a write covering part of them, the words they
+/// kept outside it, entries ended by a write covering all of them] (`written`).
+static PARTIAL_ENDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The status line ("" when nothing was forwarded).
 pub fn status_line() -> String {
     let s: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -1241,7 +1608,9 @@ pub fn status_line() -> String {
     owners.sort_by(|a, b| b.1.cmp(&a.1));
     let owners: Vec<String> = owners.iter().take(6).map(|&(i, n, w)| format!("{} {n} ({w} words)", names.get(&i).cloned().unwrap_or_else(|| format!("owner {i}")))).collect();
     let k: Vec<u64> = CHECK_STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
-    format!(
+    let partial = if super::hscensus::on() { format!("    forwarded entries ended by later writes (`DS_HS_CENSUS`): {} covered in part ({} words of theirs outside the write dropped), {} covered whole
+", PARTIAL_ENDS[0].load(Ordering::Relaxed), PARTIAL_ENDS[1].load(Ordering::Relaxed), PARTIAL_ENDS[2].load(Ordering::Relaxed)) } else { String::new() };
+    partial + &format!(
         "    forwarded copies: {} made ({} not: inputs still written or odd shapes), {} ended by later writes, {} by the title's rewrites, {} retired after their batch ({} into a video-memory home, not compared); {} words served, {} stage reads with no wait for the copy; after the copies ran {} words equal, {} as before the copy (it did not land; {} copies of a few such words or unchanged inputs kept forwarded, {} words), {} rewritten since; checked after their batches {} ({} words; {} words equal, {} as before, {} rewritten; {} checks ended by later writes); past parallel runs {} (published {}, dropped {}); destinations by engine allocator: {}\n",
         s[0], s[7], s[1], s[8], s[2], s[10], s[3], s[4], s[5], s[6],
         TOLERATED[0].load(Ordering::Relaxed),
@@ -1251,5 +1620,76 @@ pub fn status_line() -> String {
         HELD_STATS[1].load(Ordering::Relaxed),
         HELD_STATS[2].load(Ordering::Relaxed),
         owners.join(", ")
-    )
+    ) + &if super::tune::forward_compute() {
+        format!(
+            "    compute queues' waits for copies already landed (`tune forward_compute`): {} of {} checked left out\n",
+            LANDED[0].load(Ordering::Relaxed),
+            LANDED[1].load(Ordering::Relaxed)
+        )
+    } else {
+        String::new()
+    } + &if skip_on() {
+        format!(
+            "    copy kernels left out with their words already in memory (`DS_COPY_SKIP=1`): {} checked, {} left out, {} not computed (inputs still written or odd shapes), {} with their destination still to be written, {} with other words\n",
+            SKIP[0].load(Ordering::Relaxed),
+            SKIP[1].load(Ordering::Relaxed),
+            SKIP[2].load(Ordering::Relaxed),
+            SKIP[3].load(Ordering::Relaxed),
+            SKIP[4].load(Ordering::Relaxed)
+        )
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> Inputs {
+        Inputs { src: 0, stride: 0, src_words: Vec::new(), cb: 0, count: 0, modulus: 0 }
+    }
+
+    /// Readers on two threads take the words of the generation they read in, from one shared
+    /// copy, and a change made between their reads shows on both (`with_local_span`).
+    #[test]
+    fn threads_read_each_generation() {
+        // (The copy shared by the threads, as on AMD Linux; read once, so before any reader.)
+        SHARED_DEFAULT.store(true, Ordering::Relaxed);
+        if !super::super::tune::forward_earlier() {
+            return;
+        }
+        // (Below guest memory: no old words are read, so a reader's word is known as one an
+        // earlier copy into the destination left.)
+        let (a, b) = (0x4000_0000u64, 0x4000_1000u64);
+        enable_here();
+        add(a, vec![9; 4], 0, 0, inputs(), "test", "q");
+        add(a, vec![1, 2, 3, 4], 0, 0, inputs(), "test", "q");
+        let mut out = [9u32; 4];
+        overlay(a, &mut out);
+        assert_eq!(out, [1, 2, 3, 4]);
+        let other = |base: u64, fill: u32| {
+            std::thread::spawn(move || {
+                enable_here();
+                let mut out = [fill; 6];
+                overlay(base, &mut out);
+                out
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(other(a, 9), [1, 2, 3, 4, 9, 9]);
+        add(b, vec![7; 2], 0, 0, inputs(), "test", "q");
+        add(b, vec![5, 6], 0, 0, inputs(), "test", "q");
+        assert_eq!(other(b, 7), [5, 6, 7, 7, 7, 7]);
+        let mut out = [7u32; 2];
+        overlay(b, &mut out);
+        assert_eq!(out, [5, 6]);
+        // A write over the first destination ends its entry for both.
+        written(a, 16);
+        let mut out = [9u32; 4];
+        overlay(a, &mut out);
+        assert_eq!(out, [9; 4]);
+        assert_eq!(other(a, 9), [9; 6]);
+    }
 }

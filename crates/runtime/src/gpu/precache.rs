@@ -143,6 +143,9 @@ struct Cache {
     /// Takes of write marks in flight (`take_unlocked`): their pages [lo, hi)
     /// and number, the last number given.
     takes: Vec<(u64, u64, u64)>,
+    /// While the timeline records: each take in flight's number, thread and start (what a
+    /// `wait_takes` waited for, on its span).
+    take_who: Vec<(u64, &'static str, std::time::Instant)>,
     take_seq: u64,
     /// Why the entries being removed now go (`GONE_*`; diagnostics), and
     /// per key the reason its entry last went and the frame (DS_PROFILE_GPU:
@@ -405,20 +408,12 @@ impl Cache {
     /// marks resets them), and so are write-watched homes on them unless the
     /// take is a home's own check (`homes`).
     fn apply_marks(&mut self, base: u64, size: u64, r: Option<()>, new: &[u64], except: Option<u32>, homes: bool) {
-        // Front end 2's pages the take found written leave the mirror.
-        super::fe2::marks_taken(r, base, size, new);
-        match r {
-            Some(()) if !new.is_empty() => super::track::cpu_pages(new, except),
-            Some(()) => {}
-            None => super::track::cpu_range(base, size, except),
-        }
-        if homes {
-            match r {
-                Some(()) if !new.is_empty() => super::homes::marks_taken(Some(new), base, size),
-                Some(()) => {}
-                None => super::homes::marks_taken(None, base, size),
-            }
-        }
+        apply_marks_out(base, size, r, new, except, homes);
+        self.date_watched(base, size, r, new);
+    }
+
+    /// `apply_marks`' part in the cache: the watched windows the pages fall in are dated.
+    fn date_watched(&mut self, base: u64, size: u64, r: Option<()>, new: &[u64]) {
         if self.watched.is_empty() {
             return;
         }
@@ -452,6 +447,9 @@ impl Cache {
     fn begin_take(&mut self, base: u64, size: u64) -> u64 {
         self.take_seq += 1;
         self.takes.push((base & !4095, base.saturating_add(size).next_multiple_of(4096), self.take_seq));
+        if super::timeline::on() {
+            self.take_who.push((self.take_seq, thread_tag(), std::time::Instant::now()));
+        }
         self.take_seq
     }
 
@@ -573,12 +571,41 @@ fn lock() -> Guard {
     super::lockstat::COPY_CACHE.lock(&CACHE)
 }
 
+/// `apply_marks`' part outside the cache: front end 2's pages the take found written leave
+/// the mirror, texture regions on them other than `except` are told, and write-watched homes
+/// (`homes`). Each keeps its own locks or atomics.
+fn apply_marks_out(base: u64, size: u64, r: Option<()>, new: &[u64], except: Option<u32>, homes: bool) {
+    let t = super::timeline::on().then(std::time::Instant::now);
+    super::fe2::marks_taken(r, base, size, new);
+    match r {
+        Some(()) if !new.is_empty() => super::track::cpu_pages(new, except),
+        Some(()) => {}
+        None => super::track::cpu_range(base, size, except),
+    }
+    if homes {
+        match r {
+            Some(()) if !new.is_empty() => super::homes::marks_taken(Some(new), base, size),
+            Some(()) => {}
+            None => super::homes::marks_taken(None, base, size),
+        }
+    }
+    if let Some(t) = t {
+        let us = t.elapsed().as_micros() as u64;
+        if us >= 50 {
+            super::timeline::span_ago(us, || format!("take apply of {base:#x}..{:#x} ({} pages written{})", base + size, new.len(), if r.is_none() { ", query failed" } else { "" }));
+        }
+    }
+}
+
 /// Takes [base, base+size)'s write marks into `out` without holding the
 /// cache's lock during the query: registered as in flight first, applied
 /// after (`Cache::apply_marks`, texture regions other than `except` told).
 /// Returns the lock, held, the query's result and the last take number
 /// given when it was applied (`wait_takes`).
 fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: usize) -> (Guard, Option<()>, u64) {
+    // (Published before the take clears any flag, gone once its marks are applied: a quiet
+    // take over its pages falls back meanwhile, `take_quiet`.)
+    let mark = quiet_publish(base, size);
     if !super::tune::marks_unlocked() {
         // Under the lock: no take is ever in flight.
         let mut g = lock();
@@ -587,18 +614,177 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, 
         let r = crate::mem::take_written(base, size, out, who);
         c.apply_marks(base, size, r, &out[first..], except, who != 2);
         let upto = c.take_seq;
+        quiet_unpublish(mark);
         return (g, r, upto);
     }
     let token = lock().get_or_insert_with(Cache::default).begin_take(base, size);
     let first = out.len();
+    let tq = super::timeline::on().then(std::time::Instant::now);
     let r = crate::mem::take_written(base, size, out, who);
+    if let Some(tq) = tq {
+        let us = tq.elapsed().as_micros() as u64;
+        if us >= 100 {
+            super::timeline::span_ago(us, || format!("take query of {base:#x}..{:#x} ({} pages, {} written)", base + size, size.div_ceil(4096), out.len() - first));
+        }
+    }
     let mut g = lock();
     let c = g.get_or_insert_with(Cache::default);
     c.takes.retain(|t| t.2 != token);
+    if !c.take_who.is_empty() {
+        c.take_who.retain(|t| t.0 != token);
+    }
     TAKES_ENDED.fetch_add(1, Ordering::AcqRel);
     c.apply_marks(base, size, r, &out[first..], except, who != 2);
     let upto = c.take_seq;
+    quiet_unpublish(mark);
     (g, r, upto)
+}
+
+/// `DS_QUIET_TAKES=1` (default with AMD on Linux, `set_quiet_default`; 0 off): front end 2's
+/// takes of ranges none of whose pages is flagged since its last take answer "nothing written"
+/// at once, without the copy cache's lock (`take_quiet`); every take publishes its range while
+/// in flight (`QUIET`) so one over its pages falls back. Off: every take as before. With write
+/// arming off on Linux each epoch takes its ranges again; in the backdrop stretch most of those
+/// takes find nothing, each 2-3 acquisitions of the lock whose waits were 0.9-1.5 ms a frame
+/// (P569/P570). P571, ten interleaved pairs on the Steam machine (2026-12-07): ~98% of takes
+/// quiet, the lock's long waits 1.93 -> 0.04 ms a frame, the CP's slow small checks halved;
+/// 59.20 fps / 1% low 47.4 / 1.1 frames over 33 ms against 59.11 / 47.0 / 1.4 (nine default
+/// walks without a whole-walk GPU-slow one).
+fn quiet_takes() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let env = std::env::var("DS_QUIET_TAKES").ok();
+        let on = cfg!(target_os = "linux") && env.as_deref().map_or(QUIET_DEFAULT.load(Ordering::Relaxed), |v| v == "1");
+        crate::info!("copy cache: quiet takes {} (DS_QUIET_TAKES{})", if on { "on" } else { "off" }, if env.is_none() && on { "; default with AMD on Linux" } else { "" });
+        on
+    })
+}
+
+/// `quiet_takes`' default (AMD on Linux: `vk::init`, before any take).
+static QUIET_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn set_quiet_default() {
+    QUIET_DEFAULT.store(true, Ordering::Relaxed);
+}
+
+/// In-flight takes' ranges, a slot per thread (`quiet_pack`; 0: none), while `quiet_takes`;
+/// threads past them (or a take inside a take) count in `QUIET_SHARED` instead.
+const QUIET_SLOTS: usize = 128;
+static QUIET: [AtomicU64; QUIET_SLOTS] = [const { AtomicU64::new(0) }; QUIET_SLOTS];
+static QUIET_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUIET_SHARED: AtomicU64 = AtomicU64::new(0);
+
+/// [base, base+size) as first page << 32 | end page (31 bits each, never 0; past them: clamped,
+/// overlapping more).
+fn quiet_pack(base: u64, size: u64) -> u64 {
+    const M: u64 = 0x7fff_ffff;
+    let a = (base >> 12).min(M - 1);
+    let e = base.saturating_add(size).div_ceil(4096).clamp(a + 1, M);
+    a << 32 | e
+}
+
+/// Where a take in flight published its range (`quiet_publish`).
+enum QuietMark {
+    Off,
+    Slot(&'static AtomicU64),
+    Shared,
+}
+
+fn quiet_publish(base: u64, size: u64) -> QuietMark {
+    if !quiet_takes() {
+        return QuietMark::Off;
+    }
+    thread_local! { static I: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
+    let i = I.with(|c| {
+        if c.get() == usize::MAX {
+            c.set(QUIET_NEXT.fetch_add(1, Ordering::SeqCst));
+        }
+        c.get()
+    });
+    match QUIET.get(i) {
+        Some(q) if q.load(Ordering::Relaxed) == 0 => {
+            q.store(quiet_pack(base, size), Ordering::SeqCst);
+            QuietMark::Slot(q)
+        }
+        _ => {
+            QUIET_SHARED.fetch_add(1, Ordering::SeqCst);
+            QuietMark::Shared
+        }
+    }
+}
+
+fn quiet_unpublish(m: QuietMark) {
+    match m {
+        QuietMark::Off => {}
+        QuietMark::Slot(q) => q.store(0, Ordering::Release),
+        QuietMark::Shared => {
+            QUIET_SHARED.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Whether a take of [base, base+size) can answer "nothing written" without taking: no mapping
+/// change began meanwhile, no page of it is flagged (`resident::quiet_range`), and then no take
+/// is in flight over it (one that cleared a flag published its range before; read after the
+/// flags, it is seen until its marks are applied, as `wait_takes` waits for it).
+#[cfg(target_os = "linux")]
+fn take_quiet(base: u64, size: u64) -> bool {
+    let st = &super::resident::QUIET_STATS;
+    let Some(seq) = super::resident::quiet_begin() else {
+        st[3].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    if !super::resident::quiet_range(base, base.saturating_add(size)) {
+        st[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let mine = quiet_pack(base, size);
+    let (a, e) = (mine >> 32, mine & 0x7fff_ffff);
+    let n = QUIET_NEXT.load(Ordering::Acquire).min(QUIET_SLOTS);
+    let busy = QUIET_SHARED.load(Ordering::Acquire) != 0
+        || QUIET[..n].iter().any(|q| {
+            let w = q.load(Ordering::Acquire);
+            w != 0 && (w >> 32) < e && a < (w & 0x7fff_ffff)
+        });
+    if busy {
+        st[2].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if !super::resident::quiet_end(seq) {
+        st[3].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if super::fe2::lean_on(super::fe2::LEAN_QUIET) {
+        // (Per thread, added every 64: the shared count's line was ~3% of the graphics CP's
+        // check time, `DS_FE2_LEAN` 8.)
+        thread_local! {
+            static N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        N.with(|n| {
+            let v = n.get() + 1;
+            if v >= 64 {
+                st[0].fetch_add(v, Ordering::Relaxed);
+                n.set(0);
+            } else {
+                n.set(v);
+            }
+        });
+    } else {
+        st[0].fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_quiet(_base: u64, _size: u64) -> bool {
+    false
+}
+
+/// The calling thread's name, kept for the thread's life (`Cache::take_who`).
+fn thread_tag() -> &'static str {
+    thread_local! { static TAG: &'static str = Box::leak(crate::log::thread_name().into_boxed_str()); }
+    TAG.with(|t| *t)
 }
 
 /// Waits, with the lock released, until no take numbered up to `upto` is
@@ -606,6 +792,17 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, 
 /// pages written before; its pages are applied once it ends.
 fn wait_takes(mut g: Guard, base: u64, size: u64, upto: u64) -> Guard {
     let mut n = 0u32;
+    // (While the timeline records: the takes it waits for, named on its span.)
+    let waited_for = super::timeline::on().then(|| {
+        let (lo, hi) = (base & !4095, base.saturating_add(size).next_multiple_of(4096));
+        g.as_ref().map(|c| {
+            c.takes.iter().filter(|&&(a, b, t)| t <= upto && a < hi && lo < b).take(3).map(|&(a, b, t)| {
+                let who = c.take_who.iter().find(|w| w.0 == t);
+                format!("{} over {a:#x}..{b:#x} ({} pages, in flight {} us)", who.map_or("?", |w| w.1), (b - a) / 4096, who.map_or(0, |w| w.2.elapsed().as_micros()))
+            }).collect::<Vec<_>>().join("; ")
+        }).unwrap_or_default()
+    });
+    let tw = waited_for.as_ref().map(|_| std::time::Instant::now());
     while g.as_ref().is_some_and(|c| c.takes_over(base, size, upto)) {
         // The lock again only once a take ended (until 2026-10-28 every spin
         // took it: front end 2's threads taking one pool at once made ~1.2
@@ -627,6 +824,12 @@ fn wait_takes(mut g: Guard, base: u64, size: u64, upto: u64) -> Guard {
     }
     if n > 0 {
         STATS[13].fetch_add(1, Ordering::Relaxed);
+        if let (Some(tw), Some(w)) = (tw, waited_for) {
+            let us = tw.elapsed().as_micros() as u64;
+            if us >= 50 {
+                super::timeline::span_ago(us, || format!("wait: takes in flight over {base:#x}..{:#x}: {w}", base + size));
+            }
+        }
     }
     g
 }
@@ -813,6 +1016,12 @@ pub fn submitted(made: &[(u64, u64, u64, bool)], seq: u64) {
 /// texture regions on them other than `except` (the caller's) are told.
 /// `who`: the caller (`mem::WW_WHO_NAMES`; statistics).
 pub fn take_written_for(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: usize) -> Option<()> {
+    use crate::gpu::cpu_profile::{Part, scope};
+    let _cpu = scope(if who == crate::mem::WW_WHO_FE2 { Part::Fe2Take } else { Part::OtherTake });
+    // (Front end 2's alone: nothing of theirs waits for the cache's entries to drop.)
+    if who == crate::mem::WW_WHO_FE2 && quiet_takes() && take_quiet(base, size) {
+        return Some(());
+    }
     let first = out.len();
     let (mut g, r, upto) = take_unlocked(base, size, out, except, who);
     g.get_or_insert_with(Cache::default).dropped_by_take(base, size, r, &out[first..]);

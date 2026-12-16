@@ -1,10 +1,18 @@
 //! Opt-in recording experiments. Neither changes guest memory reads or queue ordering.
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+/// `DS_RECORD_TSC`: 1 every `Timer` on the TSC, 0 none (`Timer::fast` too), unset `Timer::fast`'s.
+fn tsc_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_RECORD_TSC").ok().as_deref() {
+        Some("1") => 1,
+        Some("0") => 0,
+        _ => 2,
+    })
+}
+
 pub fn tsc() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_RECORD_TSC").ok().as_deref() == Some("1"))
+    tsc_mode() == 1
 }
 
 pub fn static_bind() -> bool {
@@ -22,14 +30,26 @@ pub fn static_bind() -> bool {
 #[derive(Clone, Copy)]
 pub enum Timer {
     Host(Instant),
-    #[cfg(target_os = "linux")]
     Tsc { start: u64, ns_per_tick: f64 },
 }
 impl Timer {
     #[inline]
     pub fn start() -> Self {
-        #[cfg(target_os = "linux")]
-        if tsc() && !super::timeline::on() && !super::exec::profiling_on() {
+        Self::start_with(false)
+    }
+    /// `start` without its `DS_RECORD_TSC` opt-in: the TSC wherever it is invariant and calibrated
+    /// (x86-64 Linux; a read ~8 ns against ~20 ns for the vDSO clock), for elapsed statistics of
+    /// hot paths: front end 2's checks, takes and uploads read the clock ~10,000 times a flip
+    /// walking at the benchmark spot, ~2% of the graphics CP's samples (2026-12-03).
+    #[inline]
+    pub fn fast() -> Self {
+        Self::start_with(true)
+    }
+    #[inline]
+    fn start_with(always: bool) -> Self {
+        // (Windows too since 2026-12-08: QueryPerformanceCounter reads were ~1.2% of the
+        // graphics CP's samples on Windows.)
+        if (tsc() || (always && tsc_mode() == 2)) && !super::timeline::on() && !super::exec::profiling_on() {
             static INVARIANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             // __cpuid required unsafe on older supported toolchains.
             #[allow(unused_unsafe)]
@@ -49,12 +69,10 @@ impl Timer {
     pub fn elapsed(&self) -> Duration {
         match *self {
             Self::Host(t) => t.elapsed(),
-            #[cfg(target_os = "linux")]
             Self::Tsc { start, ns_per_tick } => ticks_elapsed(start, unsafe { core::arch::x86_64::_rdtsc() }, ns_per_tick),
         }
     }
 }
-#[cfg(any(target_os = "linux", test))]
 fn ticks_elapsed(start: u64, end: u64, ns_per_tick: f64) -> Duration {
     Duration::from_nanos((end.saturating_sub(start) as f64 * ns_per_tick) as u64)
 }

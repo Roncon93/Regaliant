@@ -537,8 +537,13 @@ fn code_of(h: u64) -> Option<std::sync::Arc<Vec<u32>>> {
     CODES.lock().as_ref().and_then(|m| m.get(&h).cloned())
 }
 
-/// Most pipelines queued at the start of a session (`early`).
+/// Most pipelines queued at the start of a session (`early`; `DS_EARLY_MAX` replaces it).
 const EARLY_MAX: usize = 2500;
+
+fn early_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_EARLY_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(EARLY_MAX))
+}
 
 /// Queues the learned pipelines whose programs' code is kept, by rank, up
 /// to EARLY_MAX (once, when the workers start).
@@ -564,7 +569,7 @@ fn early() {
     // their objects are created, so a session holds at most EARLY_MAX
     // pipelines it may not need.
     jobs.sort_unstable();
-    jobs.truncate(EARLY_MAX);
+    jobs.truncate(early_max());
     {
         let mut q = QUEUED_HASHES.lock();
         let q = q.get_or_insert_with(Default::default);
@@ -747,17 +752,27 @@ pub(crate) fn boostable_thread() -> Option<isize> {
 }
 
 /// A command processor waits for a pipeline a precompile thread is making:
-/// that thread runs above normal until its job ends (`worker`).
+/// that thread runs above normal until its job ends (`worker`), and on the
+/// performant cores too when the precompile threads are kept to the efficient
+/// ones (`prio::background_cpus`).
 pub(crate) fn boost(h: isize) {
-    use crate::platform::os::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    use crate::platform::os::Win32::System::Threading::{SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
     unsafe { SetThreadPriority(h as _, THREAD_PRIORITY_ABOVE_NORMAL) };
+    if super::prio::background_cpus() != 0 {
+        let wide = super::prio::background_boosted_cpus();
+        if wide != 0 {
+            unsafe { SetThreadAffinityMask(h as _, wide as usize) };
+        }
+    }
     BOOSTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The lowest priority again (after each job).
+/// The lowest priority again (after each job), and the precompile threads'
+/// CPUs (`prio::background_cpus`) in case a wait widened them (`boost`).
 fn lower() {
     use crate::platform::os::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+    super::prio::apply_background();
 }
 
 fn ensure_workers() {

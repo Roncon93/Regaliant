@@ -1,0 +1,7 @@
+[env]
+# mimalloc, the Linux host heap (`linux_main::host_heap`), would place its arenas at hint
+# addresses between 2 and 6 TiB: inside the guest range (`mem::GUEST_BASE`..`GUEST_END`), which
+# Linux reserves only once `run` has started, with mappings that refuse to replace what is
+# there. Without the hints the kernel places them above the range, as it does glibc's heap.
+# (Only the Linux x86-64 target's C builds read this: `cc` takes CFLAGS_<target>.)
+CFLAGS_x86_64_unknown_linux_gnu = "-DMI_NO_ALIGNED_HINT"

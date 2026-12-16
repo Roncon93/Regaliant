@@ -1185,7 +1185,8 @@ fn crash_line() -> Option<String> {
     }
     let what = CRUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|(w, _)| w.clone())))?;
     let (kind, key) = crumb_key(&what)?;
-    let (_, id) = IDENTITY.get()?;
+    // (The identity `crashed_set` reads lines by: on Linux the cache id with the translator's.)
+    let id = crash_identity()?;
     Some(format!("{kind}{key:016x} {id} {}", what.replace(['\n', '\r'], " ")))
 }
 
@@ -1341,7 +1342,10 @@ pub fn create_with_mode(kind: char, key: u64, fp: u64, mode: CreateMode, create:
         if mode == CreateMode::Probe || via.fail_on_compile {
             return create(via);
         }
-        let source = via.binaries.is_none();
+        // (A `fail_on_compile` call only asks the driver's own cache: no compile, so no journal
+        // entry. Journalled, its "compile required" answer was marked a failed compile and the
+        // pipeline quarantined for good: the game froze on its first P89 run, 2026-12-02.)
+        let source = via.binaries.is_none() && !via.fail_on_compile;
         let t = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let pending = if source && !READ_ONLY.load(Ordering::Relaxed) {

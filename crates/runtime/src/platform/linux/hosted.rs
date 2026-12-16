@@ -136,6 +136,7 @@ fn is_armed(a: u64) -> bool {
 }
 
 fn mprotect(a: u64, n: u64, prot: i32) -> bool {
+    crate::platform::vma_rejoin::touched(a, n);
     unsafe { libc::syscall(libc::SYS_mprotect, a, n, prot) == 0 }
 }
 

@@ -214,6 +214,10 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             line.write(fd);
         }
         report::fatal(rip, g[libc::REG_RSI as usize] as u64, &words[..n.max(0) as usize / 8], fd);
+        // (A pipeline compile this thread was in: on the crash list, so later sessions leave it
+        // out instead of crashing on it again, as Windows' fault report does. After the report:
+        // it allocates and writes a file.)
+        crate::gpu::pcache::note_crash();
         libc::_exit(128 + signal);
     }
 }
@@ -490,6 +494,17 @@ struct Request {
     rip: u64,
     pointers: [u64; 4], // rbx (stream object), rsi, rdi, rsp
     done: AtomicI32,
+    /// The faulting thread and when it posted this (CLOCK_MONOTONIC ns): the
+    /// timeline shows its wait on its own track (`answer`).
+    tid: i32,
+    posted_ns: u64,
+}
+
+/// CLOCK_MONOTONIC in ns (the vDSO's clock_gettime: async-signal-safe).
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 // Only raw syscalls, fixed stack storage and lock-free atomics run in signal context.
@@ -497,9 +512,8 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
     let registers = &context.uc_mcontext.gregs;
     let rip = registers[libc::REG_RIP as usize] as u64;
     let fd = REQUEST_FD.load(Ordering::Acquire);
-    if fd < 0
-        || unsafe { libc::syscall(libc::SYS_gettid) } as i32 == SERVICE_TID.load(Ordering::Relaxed)
-    {
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+    if fd < 0 || tid == SERVICE_TID.load(Ordering::Relaxed) {
         return false;
     }
     let request = Request {
@@ -509,6 +523,8 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
         pointers: [libc::REG_RBX, libc::REG_RSI, libc::REG_RDI, libc::REG_RSP]
             .map(|r| registers[r as usize] as u64),
         done: AtomicI32::new(0),
+        tid,
+        posted_ns: mono_ns(),
     };
     let pointer = &request as *const Request as usize;
     if unsafe {
@@ -568,6 +584,10 @@ unsafe fn recover(address: u64, write: bool, context: &libc::ucontext_t) -> bool
 }
 fn answer(pointer: usize) {
     let r = unsafe { &*(pointer as *const Request) };
+    // (While the timeline records: the faulting thread's wait, on its own track, from its
+    // post to the answer, with what faulted. A write fault the handler could not take
+    // itself waits here: during every mapping change, for the change to end.)
+    let _note = crate::gpu::timeline::on().then(|| FaultNote { address: r.address, write: r.write, rip: r.rip, tid: r.tid, posted_ns: r.posted_ns, began_ns: mono_ns() });
     crate::gpu::resident::FAULT_RIP.with(|v| v.set(r.rip));
     let generation = crate::sections::split_generation();
     let split = crate::sections::wait_split(r.address);
@@ -624,6 +644,34 @@ fn answer(pointer: usize) {
         );
     }
 }
+struct FaultNote {
+    address: u64,
+    write: bool,
+    rip: u64,
+    tid: i32,
+    posted_ns: u64,
+    began_ns: u64,
+}
+
+impl Drop for FaultNote {
+    fn drop(&mut self) {
+        let now = mono_ns();
+        let comm = std::fs::read_to_string(format!("/proc/self/task/{}/comm", self.tid)).map(|c| c.trim().to_string()).unwrap_or_else(|_| format!("tid {}", self.tid));
+        let (queued, answering) = (self.began_ns.saturating_sub(self.posted_ns) / 1000, now.saturating_sub(self.began_ns) / 1000);
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        let at = if unsafe { libc::dladdr(self.rip as _, &mut info) } != 0 && !info.dli_fname.is_null() {
+            let file = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+            format!("{}+{:#x}", file.rsplit('/').next().unwrap_or(""), self.rip.saturating_sub(info.dli_fbase as u64))
+        } else {
+            crate::loader::describe_addr(self.rip)
+        };
+        let (address, write) = (self.address, self.write);
+        crate::gpu::timeline::span_back(&comm, std::time::Duration::from_nanos(now.saturating_sub(self.posted_ns)), || {
+            format!("fault through the fault service: {} at {address:#x}, rip {at} ({queued} us queued, {answering} us answering)", if write { "write" } else { "read" })
+        });
+    }
+}
+
 fn start_service() -> std::io::Result<()> {
     let mut pipe = [-1; 2];
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {

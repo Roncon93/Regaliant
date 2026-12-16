@@ -31,24 +31,31 @@ impl PresentScope { fn new(generated: bool) -> Self { Self(PRESENT_KIND.with(|s|
 impl Drop for PresentScope { fn drop(&mut self) { PRESENT_KIND.with(|s| s.set(self.0)); } }
 #[path = "framegen_present.rs"]
 mod adaptive;
+/// Frames made and shown beside the game (`adaptive`), not inside its flip: the default.
+/// `DS_FG_PACING=legacy`: the flip waits for the generated frame, shows it, waits half of the last
+/// frame's time and shows the real one. That time holds the wait itself, so a frame rate once
+/// lowered stays low: 14-24 fps at 1080p Low on the AMD test PC's 120 Hz screen, where the game
+/// alone holds 60 and the display thread 58 (2026-12-16).
 pub fn adaptive_mode() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FG_PACING").ok().as_deref() == Some("adaptive")) && !real_only() && !adaptive::stopped()
+    *ON.get_or_init(|| std::env::var("DS_FG_PACING").ok().as_deref() != Some("legacy")) && !real_only() && !adaptive::stopped()
         && CHOICE.load(Relaxed) == 1 && !FAILED.load(Relaxed)
 }
 pub fn adaptive_counters() -> [u64; 7] { adaptive::counters() }
 pub fn stop_presenter() { adaptive::stop(); }
 pub fn bypass_present_hook() -> bool { PRESENT_KIND.with(|s| s.get().is_some()) }
+pub fn copying(flip: u64) -> bool { adaptive::copying(flip) }
 pub fn adaptive_present(src: &vk::present::Source) -> Option<bool> {
     if !adaptive_mode() { return None; }
-    if present_pair(src) { return Some(true); }
-    if !adaptive_mode() { return None; }
-    if let vk::present::Source::Image { image, width, height, layout: v::ImageLayout::GENERAL, hdr: false, .. } = src {
-        if let Err(e) = adaptive::enqueue(*image, (*width,*height), None, Instant::now(), false) {
+    if let vk::present::Source::Image { image, format, width, height, layout: v::ImageLayout::GENERAL, hdr: false, .. } = *src {
+        if let Err(e) = adaptive::frame(image, format, (width, height)) {
             adaptive::disable(); fail(e); return None;
         }
         Some(true)
-    } else { adaptive::pause(); None }
+    } else {
+        if enabled() { EPOCH.fetch_add(1, Relaxed); }
+        adaptive::pause(); None
+    }
 }
 static DUMP_REQUEST: AtomicBool = AtomicBool::new(false);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
@@ -130,17 +137,23 @@ pub fn set_choice(value: u32) {
     let mut value = std::env::var("DS_FRAME_GENERATION")
         .ok()
         .map_or(value, |v| u32::from(v == "fsr3" || v == "1"));
-    if value != 0 && crate::gpu::par::whole_run() {
-        crate::warn!("FSR3 disabled: experimental whole-run recording failed visual correctness; unset DS_PAR_WHOLE_RUN");
+    if value != 0 && crate::gpu::par::whole_run_forced() {
+        crate::warn!("FSR3 disabled: DS_PAR_WHOLE_RUN=1 forces whole-run recording, which frame generation was never checked with; unset it");
         value = 0;
     }
+    // (Whole-run recording's AMD default gives way while frame generation is chosen.)
+    crate::gpu::par::yield_whole_run(value != 0);
     note("setting", format_args!("requested {value}, env {:?}, failed {}, presenter {}", std::env::var("DS_FRAME_GENERATION").ok(), FAILED.load(Relaxed), vk::present::active()));
     if CHOICE.swap(value.min(1), Relaxed) != value.min(1) {
         if value == 0 { adaptive::pause(); }
         EPOCH.fetch_add(1, Relaxed);
         if let Some(s) = INPUTS.lock().as_mut() { s.current = None; s.ready.clear(); }
-        crate::info!("Linux frame generation: {} (experimental, native resolution; whole-run recording must be off)",if value==0 {"off"} else {"FSR3"});
+        crate::info!("Linux frame generation: {} (experimental, native resolution; whole-run recording off while it is on)",if value==0 {"off"} else {"FSR3"});
     }
+}
+/// Whether frame generation is the chosen setting (whatever its gate now: `enabled`).
+pub fn chosen() -> bool {
+    CHOICE.load(Relaxed) == 1
 }
 pub fn enabled() -> bool {
     static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -224,6 +237,7 @@ type Create = unsafe extern "C" fn(
     u32,
     u32,
     u32,
+    u32,
     *mut usize,
 ) -> i32;
 type Dispatch = unsafe extern "C" fn(usize, v::CommandBuffer, *const Params) -> i32;
@@ -232,6 +246,8 @@ struct Api {
     create: Create,
     dispatch: Dispatch,
     destroy: Destroy,
+    /// The dispatches' timestamps after the preparation and after the optical flow.
+    stamps: unsafe extern "C" fn(usize, v::QueryPool, u32),
 }
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 fn api() -> Result<&'static Api, String> {
@@ -262,14 +278,15 @@ fn api() -> Result<&'static Api, String> {
             }
         };
         let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(sym(c"regaliant_fsrfg_abi")?);
-        if abi() != 2 {
-            return Err("FSR3 bridge ABI mismatch".into());
+        if abi() != 3 {
+            return Err(format!("{}: built for another version (ABI {}, 3 wanted); run scripts/linux-build-framegen.py", path().display(), abi()));
         }
         crate::info!("FSR3 native bridge loaded: {}", path().display());
         Ok(Api {
             create: std::mem::transmute(sym(c"regaliant_fsrfg_create")?),
             dispatch: std::mem::transmute(sym(c"regaliant_fsrfg_dispatch")?),
             destroy: std::mem::transmute(sym(c"regaliant_fsrfg_destroy")?),
+            stamps: std::mem::transmute(sym(c"regaliant_fsrfg_stamps")?),
         })
     })
     .as_ref()
@@ -306,10 +323,15 @@ impl Image {
                         | v::ImageUsageFlags::SAMPLED
                         | v::ImageUsageFlags::STORAGE,
                 );
-            // TAA may execute on the async-compute family; the presenter uses graphics.
-            let info = if c.families.len() > 1 {
+            // TAA may execute on the async-compute family; the generated frames are made and
+            // presented on a compute family's queues where it has them (`Ctx::fg_cq`).
+            let mut families = c.families.clone();
+            if let Some((f, _)) = &c.present_cq {
+                if !families.contains(f) { families.push(*f); }
+            }
+            let info = if families.len() > 1 {
                 info.sharing_mode(v::SharingMode::CONCURRENT)
-                    .queue_family_indices(&c.families)
+                    .queue_family_indices(&families)
             } else {
                 info
             };
@@ -353,6 +375,17 @@ impl Image {
     }
 }
 const COLOR: v::Format = v::Format::R16G16B16A16_SFLOAT;
+/// The format the title's pictures and those between them are kept in: 10 bits a channel hold its
+/// 8 and 10 bit ones exactly in half the memory (the interpolation reads 16 of their pixels for
+/// each of its own), and the 2 bits of alpha the SDK's mark of a pixel to fill in, 0 or 1 (FSR
+/// 3.1's `fInPaintingWeight`). 16 bit floats for the rest.
+fn picture_format(source: v::Format) -> v::Format {
+    match source {
+        v::Format::A2B10G10R10_UNORM_PACK32 | v::Format::A2R10G10B10_UNORM_PACK32 | v::Format::R8G8B8A8_UNORM
+        | v::Format::B8G8R8A8_UNORM | v::Format::A8B8G8R8_UNORM_PACK32 => v::Format::A2B10G10R10_UNORM_PACK32,
+        _ => COLOR,
+    }
+}
 fn range(aspect: v::ImageAspectFlags) -> v::ImageSubresourceRange {
     v::ImageSubresourceRange {
         aspect_mask: aspect,
@@ -547,8 +580,10 @@ fn save_readbacks(rows: Vec<Readback>, n: u64, params: &Params, current_id: u64,
             let raw = std::slice::from_raw_parts(r.ptr, r.bytes);
             let format = v::Format::from_raw(r.desc.format as i32);
             if let Some(p) = &dir {
-                if let Err(e) = std::fs::write(p.join(format!("{}.raw", r.name)), raw) {
-                    crate::warn!("FG input dump: {e}");
+                if dump_every() == 1 {
+                    if let Err(e) = std::fs::write(p.join(format!("{}.raw", r.name)), raw) {
+                        crate::warn!("FG input dump: {e}");
+                    }
                 }
                 if let Some(rgba) = crate::gpu::images::to_rgba8(format, raw) {
                     let _ = std::fs::write(
@@ -852,8 +887,9 @@ pub fn capture_hudless(cmd: v::CommandBuffer, target: crate::gpu::images::Target
         return;
     }
     let completed = crate::gpu::exec::completed_seq();
+    let picture = picture_format(target.format);
     s.huds.retain(|h| {
-        if (h.desc.width, h.desc.height) != (target.width, target.height)
+        if (h.desc.width, h.desc.height, h.desc.format) != (target.width, target.height, picture.as_raw() as u32)
             && can_retire(Arc::strong_count(h), h.last_use.load(Relaxed), completed) {
             unsafe { h.destroy(); }
             RETIRED.fetch_add(1, Relaxed);
@@ -865,7 +901,7 @@ pub fn capture_hudless(cmd: v::CommandBuffer, target: crate::gpu::images::Target
         .iter()
         .find(|p| {
             Arc::strong_count(p) == 1
-                && (p.desc.width, p.desc.height) == (target.width, target.height)
+                && (p.desc.width, p.desc.height, p.desc.format) == (target.width, target.height, picture.as_raw() as u32)
         })
         .cloned();
     let hud = match hud {
@@ -877,7 +913,7 @@ pub fn capture_hudless(cmd: v::CommandBuffer, target: crate::gpu::images::Target
                 note("pre-UI pool pending", "eight referenced snapshots; real frame only");
                 return;
             }
-            match Image::new(target.width, target.height, COLOR) {
+            match Image::new(target.width, target.height, picture) {
                 Ok(h) => {
                     let h = Arc::new(h);
                     s.huds.push(h.clone());
@@ -934,6 +970,45 @@ struct History {
     hudless: Option<Arc<Image>>,
     id: u64,
 }
+/// `DS_FG_PACING=legacy`'s images and commands, made at its first flip.
+struct Own {
+    color: Image,
+    output: Image,
+    history: Option<History>,
+    pool: v::CommandPool,
+    cmd: v::CommandBuffer,
+    fence: v::Fence,
+}
+impl Own {
+    fn new(w: u32, h: u32, picture: v::Format) -> Result<Own, String> {
+        unsafe {
+            let c = ctx();
+            let pool = c.device.create_command_pool(&v::CommandPoolCreateInfo::default().queue_family_index(c.queue_family)
+                .flags(v::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| e.to_string())?;
+            let cmd = c.device.allocate_command_buffers(&v::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
+                .map_err(|e| e.to_string())?[0];
+            let fence = c.device.create_fence(&v::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            Ok(Own {
+                color: Image::new(w, h, picture)?,
+                output: Image::new(w, h, picture)?,
+                history: if input_dumps() { Some(History { color: Image::new(w,h,picture)?, hudless: None, id: 0 }) } else { None },
+                pool,
+                cmd,
+                fence,
+            })
+        }
+    }
+    unsafe fn destroy(self) {
+        unsafe {
+            let d = &ctx().device;
+            self.color.destroy();
+            self.output.destroy();
+            if let Some(history) = self.history { history.color.destroy(); }
+            d.destroy_command_pool(self.pool, None);
+            d.destroy_fence(self.fence, None);
+        }
+    }
+}
 struct Generator {
     context: usize,
     infinite: bool,
@@ -941,18 +1016,16 @@ struct Generator {
     prepared_motion: Image,
     motion_status: Image,
     key: (u32, u32, u32, u32),
-    color: Image,
-    output: Image,
-    history: Option<History>,
-    pool: v::CommandPool,
-    cmd: v::CommandBuffer,
-    fence: v::Fence,
+    /// The title's pictures' format here (`picture_format`).
+    picture: v::Format,
+    /// The legacy pacing's own images and commands (`Own`; the display thread has its own).
+    own: Option<Own>,
     last_id: u64,
     last: Instant,
     next: Option<Instant>,
 }
 static GENERATOR: Mutex<Option<Generator>> = Mutex::new(None);
-fn generator(w: u32, h: u32, rw: u32, rh: u32, infinite: bool) -> Result<Generator, String> {
+fn generator(w: u32, h: u32, rw: u32, rh: u32, infinite: bool, picture: v::Format) -> Result<Generator, String> {
     unsafe {
         let api = api()?;
         let c = ctx();
@@ -968,33 +1041,13 @@ fn generator(w: u32, h: u32, rw: u32, rh: u32, infinite: bool) -> Result<Generat
             rw,
             rh,
             u32::from(infinite),
+            picture.as_raw() as u32,
             &mut context,
         );
         crate::info!("FSR3 context creation returned: stage/code {e}, handle {context:#x}, {:.3}s", started.elapsed().as_secs_f64());
         if e != 0 || context == 0 {
             return Err(format!("native context creation stage/code {e}, handle {context:#x}"));
         }
-        let pool = c
-            .device
-            .create_command_pool(
-                &v::CommandPoolCreateInfo::default()
-                    .queue_family_index(c.queue_family)
-                    .flags(v::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        let cmd = c
-            .device
-            .allocate_command_buffers(
-                &v::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .command_buffer_count(1),
-            )
-            .map_err(|e| e.to_string())?[0];
-        let fence = c
-            .device
-            .create_fence(&v::FenceCreateInfo::default(), None)
-            .map_err(|e| e.to_string())?;
         crate::info!("FSR3 FG context: {rw}x{rh} depth/MV -> {w}x{h}, native/no upscaling, reverse depth. Camera planes/FOV/jitter decoded from per-frame constants; infinite far={infinite}.");
         Ok(Generator {
             context,
@@ -1003,12 +1056,8 @@ fn generator(w: u32, h: u32, rw: u32, rh: u32, infinite: bool) -> Result<Generat
             prepared_motion: Image::new(rw, rh, v::Format::R16G16_SFLOAT)?,
             motion_status: Image::new(rw, rh, v::Format::R32_UINT)?,
             key: (w, h, rw, rh),
-            color: Image::new(w, h, COLOR)?,
-            output: Image::new(w, h, COLOR)?,
-            history: if input_dumps() { Some(History { color: Image::new(w,h,COLOR)?, hudless: None, id: 0 }) } else { None },
-            pool,
-            cmd,
-            fence,
+            picture,
+            own: None,
             last_id: 0,
             last: Instant::now(),
             next: None,
@@ -1018,15 +1067,10 @@ fn generator(w: u32, h: u32, rw: u32, rh: u32, infinite: bool) -> Result<Generat
 impl Generator {
     unsafe fn destroy(self) {
         unsafe {
-            let c = ctx();
             (api().unwrap().destroy)(self.context);
             self.prepared_motion.destroy();
             self.motion_status.destroy();
-            self.color.destroy();
-            self.output.destroy();
-            if let Some(history) = self.history { history.color.destroy(); }
-            c.device.destroy_command_pool(self.pool, None);
-            c.device.destroy_fence(self.fence, None);
+            if let Some(own) = self.own { own.destroy(); }
         }
     }
 }
@@ -1058,8 +1102,129 @@ fn reset_history(last: u64, current: u64, title_history: bool, epoch_changed: bo
     !title_history || last == 0 || current != last.saturating_add(1)
         || epoch_changed || real_ms > 150.0 || age > Duration::from_millis(500)
 }
-/// Before ordinary present, interpolate and present an extra image. Source remains protected
-/// by videoout's current-buffer ownership until both presentations finish.
+/// The TAA and pre-UI snapshots paired with the picture a flip shows, when it has both.
+struct Ready { cap: Captured, hudless: Arc<Image> }
+fn take_inputs(image: v::Image) -> Option<Ready> {
+    let cap = INPUTS
+        .lock()
+        .as_mut()
+        .and_then(|s| s.ready.remove(&image.as_raw()));
+    let Some(cap) = cap else {
+        EPOCH.fetch_add(1, Relaxed);
+        let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+        if n <= 4 || n % 600 == 0 {
+            let g = INPUTS.lock();
+            let pending = g
+                .as_ref()
+                .map(|s| s.ready.keys().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
+            drop(g);
+            diagnostic_state();
+            crate::info!("FG waiting for paired TAA/pre-UI snapshot: display image {:#x}, pending {pending:x?}, skipped {n}",image.as_raw());
+        }
+        return None;
+    };
+    let Some(hudless) = cap.hudless.clone() else {
+        EPOCH.fetch_add(1, Relaxed);
+        note("present deferred", "paired snapshot has no HUDless colour; retry next present");
+        return None;
+    };
+    Some(Ready { cap, hudless })
+}
+/// The context for these inputs, made or remade when their sizes changed. The GPU must be done
+/// with the last one's work.
+unsafe fn context_for<'a>(slot: &'a mut Option<Generator>, image: v::Image, format: v::Format, size: (u32, u32), r: &Ready) -> Result<&'a mut Generator, String> {
+    unsafe {
+        let key = context_key(size, (r.hudless.desc.width, r.hudless.desc.height),
+            (r.cap.snap.depth.desc.width, r.cap.snap.depth.desc.height),
+            (r.cap.snap.motion.desc.width, r.cap.snap.motion.desc.height))?;
+        note("context inputs accepted", format_args!("image {:#x}, format {format:?}, TAA {}, dimensions {key:?}, existing {:?}", image.as_raw(), r.cap.id, slot.as_ref().map(|g| g.key)));
+        let picture = v::Format::from_raw(r.hudless.desc.format as i32);
+        if picture != picture_format(format) {
+            return Err(format!("the HUDless picture's format {picture:?} is not the frame's ({format:?})"));
+        }
+        if slot.as_ref().is_some_and(|g| g.infinite != r.cap.constants.infinite || g.picture != picture) {
+            slot.take().unwrap().destroy();
+        }
+        if ensure_context(slot, key, |g| g.key,
+            |k| generator(k.0, k.1, k.2, k.3, r.cap.constants.infinite, picture), |old| old.destroy())? {
+            diagnostic_state();
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+}
+/// What `Generator::record` put into the command buffer.
+struct Recorded { code: i32, reset: bool, real_ms: f64, epoch: u64, params: Params }
+impl Generator {
+    /// The interpolation between the last real frame and `color` (already the new one's picture)
+    /// into `output`. The history moves on with it: the caller must submit `cmd` whatever the code.
+    unsafe fn record(&mut self, cmd: v::CommandBuffer, r: &Ready, color: &Image, output: &Image, now: Instant) -> Result<Recorded, String> {
+        let cap = &r.cap;
+        let real_ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        let epoch = EPOCH.load(Relaxed);
+        let reset = reset_history(self.last_id, cap.id, cap.constants.history,
+            self.epoch != epoch, real_ms, cap.at.elapsed());
+        if reset {
+            // (Diagnosis: which rule reset it; a run of resets shows no generated frames.)
+            let why = if !cap.constants.history { "reset: title history off" }
+                else if self.last_id == 0 { "reset: first frame" }
+                else if cap.id != self.last_id.saturating_add(1) { "reset: TAA id gap" }
+                else if self.epoch != epoch { "reset: epoch moved" }
+                else if real_ms > 150.0 { "reset: long real interval" }
+                else { "reset: old input" };
+            note(why, format_args!("TAA {} after {}, epoch {} -> {epoch}, real {real_ms:.1}ms, input age {:.1}ms", cap.id, self.last_id, self.epoch, cap.at.elapsed().as_secs_f64() * 1000.0));
+        }
+        general(cmd, output, true);
+        general(cmd, &self.prepared_motion, true);
+        general(cmd, &self.motion_status, true);
+        general(cmd, &cap.snap.depth, false);
+        general(cmd, &cap.snap.motion, false);
+        general(cmd, &r.hudless, false);
+        let params = Params {
+            color: color.desc,
+            hudless: r.hudless.desc,
+            depth: cap.snap.depth.desc,
+            motion: cap.snap.motion.desc,
+            output: output.desc,
+            prepared_motion: self.prepared_motion.desc,
+            motion_status: self.motion_status.desc,
+            reprojection: cap.constants.reprojection,
+            jitter_x: cap.constants.jitter[0],
+            jitter_y: cap.constants.jitter[1],
+            near_plane: cap.constants.near,
+            far_plane: cap.constants.far,
+            fov: cap.constants.fov,
+            milliseconds: real_ms.clamp(1.0, 100.0) as f32,
+            reset: u32::from(reset),
+            linear: u32::from(cap.linear),
+        };
+        let code = unsafe { (api()?.dispatch)(self.context, cmd, &params) };
+        Ok(Recorded { code, reset, real_ms, epoch, params })
+    }
+    /// Diagnosis (`DS_FG_INPUT_DUMP=1`): the inputs and the output read back at the end of `cmd`.
+    fn dumps(&self, cmd: v::CommandBuffer, r: &Ready, color: &Image, output: &Image, previous: Option<(&Image, Option<&Image>)>) -> Result<Vec<Readback>, String> {
+        let mut rows = Vec::new();
+        for (name, img) in [
+            ("depth", &r.cap.snap.depth),
+            ("motion-raw", &r.cap.snap.motion),
+            ("motion", &self.prepared_motion),
+            ("motion-status", &self.motion_status),
+            ("hudless", r.hudless.as_ref()),
+            ("real", color),
+            ("generated", output),
+        ] {
+            rows.push(readback(cmd, name, img)?);
+        }
+        if let Some((real, hudless)) = previous {
+            rows.push(readback(cmd, "previous-real", real)?);
+            if let Some(h) = hudless { rows.push(readback(cmd, "previous-hudless", h)?); }
+        }
+        Ok(rows)
+    }
+}
+/// Before ordinary present, interpolate and present an extra image (`DS_FG_PACING=legacy`, or
+/// `DS_FG_REAL_ONLY=1`). Source remains protected by videoout's current-buffer ownership until
+/// both presentations finish.
 pub fn present_pair(src: &vk::present::Source) -> bool {
     INPUT_AGE.store(0, Relaxed);
     COMPUTE_MS.store(0, Relaxed);
@@ -1084,158 +1249,69 @@ pub fn present_pair(src: &vk::present::Source) -> bool {
         note("present unsupported", format_args!("HDR={hdr}, layout {layout:?}, format {format:?}, {width}x{height}"));
         return false;
     }
-    let cap = INPUTS
-        .lock()
-        .as_mut()
-        .and_then(|s| s.ready.remove(&image.as_raw()));
-    let Some(cap) = cap else {
-        EPOCH.fetch_add(1, Relaxed);
-        let n = SKIPPED.fetch_add(1, Relaxed) + 1;
-        if n <= 4 || n % 600 == 0 {
-            let g = INPUTS.lock();
-            let pending = g
-                .as_ref()
-                .map(|s| s.ready.keys().copied().collect::<Vec<_>>())
-                .unwrap_or_default();
-            drop(g);
-            diagnostic_state();
-            crate::info!("FG waiting for paired TAA/pre-UI snapshot: display image {:#x}, pending {pending:x?}, skipped {n}",image.as_raw());
-        }
-        return false;
-    };
-    let Some(hudless) = cap.hudless.as_ref() else {
-        EPOCH.fetch_add(1, Relaxed);
-        note("present deferred", "paired snapshot has no HUDless colour; retry next present");
-        return false;
-    };
+    let Some(ready) = take_inputs(image) else { return false };
+    let cap = &ready.cap;
     let result = (|| -> Result<bool, String> {
         unsafe {
             let c = ctx();
             let mut guard = GENERATOR.lock();
-            let key = context_key((width, height), (hudless.desc.width, hudless.desc.height),
-                (cap.snap.depth.desc.width, cap.snap.depth.desc.height),
-                (cap.snap.motion.desc.width, cap.snap.motion.desc.height))?;
-            note("context inputs accepted", format_args!("image {:#x}, format {format:?}, TAA {}, dimensions {key:?}, existing {:?}", image.as_raw(), cap.id, guard.as_ref().map(|g| g.key)));
-            if guard.as_ref().is_some_and(|g| g.infinite != cap.constants.infinite) {
-                guard.take().unwrap().destroy();
-            }
-            if ensure_context(&mut *guard, key, |g| g.key,
-                |k| generator(k.0, k.1, k.2, k.3, cap.constants.infinite), |old| old.destroy())? {
-                diagnostic_state();
-            }
-            let g = guard.as_mut().unwrap();
+            let g = context_for(&mut guard, image, format, (width, height), &ready)?;
             let now = Instant::now();
-            let real_ms = now.duration_since(g.last).as_secs_f64() * 1000.0;
-            let epoch = EPOCH.load(Relaxed);
-            let reset = reset_history(g.last_id, cap.id, cap.constants.history,
-                g.epoch != epoch, real_ms, cap.at.elapsed());
-            if reset {
-                // (Diagnosis: which rule reset it; a run of resets shows no generated frames.)
-                let why = if !cap.constants.history { "reset: title history off" }
-                    else if g.last_id == 0 { "reset: first frame" }
-                    else if cap.id != g.last_id.saturating_add(1) { "reset: TAA id gap" }
-                    else if g.epoch != epoch { "reset: epoch moved" }
-                    else if real_ms > 150.0 { "reset: long real interval" }
-                    else { "reset: old input" };
-                note(why, format_args!("TAA {} after {}, epoch {} -> {epoch}, real {real_ms:.1}ms, input age {:.1}ms", cap.id, g.last_id, g.epoch, cap.at.elapsed().as_secs_f64() * 1000.0));
-            }
+            let mut own = match g.own.take() { Some(o) => o, None => Own::new(width, height, picture_format(format))? };
             c.device
-                .reset_command_pool(g.pool, v::CommandPoolResetFlags::empty())
+                .reset_command_pool(own.pool, v::CommandPoolResetFlags::empty())
                 .map_err(|e| e.to_string())?;
             c.device
-                .begin_command_buffer(g.cmd, &v::CommandBufferBeginInfo::default())
+                .begin_command_buffer(own.cmd, &v::CommandBufferBeginInfo::default())
                 .map_err(|e| e.to_string())?;
-            blit(g.cmd, image, (width, height), &g.color);
-            general(g.cmd, &g.output, true);
-            general(g.cmd, &g.prepared_motion, true);
-            general(g.cmd, &g.motion_status, true);
-            general(g.cmd, &cap.snap.depth, false);
-            general(g.cmd, &cap.snap.motion, false);
-            general(g.cmd, hudless, false);
-            let params = Params {
-                color: g.color.desc,
-                hudless: hudless.desc,
-                depth: cap.snap.depth.desc,
-                motion: cap.snap.motion.desc,
-                output: g.output.desc,
-                prepared_motion: g.prepared_motion.desc,
-                motion_status: g.motion_status.desc,
-                reprojection: cap.constants.reprojection,
-                jitter_x: cap.constants.jitter[0],
-                jitter_y: cap.constants.jitter[1],
-                near_plane: cap.constants.near,
-                far_plane: cap.constants.far,
-                fov: cap.constants.fov,
-                milliseconds: real_ms.clamp(1.0, 100.0) as f32,
-                reset: u32::from(reset),
-                linear: u32::from(cap.linear),
-            };
-            let e = (api()?.dispatch)(g.context, g.cmd, &params);
+            blit(own.cmd, image, (width, height), &own.color);
+            let Recorded { code, reset, real_ms, epoch, params } = g.record(own.cmd, &ready, &own.color, &own.output, now)?;
             let next_n = GENERATED.load(Relaxed) + 1;
-            let mut dumps = Vec::new();
-            let dump_now = e == 0 && !reset && input_dumps() && DUMP_REQUEST.swap(false, Relaxed);
-            if dump_now {
-                for (name, img) in [
-                    ("depth", &cap.snap.depth),
-                    ("motion-raw", &cap.snap.motion),
-                    ("motion", &g.prepared_motion),
-                    ("motion-status", &g.motion_status),
-                    ("hudless", hudless.as_ref()),
-                    ("real", &g.color),
-                    ("generated", &g.output),
-                ] {
-                    dumps.push(readback(g.cmd, name, img)?);
-                }
-                if let Some(history) = g.history.as_ref().filter(|h| h.id != 0) {
-                    dumps.push(readback(g.cmd, "previous-real", &history.color)?);
-                    if let Some(hudless) = &history.hudless {
-                        dumps.push(readback(g.cmd, "previous-hudless", hudless)?);
-                    }
-                }
-            }
+            let dump_now = code == 0 && !reset && input_dumps() && DUMP_REQUEST.swap(false, Relaxed);
+            let dumps = if dump_now {
+                let previous = own.history.as_ref().filter(|h| h.id != 0).map(|h| (&h.color, h.hudless.as_deref()));
+                g.dumps(own.cmd, &ready, &own.color, &own.output, previous)?
+            } else { Vec::new() };
             // SDK error paths may already record work. Always submit/wait it before teardown/reuse.
-            general(g.cmd, &g.output, false);
+            general(own.cmd, &own.output, false);
             c.device
-                .end_command_buffer(g.cmd)
+                .end_command_buffer(own.cmd)
                 .map_err(|e| e.to_string())?;
             c.device
-                .reset_fences(&[g.fence])
+                .reset_fences(&[own.fence])
                 .map_err(|e| e.to_string())?;
-            c.submit(g.cmd, &[], &[], g.fence)?;
+            c.submit(own.cmd, &[], &[], own.fence)?;
             c.device
-                .wait_for_fences(&[g.fence], true, 5_000_000_000)
+                .wait_for_fences(&[own.fence], true, 5_000_000_000)
                 .map_err(|e| e.to_string())?;
-            if e != 0 {
-                return Err(format!("native dispatch stage/code {e}"));
+            if code != 0 {
+                return Err(format!("native dispatch stage/code {code}"));
             }
             let gen_ms = now.elapsed().as_secs_f64() * 1000.0;
             DISPATCHES.fetch_add(1, Relaxed);
             DISPATCH_NS.fetch_add((gen_ms * 1e6) as u64, Relaxed);
             if !dumps.is_empty() {
-                save_readbacks(dumps, next_n, &params, cap.id, g.history.as_ref().map_or(0, |h| h.id), &cap.constants);
-            }
-            if adaptive_mode() {
-                if DISPATCHES.load(Relaxed) % 120 == 0 { diagnostic_state(); }
-                adaptive::enqueue(g.color.image(), (width, height), (!reset).then(|| g.output.image()), now,
-                    shots() && (DISPATCHES.load(Relaxed) % 300 == 0 || dump_now))?;
+                save_readbacks(dumps, next_n, &params, cap.id, own.history.as_ref().map_or(0, |h| h.id), &cap.constants);
             }
             let refresh = crate::displayclock::MODE_MILLIHZ.load(Relaxed) as f64 / 1000.0;
             let tick = period(if refresh > 1.0 { refresh } else { 60.0 }, real_ms);
-            if let Some(history) = g.history.as_mut() {
-                std::mem::swap(&mut g.color, &mut history.color);
-                history.hudless = Some(hudless.clone());
+            if let Some(history) = own.history.as_mut() {
+                std::mem::swap(&mut own.color, &mut history.color);
+                history.hudless = Some(ready.hudless.clone());
                 history.id = cap.id;
             }
             g.last = now;
             g.last_id = cap.id;
             g.epoch = epoch;
+            let shown = own.output.image();
+            g.own = Some(own);
             // Diagnostic: keep identical FSR work/history but remove its extra WSI present
             // and both pacing sleeps. This separates interpolation cost from the 2x FIFO cap.
-            if real_only() || adaptive_mode() {
+            if real_only() {
                 g.next = None;
                 COMPUTE_MS.store(gen_ms.to_bits(), Relaxed);
                 INPUT_AGE.store((cap.at.elapsed().as_secs_f64() * 1000.0).to_bits(), Relaxed);
-                return Ok(adaptive_mode());
+                return Ok(false);
             }
             if reset {
                 note("history reset", format_args!("TAA {}, arrival {real_ms:.3}ms, input age {:.3}ms; SDK dispatched, real frame only", cap.id, cap.at.elapsed().as_secs_f64()*1000.0));
@@ -1251,8 +1327,8 @@ pub fn present_pair(src: &vk::present::Source) -> bool {
                 vk::present::shot_next();
             }
             let ok = vk::present::present(vk::present::Source::Image {
-                image: g.output.image(),
-                format: COLOR,
+                image: shown,
+                format: picture_format(format),
                 layout: v::ImageLayout::GENERAL,
                 width,
                 height,
@@ -1285,9 +1361,12 @@ pub fn request_dump() {
         DUMP_REQUEST.store(true, Relaxed);
     }
 }
-fn input_dumps() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_FG_INPUT_DUMP").ok().as_deref() == Some("1"))
+fn input_dumps() -> bool { dump_every() != 0 }
+/// `DS_FG_INPUT_DUMP`: 1 the inputs and the output of a generated frame saved when asked for
+/// (`request_dump`); <n> every n-th one's, as pictures alone.
+fn dump_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("DS_FG_INPUT_DUMP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 fn shots() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

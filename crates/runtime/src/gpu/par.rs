@@ -34,15 +34,96 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Whole synchronization-free graphics runs on workers, including their first chunk.
-/// Experimental and incorrect: reviewer saw flicker, green geometry and black pops.
-/// Keep off; whole-run resource/state handoff needs investigation before another A/B.
+/// Whole synchronization-free graphics runs on workers, including their first chunk
+/// (`DS_PAR_WHOLE_RUN=1` on, `=0` off). On by default on Windows with the graphics command
+/// processor on a core of its own (`prio::own_core_defaults`), off elsewhere: upstream's reviewer
+/// saw flicker, green geometry and black pops in moving scenes (Linux, 2026-11-24), and Linux FG
+/// still rejects it. On the desktop (i9-14900KF, RTX 4090, D8E, 1080p Low, 60 FPS limit,
+/// walking, 2026-12-07) 30 pictures 50 flips apart and 40 consecutive ones through a camera turn
+/// under a fire attack drew correctly, against the same walk without it; five interleaved
+/// pairs: 1% low 50.6 against 48.8 (every walk with it above every walk without), 59.66 fps
+/// against 59.62, 94 ms lost to late frames a walk against 106.
+/// Also on by default with AMD on Linux (`set_whole_run_default`) while Linux frame generation is
+/// not chosen (`yield_whole_run`: the default gives way to it; `DS_PAR_WHOLE_RUN=1` refuses it).
+/// On the Steam machine (Ryzen 5 9600X, RX 9060 XT, P630, benchmark-spot walk, 2026-12-07): four
+/// interleaved rounds 59.33 fps / 1% low 49.5 against P629's 59.45 / 48.5 (fps + low +0.9) and
+/// P630's own 59.20 / 47.6. 24 pictures 50 flips apart drew as the same walk without it, and 60
+/// consecutive ones through a camera turn on the stairs had no flicker, green or black pops.
+/// Each run's chunks are planned once (`Cp::plan_chunks`), so a change between runs is safe.
 pub fn whole_run() -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    static WIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ON.get_or_init(whole_run_env).unwrap_or_else(|| {
+        *WIN.get_or_init(|| cfg!(windows) && super::prio::own_core_defaults())
+            || (WHOLE_RUN_DEFAULT.load(Ordering::Relaxed) && !WHOLE_RUN_YIELD.load(Ordering::Relaxed))
+    })
+}
+fn whole_run_env() -> Option<bool> {
+    match std::env::var("DS_PAR_WHOLE_RUN").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+/// Whether `DS_PAR_WHOLE_RUN=1` asks for whole runs whatever else is chosen (Linux frame
+/// generation is refused then; the default gives way to it instead).
+#[cfg(target_os = "linux")]
+pub fn whole_run_forced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_PAR_WHOLE_RUN").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| whole_run_env() == Some(true))
+}
+/// `whole_run`'s default with AMD on Linux (`vk::init`), and Linux frame generation chosen
+/// (`framegen::set_choice`), which turns that default off while it is.
+static WHOLE_RUN_DEFAULT: AtomicBool = AtomicBool::new(false);
+static WHOLE_RUN_YIELD: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+pub fn set_whole_run_default() {
+    WHOLE_RUN_DEFAULT.store(true, Ordering::Relaxed);
+    if whole_run_env().is_none() {
+        crate::info!("AMD GPU: whole graphics runs recorded on workers while frame generation is off (DS_PAR_WHOLE_RUN=0 off)");
+    }
+}
+#[cfg(target_os = "linux")]
+pub fn yield_whole_run(frame_generation: bool) {
+    WHOLE_RUN_YIELD.store(frame_generation, Ordering::Relaxed);
+}
+/// `DS_PAR_WAKE=1` (the default with the graphics command processor on a core of its own,
+/// `prio::own_core_defaults`, and on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`;
+/// `=0` off): a run's waiters past their spin are woken directly (`std::thread::park`):
+/// the main command processor collecting a chunk by the worker that posts it, a worker waiting
+/// for its chunk's turn by the thread that gives it. Unset or 0: one mutex and condition
+/// variable per run, every change notifying all (parking_lot requeues the waiters onto the
+/// mutex, so they wake one after another: the desktop walk's wait trace, 2026-12-04, had 59% of
+/// the graphics command processor's chunk waits end through a worker that woke for its own turn
+/// first, and 1221 more blocked on the run's mutex).
+pub fn direct_wake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("DS_PAR_WAKE").ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => super::prio::own_core_defaults(),
+        };
+        if on {
+            crate::info!("gpu: parallel runs wake their waiters directly (`DS_PAR_WAKE=0` off)");
+        }
+        on
+    })
 }
 pub static WHOLE_RUNS: AtomicU64 = AtomicU64::new(0);
 pub static WHOLE_COMMANDS: AtomicU64 = AtomicU64::new(0);
+
+/// Each worker sleeps on a word of its own and a run wakes only the workers given it
+/// (`Pool::wake_given`; `DS_PAR_WAKE_EACH=0`: the pool's one word, `WakeByAddressAll` alerting
+/// every sleeping worker, also those the run's chunks leave out: half of all wake-ups found no
+/// run, and planning a split run spent 21.5 us of the graphics command processor waking them in
+/// the desktop walk's slow stretch, ~20 runs a flip). Desktop walks on one binary (D6R,
+/// 2026-12-06, normal scenes): 58.76 fps, lost 524 ms per 20 s (5 walks) against 58.62, 563
+/// (6), 1% lows level.
+pub fn wake_each() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAR_WAKE_EACH").ok().as_deref().map(str::trim) != Some("0"))
+}
 
 /// Chunk workers wanted (`tune par`; 0: runs are recorded by the command
 /// processor alone). By default half the logical CPUs, 2 to 8: on 24 logical
@@ -50,6 +131,17 @@ pub static WHOLE_COMMANDS: AtomicU64 = AtomicU64::new(0);
 /// (FINDINGS.md 2026-10-14) and 12 no more than 8; on 8 logical CPUs 4
 /// workers +6% against 2 and 8 none more (2026-10-21, with the title's idle
 /// job workers asleep: a third was for CPUs shared with their polling).
+/// `DS_PAR_AFFINE=1` (on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`; off elsewhere): a run's chunk i goes to its worker i when that worker is
+/// idle as the run is given (`Run::affine`), so each worker records the same parts of every
+/// frame and its own caches and memos see the same draws flip after flip (a pair a thread last
+/// drew 1-2 flips back cost 19.0 us there, 21.8 us by any thread, P738). Other chunks, and an
+/// affine chunk its worker has not taken by the time another worker gets to it, go in order
+/// to whoever comes, as before.
+pub fn affine() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_PAR_AFFINE").ok().as_deref().map(str::trim) == Some("1"))
+}
+
 pub fn workers() -> usize {
     if super::nan_probe::early_on() { return 0; }
     match super::tune::par() {
@@ -61,24 +153,29 @@ pub fn workers() -> usize {
     }
 }
 
-/// The fewest commands a graphics run is split at (`tune par_min`; 0:
-/// automatic): 64 with eight workers or more, else 128. On 24 logical CPUs
-/// 64 against 128 gave +1.6% flips/s at +5.4% CPU per command (more, smaller
-/// chunks; FINDINGS.md 2026-10-16): worth it while CPUs are spare, a loss
-/// once they are not.
 /// The shortest run split into parallel chunks whatever `par_min` and
 /// `par_min_compute` say (`tune par_floor`, default 48).
 pub fn floor() -> usize {
     super::tune::par_floor().max(2) as usize
 }
 
+/// The fewest commands a graphics run is split at (`tune par_min`; 0:
+/// automatic): 64 with eight workers or more, else 192. On 24 logical CPUs
+/// 64 against 128 gave +1.6% flips/s at +5.4% CPU per command (more, smaller
+/// chunks; FINDINGS.md 2026-10-16): worth it while CPUs are spare, a loss
+/// once they are not. With fewer than eight workers 192 (128 before): the Steam machine (Ryzen 5
+/// 9600X, 12 logical CPUs, six workers; thermally capped at ~58 W, so the workers' CPU costs the
+/// graphics CP's clock), benchmark-spot walks, P620 with 12 graphics slots, 2026-12-07: 192 59.10 fps
+/// / 1% low 46.6 / 0.9 frames over 33 ms a walk (10) against 128's 58.83 / 46.0 / 2.0 (16; fps t
+/// 2.5, alike in both rounds); 256 59.05 / 47.4 (4), level; below it more splitting lost each
+/// step: 64 58.40, 48 58.15, 32 (`DS_PAR_FLOOR=32`) 58.10 against 58.95 (4 each, t -3.5 to -5.5).
 pub fn min_run() -> usize {
     match super::tune::par_min() {
         0 => {
             if workers() >= 8 {
                 64
             } else {
-                128
+                192
             }
         }
         v => v as usize,
@@ -90,11 +187,15 @@ pub fn min_run() -> usize {
 /// under 70% of the frames (`hitch::gpu_busy_share`: the command processors leave it waiting;
 /// TowerL Top x1.013 against 64, its CP 14.5 against 15.1 ms a flip), the 64 again once it is
 /// busy over 85% (where the GPU limits, the more chunks' seams cost it: x0.98 at the swamp;
-/// FINDINGS.md 2026-11-13).
+/// FINDINGS.md 2026-11-13). On Windows with the graphics CP's own core (`prio::own_core_defaults`)
+/// the GPU-waiting threshold is 48 (`low_min`).
 pub fn graphics_min() -> usize {
     let fixed = min_run().max(floor());
     if super::tune::par_min() != 0 || workers() < 8 {
         return fixed;
+    }
+    if let Some(n) = split_min() {
+        return n;
     }
     static CP_LIMITED: AtomicBool = AtomicBool::new(false);
     let share = super::hitch::gpu_busy_share();
@@ -112,14 +213,39 @@ pub fn graphics_min() -> usize {
     }
     if limited {
         MIN_LOW.fetch_add(1, Ordering::Relaxed);
-        32.min(fixed)
+        low_min().min(fixed)
     } else {
         MIN_HIGH.fetch_add(1, Ordering::Relaxed);
         fixed
     }
 }
 
-/// `graphics_min`'s answers: [32 (the GPU waiting), the fixed threshold, switches between them].
+/// `graphics_min`'s threshold while the GPU waits: 32; 48 on Windows with the graphics CP's own
+/// core. (Desktop walk, 2026-12-06, normal walks, fixed thresholds through DS_PAR_MIN, with
+/// DS_PAR_FLOOR=32 for 32: on D6Z 32 59.00 fps / 1% low 41.1 / 432 ms over 16.7 ms a walk, 48 59.07
+/// / 41.8 / 410, 64 59.10 / 42.9 / 409 (3 each); on D6Y 48 ~434 against the automatic 32's 463.
+/// A real 8 lost: 58.50 / 38.4 / 598. 48 and 64 level; 48 kept nearer the measured 32.)
+/// `graphics_min` with the hybrid split (`prio::hybrid_front`: the front end on the performant
+/// cores, the title's threads on the efficient ones): 32, whether the GPU waits or not; none
+/// without it. Desktop walk (i9-14900KF, RTX 4090, Windows), 2026-12-06, split with the compute
+/// queues off the graphics CP's core, normal walks: fixed 32 (DS_PAR_MIN=32 DS_PAR_FLOOR=32)
+/// 59.26 fps / 1% low 43.8 / 359 ms over 16.7 ms a walk (344-367, 5), the automatic 48/64
+/// 59.17 / 42.2 / 393 (358-417, 6); the 1020-1140 window 54-75 against 76-109 ms. (Without the
+/// split 48 beat 32: `low_min`; idle spins still lost with it, 393.) DS_PAR_MIN overrides it.
+fn split_min() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| (cfg!(windows) && super::prio::hybrid_front() != 0).then_some(32))
+}
+
+fn low_min() -> usize {
+    if cfg!(windows) && super::prio::own_core_defaults() {
+        48
+    } else {
+        32
+    }
+}
+
+/// `graphics_min`'s answers: [`low_min` (the GPU waiting), the fixed threshold, switches between them].
 static MIN_LOW: AtomicU64 = AtomicU64::new(0);
 static MIN_HIGH: AtomicU64 = AtomicU64::new(0);
 static MIN_SWITCHES: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +255,20 @@ static MIN_SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// main command processor's own chunk is done).
 pub fn split() -> usize {
     (super::tune::par_split() as usize).clamp(1, 16)
+}
+
+/// A graphics run's recorders, for its chunk count: its workers and the command processor, or
+/// only the workers when the whole run goes to them (`whole_run`). Counting the command
+/// processor there gave a run of 294 or more commands 7 chunks for 6 workers, its last worker
+/// recording two (the run's end at ~2/7 of its recording instead of 1/6, every stop after it
+/// waiting that much longer). `DS_PAR_WHOLE_CAP=0`: the command processor counted as before.
+pub fn recorders(workers: usize, whole: bool) -> usize {
+    static CAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if whole && *CAP.get_or_init(|| std::env::var("DS_PAR_WHOLE_CAP").map_or(true, |v| v.trim() != "0")) {
+        workers
+    } else {
+        workers + 1
+    }
 }
 
 /// The main command processor's chunk relative to a worker's.
@@ -213,6 +353,29 @@ pub struct Run {
     pub held_keys: Arc<std::collections::HashMap<super::images::ImageKey, u8>>,
     /// A held run's chunks recorded (posted in any order: `collect_held`).
     recorded: Vec<AtomicBool>,
+    /// `direct_wake`: the main command processor while it waits for a chunk, and chunk i's
+    /// worker while it waits for the chunk's turn (each set before its last look and parked).
+    main_waiter: Mutex<Option<std::thread::Thread>>,
+    turn_waiters: Vec<Mutex<Option<std::thread::Thread>>>,
+    /// `DS_PAR_AFFINE`: worker w's chunks (bit i: chunk i), taken first by w (idle when the run
+    /// was given) before the next one not taken; empty: none.
+    pub owned: Vec<u64>,
+}
+
+/// Parks until `ready` holds, `slot` holding this thread meanwhile (whoever makes `ready` hold
+/// then unparks the thread in `slot`: `Run::wake`).
+fn park_until(slot: &Mutex<Option<std::thread::Thread>>, ready: impl Fn() -> bool) {
+    loop {
+        *slot.lock() = Some(std::thread::current());
+        if ready() {
+            break;
+        }
+        std::thread::park();
+        if ready() {
+            break;
+        }
+    }
+    *slot.lock() = None;
 }
 
 /// Run ids (`Run::id`; 0: none).
@@ -250,6 +413,23 @@ impl Run {
             held_writes: Arc::new(super::ranges::Ranges::new()),
             held_keys: Arc::new(std::collections::HashMap::new()),
             recorded: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            main_waiter: Mutex::new(None),
+            turn_waiters: (0..n).map(|_| Mutex::new(None)).collect(),
+            owned: Vec::new(),
+        }
+    }
+
+    /// `direct_wake`: unparks the thread in `slot`, if one waits there.
+    fn wake(slot: &Mutex<Option<std::thread::Thread>>) {
+        if let Some(t) = slot.lock().as_ref() {
+            t.unpark();
+        }
+    }
+
+    /// `direct_wake`: the turn moved from `old` to `new` (chunks `old..new` may submit).
+    fn wake_turns(&self, old: usize, new: usize) {
+        for i in old..new.min(self.turn_waiters.len()) {
+            Self::wake(&self.turn_waiters[i]);
         }
     }
 
@@ -267,12 +447,16 @@ impl Run {
                 std::hint::spin_loop();
                 spins += 1;
             }
-            let mut g = self.lock.lock();
-            let mut logged = false;
-            while !ready() {
-                if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
-                    logged = true;
-                    crate::warn!("gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}", self.chunks.len(), self.next.load(Ordering::Acquire), self.active.load(Ordering::Acquire), self.cancelled.load(Ordering::Acquire));
+            if direct_wake() {
+                park_until(&self.main_waiter, ready);
+            } else {
+                let mut g = self.lock.lock();
+                let mut logged = false;
+                while !ready() {
+                    if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
+                        logged = true;
+                        crate::warn!("gpu: waiting > 3 s for chunk {i} of a held run of {} chunks: taken {}, workers on it {}, cancelled {}", self.chunks.len(), self.next.load(Ordering::Acquire), self.active.load(Ordering::Acquire), self.cancelled.load(Ordering::Acquire));
+                    }
                 }
             }
             t.elapsed().as_nanos() as u64
@@ -287,9 +471,9 @@ impl Run {
         self.cv.notify_all();
     }
 
-    /// Waits until `ready` holds (spinning briefly first: the chunks of a run
+    /// Chunk `i`'s worker waits until `ready` holds (spinning briefly first: the chunks of a run
     /// are handed over within microseconds of each other); how long (ns).
-    fn wait_until(&self, ready: impl Fn() -> bool) -> u64 {
+    fn wait_until(&self, i: usize, ready: impl Fn() -> bool) -> u64 {
         if ready() {
             return 0;
         }
@@ -301,9 +485,13 @@ impl Run {
             spins += 1;
         }
         if !ready() {
-            let mut g = self.lock.lock();
-            while !ready() {
-                self.cv.wait(&mut g);
+            if direct_wake() {
+                park_until(&self.turn_waiters[i], ready);
+            } else {
+                let mut g = self.lock.lock();
+                while !ready() {
+                    self.cv.wait(&mut g);
+                }
             }
         }
         t.elapsed().as_nanos() as u64
@@ -312,8 +500,13 @@ impl Run {
     /// Chunk `i` may submit (the main command processor's work before it went
     /// to the GPU).
     pub fn grant(&self, i: usize) {
-        if self.turn.fetch_max(i + 1, Ordering::AcqRel) <= i {
-            self.notify();
+        let old = self.turn.fetch_max(i + 1, Ordering::AcqRel);
+        if old <= i {
+            if direct_wake() {
+                self.wake_turns(old, i + 1);
+            } else {
+                self.notify();
+            }
         }
     }
 
@@ -332,20 +525,24 @@ impl Run {
                 std::hint::spin_loop();
                 spins += 1;
             }
-            let mut g = self.lock.lock();
-            let mut logged = false;
-            while !ready() {
-                if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
-                    logged = true;
-                    crate::warn!(
-                        "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
-                        self.chunks.len(),
-                        self.posted.load(Ordering::Acquire),
-                        self.turn.load(Ordering::Acquire),
-                        self.next.load(Ordering::Acquire),
-                        self.active.load(Ordering::Acquire),
-                        self.cancelled.load(Ordering::Acquire)
-                    );
+            if direct_wake() {
+                park_until(&self.main_waiter, ready);
+            } else {
+                let mut g = self.lock.lock();
+                let mut logged = false;
+                while !ready() {
+                    if self.cv.wait_for(&mut g, std::time::Duration::from_secs(3)).timed_out() && !logged && !ready() {
+                        logged = true;
+                        crate::warn!(
+                            "gpu: waiting > 3 s for chunk {i} of a parallel run of {} chunks: posted {}, turn {}, taken {}, workers on it {}, cancelled {}",
+                            self.chunks.len(),
+                            self.posted.load(Ordering::Acquire),
+                            self.turn.load(Ordering::Acquire),
+                            self.next.load(Ordering::Acquire),
+                            self.active.load(Ordering::Acquire),
+                            self.cancelled.load(Ordering::Acquire)
+                        );
+                    }
                 }
             }
             t.elapsed().as_nanos() as u64
@@ -359,6 +556,9 @@ impl Run {
     /// workers; returns once every worker left it.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if direct_wake() {
+            self.wake_turns(0, self.turn_waiters.len());
+        }
         self.notify();
         let t = std::time::Instant::now();
         let mut logged = false;
@@ -393,6 +593,10 @@ pub struct Worker {
     has_job: AtomicBool,
     /// Its pool's wake word (`Pool::wake`): an idle worker sleeps on it.
     wake: Arc<AtomicU64>,
+    /// Its own wake word (`wake_each`): it sleeps on this one instead.
+    own: AtomicU64,
+    /// On a run (from taking it from `job` to leaving it): `Worker::idle`.
+    busy: AtomicBool,
 }
 
 /// Statistics: runs split, chunks handed to workers, chunks that stopped,
@@ -409,6 +613,11 @@ pub static TURN_NS: AtomicU64 = AtomicU64::new(0);
 /// it, closing its batch, submitting and posting it; and the count of first
 /// chunks.
 static PHASE_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// A chunk's commit (`commit`), ns per part: what it posts made before its turn (`Pre`), then
+/// at its turn the submission of its closed batches, the rest before posting, posting it and
+/// passing the turn, the wakes; then the commits counted and the batches they submitted.
+static COMMIT_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COMMIT_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STARTS: AtomicU64 = AtomicU64::new(0);
 pub static CANCELLED: AtomicU64 = AtomicU64::new(0);
 /// The workers' idle census ([graphics, compute] x [wake-ups from their idle
@@ -503,11 +712,103 @@ pub struct Pool {
     /// (a condition variable each took ~21 us of the planner per run,
     /// FINDINGS.md 2026-10-16).
     wake: Arc<AtomicU64>,
+    /// Workers a helper thread made (`make_aside`), in order, not yet taken into `workers`;
+    /// whether a helper is making some; whether one could not be made (no more tries).
+    made: Arc<Mutex<Vec<Arc<Worker>>>>,
+    making: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
+
+/// `DS_PAR_MAKE_ASIDE` (default on; `=0` off): a command processor's missing parallel workers are
+/// made by a helper thread, and its runs use the workers ready (none: it records the run itself)
+/// instead of waiting while they are made on its own thread. Each one is a command processor
+/// with an executor (command pools, a descriptor pool, fences, two 4 MiB host rings) and a
+/// thread, ~4 ms; the compute queues' first parallel runs come mid-walk on the Steam machine
+/// (queue 0x20's four at walk +10.4..+11.9 s, in the backdrop stretch, every walk), and in 7 of
+/// 26 walks the graphics CP then waited 11-39 ms on a label 0x20 wrote (P631/P577, 2026-12-07).
+fn make_aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_PAR_MAKE_ASIDE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+/// Parallel worker `n` of the command processor `name`: its command processor, executor and
+/// thread. Made workers' times of 1 ms or more are logged (the first 40).
+/// `DS_WORKER_WARM=1` (Linux; on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): a parallel worker makes its per-thread memos (the
+/// image lookups' `images::warm_thread`, the plan records' `shaders::warm_thread`) at its start
+/// instead of in its first chunk. A fresh worker's first chunk at the fight's start stalled
+/// 13-15 ms there, runnable but not running (the memos' multi-MiB first touch: mimalloc advises
+/// huge pages, and the Steam machine's THP defrag `madvise` compacts on the faulting thread),
+/// while queue 0x20's command processor waited for it and the graphics one for 0x20's label
+/// (rk-2, rk-6, P591, 2026-12-08); workers sit idle 0.15-0.8 s between their start and first chunk.
+#[cfg(target_os = "linux")]
+fn worker_warm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_WORKER_WARM").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn make_worker(n: usize, name: &str, compute: bool, wake: &Arc<AtomicU64>, aside: bool) -> Option<Arc<Worker>> {
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    let t = std::time::Instant::now();
+    let wname = format!("{name}-par{n}");
+    let mut cp = Cp::new(&wname, compute);
+    if let Err(e) = cp.make_worker_exec() {
+        crate::warn!("gpu[{wname}]: no executor for a parallel worker ({e})");
+        return None;
+    }
+    let w = Arc::new(Worker { idx: n, cp: Mutex::new(cp), job: Mutex::new(Default::default()), has_job: AtomicBool::new(false), wake: wake.clone(), own: AtomicU64::new(0), busy: AtomicBool::new(false) });
+    let w2 = w.clone();
+    let tname = wname.clone();
+    let qname = name.to_string();
+    let r = crate::thread::spawn_host(
+        &wname,
+        8 << 20,
+        Box::new(move || {
+            crate::log::set_thread_name(&tname);
+            crate::exception::arm_watch_current_thread(false);
+            // (The compute queues' workers sample as their own kind; their
+            // CPU counts as "par" in `threadcpu`.)
+            super::profile_this_thread(if compute { "cpar" } else { "par" });
+            if !compute {
+                super::prio::set_graphics_worker();
+                super::forward::enable_here();
+            } else {
+                super::forward::enable_compute();
+                if let Some(id) = qname.strip_prefix("gpu-acb").and_then(|h| u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {
+                    super::prio::set_compute_worker(id);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if worker_warm() {
+                super::images::warm_thread();
+                super::shaders::warm_thread();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(watch) = crate::platform::hang::slow_chunk::register(&tname) {
+                return run_worker(&w2, &tname, compute, |run, chunk| watch.enter(run, chunk));
+            }
+            run_worker(&w2, &tname, compute, |_, _| ());
+        }),
+    );
+    if let Err(e) = r {
+        crate::warn!("gpu[{wname}]: no thread for a parallel worker ({e})");
+        return None;
+    }
+    let us = t.elapsed().as_micros();
+    if us >= 1000 && LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!("gpu[{wname}]: parallel worker made in {:.1} ms ({})", us as f64 / 1000.0, if aside { "by a helper" } else { "on the command processor's thread" });
+    }
+    Some(w)
 }
 
 impl Pool {
     pub fn new() -> Pool {
-        Pool { workers: Vec::new(), wake: Arc::new(AtomicU64::new(0)) }
+        Pool {
+            workers: Vec::new(),
+            wake: Arc::new(AtomicU64::new(0)),
+            made: Arc::new(Mutex::new(Vec::new())),
+            making: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Wakes the idle workers to the runs given them (`Worker::give`).
@@ -516,49 +817,71 @@ impl Pool {
         unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(Arc::as_ptr(&self.wake) as *const core::ffi::c_void) };
     }
 
-    /// Worker `i` of the command processor `name` (started on first use);
-    /// None if it cannot be made.
-    pub fn worker(&mut self, i: usize, name: &str, compute: bool) -> Option<Arc<Worker>> {
-        while self.workers.len() <= i {
-            let n = self.workers.len();
-            let wname = format!("{name}-par{n}");
-            let mut cp = Cp::new(&wname, compute);
-            if let Err(e) = cp.make_worker_exec() {
-                crate::warn!("gpu[{wname}]: no executor for a parallel worker ({e})");
-                return None;
-            }
-            let w = Arc::new(Worker { idx: n, cp: Mutex::new(cp), job: Mutex::new(Default::default()), has_job: AtomicBool::new(false), wake: self.wake.clone() });
-            let w2 = w.clone();
-            let tname = wname.clone();
-            let qname = name.to_string();
-            let r = crate::thread::spawn_host(
-                &wname,
-                8 << 20,
-                Box::new(move || {
-                    crate::log::set_thread_name(&tname);
-                    crate::exception::arm_watch_current_thread(false);
-                    // (The compute queues' workers sample as their own kind; their
-                    // CPU counts as "par" in `threadcpu`.)
-                    super::profile_this_thread(if compute { "cpar" } else { "par" });
-                    if !compute {
-                        super::forward::enable_here();
-                    } else if let Some(id) = qname.strip_prefix("gpu-acb").and_then(|h| u32::from_str_radix(h.trim_start_matches("0x"), 16).ok()) {
-                        super::prio::set_compute_worker(id);
-                    }
-                    #[cfg(target_os = "linux")]
-                    if let Some(watch) = crate::platform::hang::slow_chunk::register(&tname) {
-                        return run_worker(&w2, &tname, compute, |run, chunk| watch.enter(run, chunk));
-                    }
-                    run_worker(&w2, &tname, compute, |_, _| ());
-                }),
-            );
-            if let Err(e) = r {
-                crate::warn!("gpu[{wname}]: no thread for a parallel worker ({e})");
-                return None;
-            }
-            self.workers.push(w);
+    /// Wakes the workers a run was given (`Worker::give`): each on its own word with
+    /// `wake_each`, else the pool's word (every idle worker).
+    pub fn wake_given(&self, given: &[Arc<Worker>]) {
+        if !wake_each() {
+            return self.wake();
         }
-        Some(self.workers[i].clone())
+        for w in given {
+            w.own.fetch_add(1, Ordering::AcqRel);
+            // (One sleeper at most: WakeByAddressAll, which the Linux shim has too.)
+            unsafe { crate::platform::os::Win32::System::Threading::WakeByAddressAll(&w.own as *const AtomicU64 as *const core::ffi::c_void) };
+        }
+    }
+
+    /// Worker `i` of the command processor `name` (made on first use; `want`: the run's worker
+    /// count); None if it is not ready or cannot be made. With `make_aside` a helper thread
+    /// makes the missing ones up to `want` and this returns None until worker `i` is ready.
+    pub fn worker(&mut self, i: usize, name: &str, compute: bool, want: usize) -> Option<Arc<Worker>> {
+        if self.workers.len() > i {
+            return Some(self.workers[i].clone());
+        }
+        if !make_aside() {
+            while self.workers.len() <= i {
+                let w = make_worker(self.workers.len(), name, compute, &self.wake, false)?;
+                self.workers.push(w);
+            }
+            return Some(self.workers[i].clone());
+        }
+        self.workers.extend(self.made.lock().drain(..));
+        if self.workers.len() > i {
+            return Some(self.workers[i].clone());
+        }
+        if self.failed.load(Ordering::Acquire) || self.making.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // (Only one helper at a time, so the workers arrive in order; it makes them from
+        // here, as every one made before was taken above.)
+        let (from, want) = (self.workers.len(), want.max(i + 1));
+        let (made, making, failed, wake) = (self.made.clone(), self.making.clone(), self.failed.clone(), self.wake.clone());
+        let qname = name.to_string();
+        let r = crate::thread::spawn_host(
+            &format!("{name}-make"),
+            1 << 20,
+            Box::new(move || {
+                for n in from..want {
+                    match make_worker(n, &qname, compute, &wake, true) {
+                        Some(w) => made.lock().push(w),
+                        None => {
+                            failed.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+                making.store(false, Ordering::Release);
+            }),
+        );
+        if let Err(e) = r {
+            crate::warn!("gpu[{name}]: no helper to make parallel workers ({e}); making them here");
+            self.making.store(false, Ordering::Release);
+            while self.workers.len() <= i {
+                let w = make_worker(self.workers.len(), name, compute, &self.wake, false)?;
+                self.workers.push(w);
+            }
+            return Some(self.workers[i].clone());
+        }
+        None
     }
 }
 
@@ -580,7 +903,7 @@ impl Pool {
     }
 }
 
-fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usize) -> G) {
+fn run_worker<G>(w: &Arc<Worker>, name: &str, compute: bool, enter: impl Fn(u64, usize) -> G) {
     let k = compute as usize;
     let census = super::threadcpu::idle_census();
     loop {
@@ -589,10 +912,12 @@ fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usiz
         let run = loop {
             // The word before looking: a run given after this wakes the
             // sleep below (or it does not start).
-            let seen = w.wake.load(Ordering::Acquire);
+            let word: &AtomicU64 = if wake_each() { &w.own } else { &w.wake };
+            let seen = word.load(Ordering::Acquire);
             {
                 let mut job = w.job.lock();
                 if let Some(r) = job.pop_front() {
+                    w.busy.store(true, Ordering::Release);
                     w.has_job.store(!job.is_empty(), Ordering::Release);
                     break r;
                 }
@@ -602,7 +927,7 @@ fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usiz
             }
             unsafe {
                 crate::platform::os::Win32::System::Threading::WaitOnAddress(
-                    Arc::as_ptr(&w.wake) as *const core::ffi::c_void,
+                    word as *const AtomicU64 as *const core::ffi::c_void,
                     &seen as *const u64 as *const core::ffi::c_void,
                     8,
                     crate::platform::os::Win32::System::Threading::INFINITE,
@@ -618,6 +943,7 @@ fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usiz
         run.active.fetch_add(1, Ordering::SeqCst);
         take_chunks(w, &run, name, k, census, &enter);
         run.leave();
+        w.busy.store(false, Ordering::Release);
         if census {
             IDLE[k][2].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
         }
@@ -626,8 +952,10 @@ fn run_worker<G>(w: &Worker, name: &str, compute: bool, enter: impl Fn(u64, usiz
 
 /// Records, submits and posts chunks of `run` until none is left or the run
 /// is cancelled.
-fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, enter: &impl Fn(u64, usize) -> G) {
+fn take_chunks<G>(w: &Arc<Worker>, run: &Run, name: &str, k: usize, census: bool, enter: &impl Fn(u64, usize) -> G) {
     let mut first = true;
+    // (`DS_PAR_AFFINE`: its own chunk first; then chunks taken by their own workers are passed.)
+    let mut mine = run.owned.get(w.idx).copied().unwrap_or(0);
     let lap = |k: usize, t: &mut std::time::Instant| {
         let now = std::time::Instant::now();
         PHASE_NS[k].fetch_add((now - *t).as_nanos() as u64, Ordering::Relaxed);
@@ -637,10 +965,21 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         if run.cancelled.load(Ordering::SeqCst) {
             return;
         }
-        let i = run.next.fetch_add(1, Ordering::AcqRel);
+        let i = if mine != 0 {
+            let i = mine.trailing_zeros() as usize;
+            mine &= mine - 1;
+            i
+        } else {
+            run.next.fetch_add(1, Ordering::AcqRel)
+        };
         let Some((state, from, to)) = run.chunks.get(i) else { return };
         let recording = enter(run.id, i);
-        let Some(state) = state.lock().take() else { return };
+        let Some(state) = state.lock().take() else {
+            if !run.owned.is_empty() {
+                continue;
+            }
+            return;
+        };
         let (from, to) = (*from, *to);
         let mut t = std::time::Instant::now();
         if std::mem::take(&mut first) {
@@ -675,25 +1014,45 @@ fn take_chunks<G>(w: &Worker, run: &Run, name: &str, k: usize, census: bool, ent
         }
         lap(3, &mut t);
         drop(recording);
+        // (What its commit posts that the turn does not change, made before the turn: the
+        // commits of a run's chunks are serial, one chunk's turn waiting for the commit before.)
+        let pre = (!failed).then(|| {
+            let t0 = std::time::Instant::now();
+            let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
+            let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
+            let p = Pre { writes, why, state: cp.chunk_state(), costs: cp.chunk_costs.take().unwrap_or_default() };
+            COMMIT_NS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            p
+        });
         let ready = || run.turn.load(Ordering::Acquire) > i || run.cancelled.load(Ordering::Acquire);
         if !ready() {
             let tl = super::timeline::mark();
             let c0 = if census { super::threadcpu::own_cycles() } else { 0 };
-            TURN_NS.fetch_add(run.wait_until(ready), Ordering::Relaxed);
+            TURN_NS.fetch_add(run.wait_until(i, ready), Ordering::Relaxed);
             if census {
                 IDLE[k][3].fetch_add(super::threadcpu::own_cycles().wrapping_sub(c0), Ordering::Relaxed);
             }
             super::timeline::end(name, tl, || "wait: chunk turn".into());
         }
-        commit(run, i, cp, stopped, failed, state);
+        commit(run, i, cp, stopped, failed, state, pre);
     }
+}
+
+/// What a recorded chunk's commit posts that its turn does not change (`take_chunks` makes it
+/// before the turn): its written ranges, why it stopped, its end state and its commands' costs.
+struct Pre {
+    writes: super::ranges::Ranges,
+    why: &'static str,
+    state: ChunkState,
+    costs: Vec<u32>,
 }
 
 /// Chunk `i` of `run` at its turn, recorded in `cp` (or the run cancelled
 /// before its turn: discarded, not posted): submitted and posted, or
 /// discarded and posted for the main command processor to record again;
-/// one that ran to its end gives the next chunk its turn.
-fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>) {
+/// one that ran to its end gives the next chunk its turn (true: it did). `pre`: what it posts, made
+/// before the turn (None: it failed).
+fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped: Option<u64>, failed: bool, state: Box<ChunkState>, pre: Option<Pre>) -> bool {
     let mut t = std::time::Instant::now();
     let granted = run.turn.load(Ordering::Acquire) > i;
     if !granted || failed {
@@ -702,26 +1061,44 @@ fn commit(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopped:
         cp.worker_discard();
     }
     if !granted {
-        return;
+        return false;
     }
-    let done = if failed {
-        Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 }
-    } else {
-        let writes = if super::runprobe::on() || super::tune::past_runs() { cp.worker_writes() } else { Default::default() };
-        let last = cp.worker_submit();
-        let why = if stopped.is_some() { cp.worker_stop_why() } else { "" };
-        let state = cp.chunk_state();
-        Done { stopped, state, last, why, costs: cp.chunk_costs.take().unwrap_or_default(), writes, held: None, worker: 0 }
+    let mut part = std::time::Instant::now();
+    let mut split = |k: usize| {
+        let now = std::time::Instant::now();
+        COMMIT_NS[k].fetch_add((now - part).as_nanos() as u64, Ordering::Relaxed);
+        part = now;
+    };
+    let done = match pre.filter(|_| !failed) {
+        None => Done { stopped, state: *state, last: None, why: "failed", costs: Vec::new(), writes: Default::default(), held: None, worker: 0 },
+        Some(p) => {
+            COMMIT_N[0].fetch_add(1, Ordering::Relaxed);
+            COMMIT_N[1].fetch_add(cp.closed_count() as u64, Ordering::Relaxed);
+            let last = cp.worker_submit();
+            split(1);
+            Done { stopped, state: p.state, last, why: p.why, costs: p.costs, writes: p.writes, held: None, worker: 0 }
+        }
     };
     drop(cp);
+    split(2);
     run.results.lock()[i] = Some(done);
     run.posted.store(i + 1, Ordering::Release);
-    if stopped.is_none() {
+    let old = if stopped.is_none() {
         // The next chunk follows this one's end directly.
-        run.turn.fetch_max(i + 2, Ordering::AcqRel);
+        run.turn.fetch_max(i + 2, Ordering::AcqRel)
+    } else {
+        i + 2
+    };
+    split(3);
+    if direct_wake() {
+        Run::wake(&run.main_waiter);
+        run.wake_turns(old, i + 2);
+    } else {
+        run.notify();
     }
-    run.notify();
+    split(4);
     lap4(&mut t);
+    stopped.is_none() && !run.cancelled.load(Ordering::Acquire)
 }
 
 /// Chunk `i` of a held run (`Run::held`), recorded in `cp`: posted as recorded with what the
@@ -749,7 +1126,11 @@ fn post_held(run: &Run, i: usize, mut cp: parking_lot::MutexGuard<'_, Cp>, stopp
     drop(cp);
     run.results.lock()[i] = Some(done);
     run.recorded[i].store(true, Ordering::Release);
-    run.notify();
+    if direct_wake() {
+        Run::wake(&run.main_waiter);
+    } else {
+        run.notify();
+    }
     lap4(&mut t);
 }
 
@@ -766,6 +1147,11 @@ impl Worker {
 
     /// Gives it `run` to take chunks of; it starts once its pool wakes
     /// (`Pool::wake`; `Run::active` counts it from then on).
+    /// Not on a run and none waiting for it (`DS_PAR_AFFINE`).
+    pub fn idle(&self) -> bool {
+        !self.busy.load(Ordering::Acquire) && !self.has_job.load(Ordering::Acquire)
+    }
+
     pub fn give(&self, run: Arc<Run>) {
         let mut job = self.job.lock();
         job.push_back(run);
@@ -867,7 +1253,7 @@ pub fn status() -> String {
         };
         let p = |i: usize| PAST[i].load(Ordering::Relaxed);
         format!(
-            "    recording past runs: {} runs gone past, {} committed, {} dropped ({}), {} commands recorded past them ({:.1} each), {:.0} us from going past to the stop, then {:.0} us waited for the chunks; stops: {}\n",
+            "    recording past runs: {} runs gone past, {} committed, {} dropped ({}), {} commands recorded past them ({:.1} each), {:.0} us from going past to the stop, then {:.0} us waited for the chunks; stops: {}{}\n",
             p(0),
             p(1),
             p(2),
@@ -876,7 +1262,14 @@ pub fn status() -> String {
             p(3) as f64 / p(0).max(1) as f64,
             p(4) as f64 / 1e3 / p(0).max(1) as f64,
             p(5) as f64 / 1e3 / p(0).max(1) as f64,
-            list(&PAST_STOPS)
+            list(&PAST_STOPS),
+            match super::exec::HELD_STORES.load(Ordering::Relaxed) {
+                0 => String::new(),
+                n => {
+                    let m = |i: usize| super::images::HELD_STORE_MISSES[i].load(Ordering::Relaxed);
+                    format!("; storage images bound in held batches (`DS_HELD_STORAGE`) {n} (not: no memo {}, marks read at the address {}, memo stale {})", m(0), m(1), m(2))
+                }
+            }
         )
     } else {
         String::new()
@@ -908,7 +1301,22 @@ pub fn status() -> String {
         lens_c.join(", "),
         ends_c.join(", "),
         super::cp::run_passed_line()
-    ) + &super::hscensus::line()
+    ) + &{
+        let n = COMMIT_N[0].load(Ordering::Relaxed).max(1) as f64;
+        let us = |k: usize| COMMIT_NS[k].load(Ordering::Relaxed) as f64 / n / 1e3;
+        format!(
+            "    chunk commits: {} ({:.2} batches each), us each: before the turn (written ranges, end state) {:.1}; at the turn: submission {:.1}, the rest before posting {:.1}, posting and the turn {:.1}, wakes {:.1}
+",
+            COMMIT_N[0].load(Ordering::Relaxed),
+            COMMIT_N[1].load(Ordering::Relaxed) as f64 / n,
+            us(0),
+            us(1),
+            us(2),
+            us(3),
+            us(4)
+        )
+    }
+        + &super::hscensus::line()
         + &idle_line()
         + &{
             let (lo, hi) = (MIN_LOW.load(Ordering::Relaxed), MIN_HIGH.load(Ordering::Relaxed));
@@ -916,11 +1324,36 @@ pub fn status() -> String {
                 String::new()
             } else {
                 format!(
-                    "    graphics split threshold (automatic, `graphics_min`): 32 for {lo} plans while the GPU waited, the fixed one for {hi}, {} switches; the GPU's busy share of the frames now {:.2}
+                    "    graphics split threshold (automatic, `graphics_min`): {} for {lo} plans while the GPU waited, the fixed one for {hi}, {} switches; the GPU's busy share of the frames now {:.2}
 ",
+                    low_min(),
                     MIN_SWITCHES.load(Ordering::Relaxed),
                     super::hitch::gpu_busy_share()
                 )
             }
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `park_until` and `Run::wake` lose no wake-up: a waiter that registers after the change
+    /// sees it, one that parked before it is unparked (many rounds, both orders racing).
+    #[test]
+    fn direct_wakes_are_not_lost() {
+        let flag = Arc::new(AtomicUsize::new(0));
+        let slot: Arc<Mutex<Option<std::thread::Thread>>> = Arc::new(Mutex::new(None));
+        for round in 1..=20_000usize {
+            let (f, s) = (flag.clone(), slot.clone());
+            let waiter = std::thread::spawn(move || park_until(&s, || f.load(Ordering::Acquire) >= round));
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            flag.store(round, Ordering::Release);
+            Run::wake(&slot);
+            waiter.join().unwrap();
+            assert!(slot.lock().is_none());
+        }
+    }
 }

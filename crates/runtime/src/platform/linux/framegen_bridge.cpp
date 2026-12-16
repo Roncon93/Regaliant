@@ -21,6 +21,10 @@ struct Params {
 static_assert(sizeof(Image)==24 && sizeof(Params)==264, "Rust bridge ABI");
 struct State {
     MotionPrepare motion;
+    /// The optical flow's input at half size (no image: the flow at the full size).
+    HalfColor half;
+    VkQueryPool stamps = VK_NULL_HANDLE;
+    uint32_t first_stamp = 0;
     FfxInterface backend{};
     FfxFrameInterpolationContext fi{};
     FfxOpticalflowContext of{};
@@ -52,9 +56,20 @@ static FfxResource resource(const Image& i, const wchar_t* name) {
 extern "C" FfxErrorCode ffxSetFrameGenerationConfigToSwapchainVK(FfxFrameGenerationConfig const*) {
     return FFX_ERROR_INCOMPLETE_INTERFACE;
 }
-extern "C" uint32_t regaliant_fsrfg_abi() { return 2; }
+extern "C" uint32_t regaliant_fsrfg_abi() { return 3; }
+// Each dispatch writes two timestamps, at `first` once the depth and motion are prepared and at
+// `first`+1 once the optical flow is found. The caller resets them.
+extern "C" void regaliant_fsrfg_stamps(void* state,VkQueryPool pool,uint32_t first) {
+    auto& s=*static_cast<State*>(state);s.stamps=pool;s.first_stamp=first;
+}
+// The flow at half the size from 1440p up (DS_FG_FLOW=<n> names the divisor, 1 to 4).
+static uint32_t flow_divisor(uint32_t height) {
+    const char* v=std::getenv("DS_FG_FLOW");
+    const int n=v?std::atoi(v):0;
+    return n>=1 && n<=4 ? uint32_t(n) : height>=1400 ? 2 : 1;
+}
 extern "C" int regaliant_fsrfg_create(VkInstance instance, VkPhysicalDevice physical, VkDevice device,
-    uint32_t width,uint32_t height,uint32_t render_width,uint32_t render_height, uint32_t infinite, void** result) {
+    uint32_t width,uint32_t height,uint32_t render_width,uint32_t render_height, uint32_t infinite, uint32_t picture, void** result) {
     *result=nullptr;
     std::fprintf(stderr,"FSR3 bridge: create output %ux%u, render %ux%u\n",width,height,render_width,render_height);
     std::fflush(stderr);
@@ -77,11 +92,17 @@ extern "C" int regaliant_fsrfg_create(VkInstance instance, VkPhysicalDevice phys
         if (e) return 200+e;
         s->shared_ok=true;
         FfxOpticalflowContextDescription of{};of.backendInterface=s->backend;of.resolution={width,height};
+        if (const uint32_t n=flow_divisor(height);n>1) {
+            of.resolution={(width+n-1)/n,(height+n-1)/n};
+            if (auto h=s->half.create(physical,device,of.resolution.width,of.resolution.height)) return 1300+int(h);
+        }
+        std::fprintf(stderr,"FSR3 bridge: optical flow at %ux%u\n",of.resolution.width,of.resolution.height);
         if ((e=invoke("optical flow context", [&] { return ffxOpticalflowContextCreate(&s->of,&of); }))) return 300+e;
         s->of_ok=true;
         FfxFrameInterpolationContextDescription fi{};
         fi.backendInterface=s->backend;fi.maxRenderSize={render_width,render_height};fi.displaySize={width,height};
-        fi.backBufferFormat=fi.previousInterpolationSourceFormat=FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+        // (The last picture is kept by a copy of this one's: their formats must be one.)
+        fi.backBufferFormat=fi.previousInterpolationSourceFormat=ffxGetSurfaceFormatVK(static_cast<VkFormat>(picture));
         fi.flags=FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INVERTED;
         if(infinite) fi.flags|=FFX_FRAMEINTERPOLATION_ENABLE_DEPTH_INFINITE;
         if ((e=invoke("interpolation context", [&] { return ffxFrameInterpolationContextCreate(&s->fi,&fi); }))) return 400+e;
@@ -114,20 +135,31 @@ extern "C" int regaliant_fsrfg_dispatch(void* state,VkCommandBuffer cmd,const Pa
     prep.depth=resource(p->depth,L"Regaliant depth");prep.motionVectors=resource(p->prepared_motion,L"Regaliant valid motion");
     prep.dilatedDepth=s.get(2);prep.dilatedMotionVectors=s.get(3);prep.reconstructedPrevDepth=s.get(4);
     if ((e=ffxFrameInterpolationPrepare(&s.fi,&prep))) return 800+e;
+    auto stamp=[&](uint32_t i) { if(s.stamps) vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s.stamps,s.first_stamp+i); };
+    stamp(0);
+    const FfxResource hudless=resource(p->hudless,L"Regaliant pre-UI");
+    uint32_t flow_width=p->color.width,flow_height=p->color.height;
     FfxOpticalflowDispatchDescription of{};
-    of.commandList=prep.commandList;of.color=resource(p->hudless,L"Regaliant pre-UI");
+    of.commandList=prep.commandList;of.color=hudless;
+    if (s.half.image) {
+        if((e=s.half.record(cmd,p->hudless))) return 1400+e;
+        flow_width=s.half.width;flow_height=s.half.height;
+        of.color=resource(Image{reinterpret_cast<uint64_t>(s.half.image),uint32_t(HalfColor::format),flow_width,flow_height},L"Regaliant half pre-UI");
+    }
     of.opticalFlowVector=s.get(0);of.opticalFlowSCD=s.get(1);of.reset=p->reset||s.frame==0;
     of.backbufferTransferFunction=p->linear?FFX_BACKBUFFER_TRANSFER_FUNCTION_SCRGB:FFX_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
     of.minMaxLuminance={0,1};
     if ((e=ffxOpticalflowContextDispatch(&s.of,&of))) return 900+e;
+    stamp(1);
     FfxFrameInterpolationDispatchDescription fi{};
     fi.commandList=prep.commandList;fi.displaySize={p->color.width,p->color.height};fi.renderSize=prep.renderSize;
-    fi.currentBackBuffer=resource(p->color,L"Regaliant final");fi.currentBackBuffer_HUDLess=of.color;
+    fi.currentBackBuffer=resource(p->color,L"Regaliant final");fi.currentBackBuffer_HUDLess=hudless;
     fi.output=resource(p->output,L"Regaliant generated");
     fi.interpolationRect={0,0,int32_t(p->color.width),int32_t(p->color.height)};
     fi.opticalFlowVector=s.get(0);fi.opticalFlowSceneChangeDetection=s.get(1);
-    fi.opticalFlowBlockSize=8;fi.opticalFlowBufferSize={(p->color.width+7)/8,(p->color.height+7)/8};
-    fi.opticalFlowScale={1.0f/p->color.width,1.0f/p->color.height};
+    // (The flow's vectors are in its own pixels, its blocks 8 of them.)
+    fi.opticalFlowBlockSize=8;fi.opticalFlowBufferSize={(flow_width+7)/8,(flow_height+7)/8};
+    fi.opticalFlowScale={1.0f/flow_width,1.0f/flow_height};
     fi.cameraNear=p->near_plane;fi.cameraFar=p->far_plane;fi.cameraFovAngleVertical=p->fov;
     fi.viewSpaceToMetersFactor=1;fi.frameTimeDelta=p->milliseconds;fi.reset=of.reset;fi.frameID=s.frame++;
     fi.backBufferTransferFunction=static_cast<FfxBackbufferTransferFunction>(of.backbufferTransferFunction);

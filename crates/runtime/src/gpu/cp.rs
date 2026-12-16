@@ -937,6 +937,7 @@ pub fn past_wait_status() -> String {
         let n = super::exec::COMMITS_AFTER.load(Ordering::Relaxed);
         if n == 0 { String::new() } else { format!("    committed stretches whose first batch waits for their label's writer: {n}\n") }
     } + &held_runs_line()
+        + &idle_split_line()
 }
 
 /// The held runs' clause of the status ("" without any).
@@ -1004,6 +1005,40 @@ fn chunk_states_equal(a: &ChunkState, b: &ChunkState, sh_skip: &[u32]) -> bool {
 const PAR_CHUNK_MIN: usize = 64;
 const PAR_MAX: usize = 8192;
 
+/// `DS_PAR_CHUNK_MIN=<n>`: the graphics queue's runs split into chunks of `n` commands at least,
+/// at least two for a run over the threshold; 0: a third of the split threshold as before (16-21
+/// commands at the walk's thresholds of 32-64). A worker's chunk costs ~50-65 us besides its
+/// commands on the desktop (its batch begin ~9 us, its first command's placement ~30 us, its
+/// submission at the turn ~10 us), about what 17 commands' recording costs. Default 24 on Windows
+/// with the graphics CP's own core (`prio::own_core_defaults`): the i9-14900KF / RTX 4090 walk,
+/// 1080p Low, 60 FPS limit, normal scenes, 2026-12-06: D6U 526 ms lost per 20 s against 575
+/// (3 and 4 walks; chunks -14%), D6V (with `DS_DEFER_HELD`) 433 against 485 (4 and 3), 58.98 fps
+/// and 1% lows 43.3 against 58.8 and 42.5; 32 was level (567). Elsewhere unset: Linux P121
+/// measured 24 and 32 level at the fight.
+fn par_chunk_min_env() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_PAR_CHUNK_MIN").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let v = v.unwrap_or(if cfg!(windows) && super::prio::own_core_defaults() { 24 } else { 0 });
+        (v >= 2).then_some(v)
+    })
+}
+
+/// A graphics run's chunk count and the fewest commands a chunk takes (`par_plan`, `plan_ahead`):
+/// `most` chunks at most for `n` commands at the split threshold `par_min`.
+fn gfx_chunks(n: usize, par_min: usize, most: usize) -> (usize, usize) {
+    match par_chunk_min_env() {
+        None => {
+            let cm = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
+            (most.min(n / cm), cm)
+        }
+        Some(cm) => {
+            let c = most.min((n / cm).max(2));
+            (c, cm.min(n / c.max(1)).max(1))
+        }
+    }
+}
+
 /// `Cp::run_pass`, `Cp::compute_pass`: a timestamp, a label wait (met in
 /// memory), a CP write, a label wait met by a write earlier in the run.
 const RUN_PASS_TS: u8 = 1;
@@ -1016,13 +1051,44 @@ const RUN_PASS_WAIT_OWN: u8 = 4;
 /// their chunks.
 pub static RUN_PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// `DS_PROMISE_FIRST` (default 0, as before; 1 on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): the graphics queue's label waits that an
+/// unfinished batch's promised write satisfies (`promised`) take that promise before the label is
+/// read, so the command processor does not wait for the writer on the CPU. `before_fetch` waited
+/// for it first wherever the label's home held GPU-written words, and only then were promises
+/// looked at: in the Steam walk's backdrop stretch the graphics CP spent 14.6% of its wall time
+/// in `sync_for_reads`' wait for another queue's batch, 8.9% of it reading such labels while
+/// planning runs (`run_pass`; rs48-1/2 wall samples, P735, 2026-12-10). 1: the CP's waits
+/// (`wait`) take the promise first, and a run's planner ends the run at such a wait (the CP then
+/// takes it so).
+fn promise_first() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_PROMISE_FIRST").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(1))
+}
+
+/// `promise_first`'s counts: [runs' planners found a wait's promise first, the CP's waits took
+/// one first].
+static PROMISE_FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A label wait packet's comparison: (address, wide, func, reference, mask); None for a
+/// register wait or an address outside guest memory.
+fn wait_fields(opc: u32, p: &dyn Fn(u64) -> u32) -> Option<(u64, bool, u32, u64, u64)> {
+    let (c, a, wide) = (p(0), addr64(p(1), p(2)), opc == op::WAIT_REG_MEM64);
+    if (c >> 4) & 3 != 1 || !valid(a, 8) {
+        return None;
+    }
+    let (reference, mask) = if wide { (addr64(p(3), p(4)), addr64(p(5), p(6))) } else { (p(3) as u64, p(4) as u64) };
+    Some((a, wide, c & 7, reference, mask))
+}
+
 /// The status line's part for `RUN_PASSED` (empty while it counted nothing).
 pub fn run_passed_line() -> String {
     let v: Vec<u64> = RUN_PASSED.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     if v.iter().all(|&x| x == 0) {
         return String::new();
     }
-    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &plan_ahead_part()
+    let pf: Vec<u64> = PROMISE_FIRST.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    let pf = if promise_first() != 0 { format!("; label waits on a promise first (DS_PROMISE_FIRST={}): found by runs' planners {}, taken by the CP's waits {}", promise_first(), pf[0], pf[1]) } else { String::new() };
+    format!("; runs' held packets: label waits passed when planned {}, timestamps recorded by workers {}, label waits passed by workers {}, CP writes performed by workers {} (chunks stopped reading an earlier chunk's {}); batches of labels and stamps kept open into a run {}", v[1], v[2], v[3], v[0], super::exec::RUN_WRITE_STOPS.load(Ordering::Relaxed), PRE_RUN_KEPT.load(Ordering::Relaxed)) + &pf + &plan_ahead_part()
 }
 
 /// The runs' status line's part for `PLAN_AHEAD` (empty while none was made).
@@ -1065,6 +1131,30 @@ fn compute_workers() -> usize {
         1000 => super::par::workers(),
         v => (v as usize).min(16),
     }
+}
+
+/// `DS_PAR_COMPUTE_SERIAL=<hex ids>` (comma-separated, e.g. `20`; `20` on Linux with AMD graphics,
+/// `linux_main::LINUX_AMD_DEFAULTS`): these compute queues record
+/// every run on their own command processor's thread, no parallel workers. Queue 0x20's workers
+/// are the only ones made mid-walk on the Steam machine (~51 s, the others at 22-26 s while the
+/// save loads), all six at once, and their warm-up held the graphics CP 33-58 ms on a compute
+/// queue's label (f2m-3, wg2-3, 2026-12-10); its workers' GPU time is ~0 a frame.
+fn compute_workers_for(name: &str) -> usize {
+    static IDS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        let v: Vec<u64> = std::env::var("DS_PAR_COMPUTE_SERIAL").unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect();
+        if !v.is_empty() {
+            crate::info!("gpu: compute queues {:x?} record without parallel workers (DS_PAR_COMPUTE_SERIAL)", v);
+        }
+        v
+    });
+    if !ids.is_empty() {
+        let id = name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.split('-').next().unwrap_or("").trim_start_matches("0x"), 16).ok());
+        if id.is_some_and(|id| ids.contains(&id)) {
+            return 0;
+        }
+    }
+    compute_workers()
 }
 
 fn is_state(op: u32) -> bool {
@@ -1235,7 +1325,7 @@ fn cpu_timestamp(a: u64) {
 }
 
 /// The title's timestamps written (`cpu_timestamp`).
-pub static TS_CPU: AtomicU64 = AtomicU64::new(0);
+pub static TS_CPU: crate::gpu::stat::Sharded = crate::gpu::stat::Sharded::new();
 
 /// GPU timestamp (100 MHz, like the console's GPU clock counter).
 pub fn gpu_clock() -> u64 {
@@ -1479,7 +1569,7 @@ pub fn cpw_since(addr: u64, after: u64) -> Option<(u64, u64, String, u64, u32)> 
 
 fn note_write(queue: &str, addr: u64, value: u64, at: u64) {
     super::homes::cpu_written(addr, 8);
-    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
+    if waited_contains(addr & !7) {
         let mut g = LABEL_WRITES.lock();
         let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
         // A repeated value refreshes its time: counters several queues
@@ -1657,6 +1747,27 @@ pub static LATCHED: AtomicU64 = AtomicU64::new(0);
 pub static PAR_COSTED: AtomicU64 = AtomicU64::new(0);
 /// Batches the graphics queue ended for `tune split_every` (diagnostics).
 pub static SPLITS: AtomicU64 = AtomicU64::new(0);
+/// Serial graphics batches submitted early, the GPU done with the queue's work
+/// (`Cp::split_if_idle`): [batches, commands in them].
+pub static IDLE_SPLITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `DS_IDLE_SPLIT`: the fewest commands of an early-submitted batch (`Cp::split_if_idle`; 4
+/// and 8 measured no better than 16 at the benchmark spot, 2026-12-03). Default 16 on Linux, off
+/// elsewhere (not measured there).
+fn idle_split_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_IDLE_SPLIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cfg!(target_os = "linux") { 16 } else { 0 }))
+}
+
+/// The early submissions' clause of the status ("" without any).
+fn idle_split_line() -> String {
+    let n = IDLE_SPLITS[0].load(Ordering::Relaxed);
+    if n == 0 {
+        return String::new();
+    }
+    format!("    graphics batches submitted early, the GPU done with the queue's work (`DS_IDLE_SPLIT`, 0 off): {n} ({:.1} commands each)\n", IDLE_SPLITS[1].load(Ordering::Relaxed) as f64 / n as f64)
+}
+
 /// Sleeps of label waits on their label's address (diagnostics).
 pub static WAKE_SLEEPS: AtomicU64 = AtomicU64::new(0);
 
@@ -1691,7 +1802,7 @@ fn latch_waits(addr: u64, bytes: u64) {
 /// for 1 at 0x11d37ff7e0, which acb0x20's GPU-side write had set ("recorded
 /// writes none").
 pub(super) fn gpu_label_written(queue: &str, addr: u64, value: u64, bytes: u8) {
-    if WAITED.lock().as_ref().is_some_and(|w| w.contains(&(addr & !7))) {
+    if waited_contains(addr & !7) {
         let mut g = LABEL_WRITES.lock();
         let h = g.get_or_insert_with(HashMap::new).entry(addr).or_default();
         match h.back_mut() {
@@ -1763,6 +1874,30 @@ thread_local! {
 static LABEL_LOG: parking_lot::Mutex<std::collections::VecDeque<LabelEvent>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
 static WAITED: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
 
+/// A filter in front of `WAITED`: one bit per hash of a label's address, set when it is
+/// inserted (never cleared while the set keeps it). A clear bit answers "never waited on"
+/// without the set's lock, which every command processor took for each of these questions
+/// (~0.4% of the graphics CP's time at a Boletarian Palace save, 2026-11-29).
+static WAITED_BITS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+fn waited_bit(a: u64) -> (usize, u64) {
+    let h = ((a >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize;
+    (h >> 6, 1u64 << (h & 63))
+}
+
+/// Whether `a` (8-byte aligned) is in `WAITED`: the filter first, the set's lock only on a hit.
+fn waited_contains(a: u64) -> bool {
+    let (w, b) = waited_bit(a);
+    WAITED_BITS[w].load(Ordering::Acquire) & b != 0 && WAITED.lock().as_ref().is_some_and(|s| s.contains(&a))
+}
+
+/// Records `a` (8-byte aligned) in `WAITED` and its filter bit.
+fn waited_insert(a: u64) {
+    WAITED.lock().get_or_insert_with(HashSet::new).insert(a);
+    let (w, b) = waited_bit(a);
+    WAITED_BITS[w].fetch_or(b, Ordering::Release);
+}
+
 /// Extra write-side evidence for a stalled label. Keep exact addresses (including
 /// the high dword) and retain no handles or pointers that need dereferencing.
 pub(super) fn label_audit_on() -> bool {
@@ -1800,7 +1935,7 @@ fn label_audit_report(addr: u64, submitted: Option<Instant>, poll: Instant) -> S
 /// Whether a command processor of ours has waited on the label at `a`
 /// (WAIT_REG_MEM on memory: `tune fe2_cpw_waited`).
 pub(super) fn cp_waited(a: u64) -> bool {
-    WAITED.lock().as_ref().is_some_and(|w| w.contains(&(a & !7)))
+    waited_contains(a & !7)
 }
 
 /// Label values deferred CP writes will store: address -> (batch sequence,
@@ -1832,6 +1967,8 @@ pub static EPOCH_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 /// a counter's value, gone past].
 pub static QUIET_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub static MDI_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// DRAW_INDIRECT packets drawn with arguments the GPU reads (`Cp::draw_indirect_gpu`).
+pub static DI_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub static MDI_COUNT_FROM_MEMORY: AtomicU64 = AtomicU64::new(0);
 /// Indexed indirect draws whose arguments ran past the bound index buffer
 /// (`Cp::checked_index_args`): [dropped, drawn as read again].
@@ -1886,7 +2023,7 @@ const LABEL_LOG_CAP: usize = 1 << 15;
 
 fn label_event(queue: &str, kind: u8, addr: u64, value: u64, reference: u64, packet: u64) {
     let a = addr & !7;
-    if kind == b'W' && !WAITED.lock().as_ref().is_some_and(|w| w.contains(&a)) {
+    if kind == b'W' && !waited_contains(a) {
         return;
     }
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -2967,7 +3104,8 @@ impl Cp {
             if command {
                 if let Some(v) = self.chunk_costs.as_mut() {
                     let now = unsafe { core::arch::x86_64::_rdtsc() };
-                    v.push(now.wrapping_sub(last).min(u32::MAX as u64) as u32);
+                    let c = now.wrapping_sub(last);
+                    v.push(c.min(u32::MAX as u64) as u32);
                     last = now;
                 }
             }
@@ -2999,6 +3137,17 @@ impl Cp {
             }
         }
         if matches!(opc, op::WAIT_REG_MEM | op::WAIT_REG_MEM64) && !self.compute && self.main_gfx {
+            // `DS_PROMISE_FIRST`: an unfinished writer's promise decides it before the label is
+            // read (1: the run ends here, the CP takes it; 2: passed, its worker orders after it).
+            let pf = promise_first();
+            if pf != 0 {
+                if let Some((a, wide, func, reference, mask)) = wait_fields(opc, p) {
+                    if promised(a, wide, func, mask, reference).is_some() {
+                        PROMISE_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                        return (pf >= 2).then_some(RUN_PASS_WAIT);
+                    }
+                }
+            }
             // (Read as `wait` reads it.)
             let a = addr64(p(1), p(2));
             if valid(a, 8) {
@@ -3133,7 +3282,7 @@ impl Cp {
     /// that holds in guest memory now or on a value a WRITE_DATA earlier in
     /// the run writes (`writes`: label, value, bytes).
     fn compute_pass(&mut self, opc: u32, n: u64, p: &dyn Fn(u64) -> u32, writes: &[(u64, u64, u8)]) -> Option<u8> {
-        if !self.compute || !super::fe2::on() {
+        if !super::fe2::on() || !self.compute {
             return None;
         }
         match opc {
@@ -3330,6 +3479,7 @@ impl Cp {
     /// Run::id`; 0: none): uploads the run's parts share (`Exec::
     /// fe2_share`).
     pub fn fe2_set_run(&mut self, run: u64, chunk: usize) {
+        super::cpu_profile::set_in_run(run != 0);
         if let Some(e) = self.exec.as_mut() {
             e.fe2_run = (run, chunk.min(super::fe2::RUN_CHUNKS as usize + 1) as u32);
         }
@@ -3643,6 +3793,9 @@ impl Cp {
         // the tessellation preparation's arguments, FINDINGS.md; captures
         // and interpreter checks read them here).
         let gpu_dispatch_args = super::tune::gpu_indirect() && !super::capture::capturing() && !super::verify::enabled() && !(super::exec::enabled() && super::emucheck::wanted(self));
+        let gpu_mdi_args = gpu_mdi() && super::tune::cpu_args_base() && !super::capture::capturing() && super::exec::enabled() && super::fe2::on() && super::vk::try_ctx().is_some_and(|c| c.draw_parameters);
+        let gpu_di_args = gpu_mdi_args && gpu_di();
+        let gpu_dii_args = gpu_mdi_args && gpu_dii();
         // The run's signature: its packet headers (opcode and size), the
         // same when the title records the same pass again.
         let mut sig = 0xcbf2_9ce4_8422_2325u64;
@@ -3692,8 +3845,18 @@ impl Cp {
             if is_command(opc) || self.run_multi(opc) {
                 ends.push(next);
                 match opc {
+                    // Non-indexed records the chunks let the GPU read (`DS_GPU_DI`,
+                    // `draw_indirect_gpu`): no wait here when the packet alone shows they may
+                    // (a chunk whose draw then needs them on the CPU waits for them itself).
+                    op::DRAW_INDIRECT if gpu_di_args && p(1) & 0xFFFF == 0 && (p(1) >> 16 == 0 || (0x8C..0x8C + 32).contains(&(p(1) >> 16))) => {}
                     op::DRAW_INDIRECT => args.push((draw_base + p(0) as u64, 16)),
+                    // Indexed single records (`DS_GPU_DII`, `draw_index_indirect_gpu`): the same.
+                    op::DRAW_INDEX_INDIRECT if gpu_dii_args && p(1) & 0xFFFF == 0 && (p(1) >> 16 == 0 || (0x8C..0x8C + 32).contains(&(p(1) >> 16))) => {}
                     op::DRAW_INDEX_INDIRECT => args.push((draw_base + p(0) as u64, 20)),
+                    // Indexed records the chunks let the GPU read
+                    // (`DS_GPU_MDI`, `draw_indirect_multi`): no wait here
+                    // either, when the packet alone shows they qualify.
+                    op::DRAW_INDEX_INDIRECT_MULTI if gpu_mdi_args && p(3) & (1 << 30) == 0 && !(p(3) & (1 << 31) != 0 && p(3) & 0xFFFF != 0) && p(1) & 0xFFFF == 0 && (p(2) & 0xFFFF == 0 || (0x8C..0x8C + 32).contains(&(p(2) & 0xFFFF))) => {}
                     op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
                         // Its count (from memory) and its records at their
                         // largest count.
@@ -3935,15 +4098,14 @@ impl Cp {
         let scan = self.plan_scan(f, from, end);
         let n = scan.ends.len();
         let par_min = super::par::graphics_min();
-        let chunk_min = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
-        let chunks = ((super::par::workers() + 1) * super::par::split()).min(n / chunk_min);
+        let whole = self.main_gfx && !self.compute && super::par::whole_run() && scan.pure_direct();
+        let (chunks, chunk_min) = gfx_chunks(n, par_min, super::par::recorders(super::par::workers(), whole) * super::par::split());
         if n < par_min || chunks < 2 {
             self.par_skip = (end, scan.run_end);
             self.par_skip_n = n;
             return false;
         }
         let start = self.chunk_state();
-        let whole = self.main_gfx && !self.compute && super::par::whole_run() && scan.pure_direct();
         let chunks = self.plan_chunks(f, from, &scan.ends, scan.run_end, n, chunks, chunk_min, scan.sig, false, false, whole);
         self.pre_plan = Some(Box::new(PrePlan { from, end, buf: self.cur_buf, sub: self.sub_index, start, scan, chunks }));
         PLAN_AHEAD[0].fetch_add(1, Ordering::Relaxed);
@@ -3975,7 +4137,7 @@ impl Cp {
         let _cpu = super::cpu_profile::scope(super::cpu_profile::Part::Parallel);
         let _detail = super::timeline::detail("record: parallel planning");
         let mut lap = PlanLaps(super::tune::cp_classes().then(Instant::now));
-        let k = if self.compute { compute_workers() } else { super::par::workers() };
+        let k = if self.compute { compute_workers_for(&self.name) } else { super::par::workers() };
         // Inside a stretch past a label wait (`held_runs_ok`): a held run (`par::Run::held`).
         let held_run = self.held.is_some();
         // A plan made ahead at the stop "next run" (`plan_ahead`), taken when it is this run's.
@@ -3991,8 +4153,12 @@ impl Cp {
         let n = ends.len();
         super::par::note_run(n, why, self.compute);
         let par_min = if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() };
-        let chunk_min = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
-        let chunks = ((k + 1) * super::par::split()).min(n / chunk_min);
+        let (chunks, chunk_min) = if self.compute {
+            let cm = (par_min / 3).clamp(16, PAR_CHUNK_MIN);
+            (((k + 1) * super::par::split()).min(n / cm), cm)
+        } else {
+            gfx_chunks(n, par_min, super::par::recorders(k, whole) * super::par::split())
+        };
         // (A held run's parts within its stretch's share: `fe2::RUN_CHUNKS`.)
         let chunks = if held_run { chunks.min((super::fe2::RUN_CHUNKS as usize).saturating_sub(self.past_wait.as_deref().map_or(0, |w| w.part as usize) + 2)) } else { chunks };
         if n < par_min || chunks < 2 || (held_run && n < super::tune::held_min()) {
@@ -4056,7 +4222,13 @@ impl Cp {
         // the image's first use in program order, so each stopped its chunk:
         // ~4 times per frame in the courtyard). The run's start is a
         // synchronization point; the clear lands before every use in it.
-        let clears = super::images::with(|im| im.pending_clear_keys());
+        // The graphics queue's runs only: the title's metadata fills are on that queue, and a
+        // compute queue's run has no place in their order. One planned between the main depth's
+        // fill and its first draws took that clear into its own batch: the graphics queue had
+        // none left to apply and tested its first draws against the last frame's depth, so the
+        // character, gates and loose objects were missing for a frame (1-1's Start at 60 fps,
+        // ~1.5% of its frames, 2026-12-15).
+        let clears = if self.compute { Vec::new() } else { super::images::with(|im| im.pending_clear_keys()) };
         if !clears.is_empty() {
             if let Some(e) = self.exec.as_mut() {
                 e.resolve_fast_clears(&clears);
@@ -4122,7 +4294,7 @@ impl Cp {
         lap.mark(4);
         let mut workers = Vec::new();
         for i in 0..k.min(starts.len()) {
-            match self.par_pool.worker(i, &self.name, self.compute) {
+            match self.par_pool.worker(i, &self.name, self.compute, k) {
                 Some(w) => workers.push(w),
                 None => break,
             }
@@ -4169,6 +4341,16 @@ impl Cp {
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
         run.timed = true;
+        if super::par::affine() {
+            let nw = workers.len().min(64);
+            let mut owned = vec![0u64; nw];
+            for i in 0..nw.min(starts.len()) {
+                if workers[i].idle() {
+                    owned[i] |= 1 << i;
+                }
+            }
+            run.owned = owned;
+        }
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
         run.passed_waits = std::sync::Arc::from(approved);
@@ -4212,7 +4394,7 @@ impl Cp {
         for w in &workers {
             w.give(run.clone());
         }
-        self.par_pool.wake();
+        self.par_pool.wake_given(&workers);
         lap.mark(10);
         super::par::RUNS.fetch_add(1, Ordering::Relaxed);
         super::par::CHUNKS.fetch_add(starts.len() as u64, Ordering::Relaxed);
@@ -4728,6 +4910,8 @@ impl Cp {
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
         } {
             Some("images with pending clears or reloads")
+        } else if e.held_stores_moved() {
+            Some("images changed where a storage image was bound")
         } else if let Some((_, why)) = needs.filter(|&(n, _)| e.past_checks_want() < n && !e.past_current_for(n) && !audit && !(super::tune::past_repair() && e.past_repair())) {
             Some(why)
         } else if super::tune::past_drop() {
@@ -4949,6 +5133,8 @@ impl Cp {
             super::images::with(|im| im.clears_pending(&keys) || im.overwrites_pending(&keys))
         } {
             Some("images with pending clears or reloads")
+        } else if e.held_stores_moved() {
+            Some("images changed where a storage image was bound")
         } else if super::tune::past_drop() {
             Some("dropped (past_drop)")
         } else {
@@ -5227,7 +5413,7 @@ impl Cp {
         const WAIT_SCAN_MAX: usize = 1024;
         let t0 = Instant::now();
         // Runs this command processor would split among parallel workers.
-        let par_min = if !whole && f.words.is_empty() && !super::capture::capturing() && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) {
+        let par_min = if !whole && f.words.is_empty() && !super::capture::capturing() && (if self.compute { compute_workers_for(&self.name) > 0 } else { super::par::workers() > 0 }) {
             if self.compute { (super::tune::par_min_compute() as usize).max(super::par::floor()) } else { super::par::graphics_min() }
         } else {
             usize::MAX
@@ -5855,9 +6041,29 @@ impl Cp {
         Ok(false)
     }
 
+    /// The graphics queue's serial batch goes to the GPU before its end when the GPU has
+    /// completed every batch the queue submitted and it holds `DS_IDLE_SPLIT` commands (16
+    /// by default; 0: never): the GPU starts on them while the rest is recorded. (Not within
+    /// its own first chunk of a parallel run: tried 2026-12-03, P107, 57.4 vs 57.8 fps.)
+    fn split_if_idle(&mut self) {
+        let min = idle_split_min();
+        if min == 0 || !self.main_gfx || self.par.is_some() || self.past.is_some() || self.past_wait.is_some() || self.held.is_some() || self.rewind.is_some() {
+            return;
+        }
+        if let Some(e) = self.exec.as_mut() {
+            let n = e.serial_batch_len();
+            if n >= min && e.submitted_done() && !e.submit_requested() {
+                IDLE_SPLITS[0].fetch_add(1, Ordering::Relaxed);
+                IDLE_SPLITS[1].fetch_add(n as u64, Ordering::Relaxed);
+                e.submit_for("idle");
+            }
+        }
+    }
+
     /// Diagnostics (`tune split_every`): ends the graphics queue's batch
     /// after every N commands recorded serially.
     fn split_if_due(&mut self) {
+        self.split_if_idle();
         let n = super::tune::split_every();
         if n == 0 || self.compute || self.par.is_some() {
             return;
@@ -6026,11 +6232,11 @@ impl Cp {
             }
         }
         let _full = FullLap(laps);
-        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16) });
+        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16), gpu_args: None });
         if self.last_draw == super::exec::NEEDS_CPU_ARGS {
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
-            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None });
+            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, gpu_args: None });
             return std::mem::take(&mut self.last_draw).into_owned();
         }
         self.repeat_ok = super::tune::draw_repeat() && self.exec.as_ref().is_some_and(|e| e.repeat_ready());
@@ -6151,6 +6357,63 @@ impl Cp {
     /// enable; count; count address lo/hi; stride; initiator. Each draw gets
     /// its base vertex, start instance and draw index in the user SGPRs the
     /// packet names. Returns the outcome summary.
+    /// DRAW_INDEX_INDIRECT whose record (20 bytes at `a`) GPU work still writes, drawn with the
+    /// GPU reading it (`DS_GPU_MDI=1`, as `draw_indirect_multi` does for multi-draws): no base-vertex
+    /// word, the start instance through gl_BaseInstance or the record's first instance. None: not
+    /// taken (the caller reads the record).
+    fn draw_index_indirect_gpu(&mut self, a: u64, locs: u32) -> Option<String> {
+        if !gpu_mdi() || self.index_count == 0 || !super::fe2::on() || super::capture::capturing() || !super::fe2::in_span(a, 20) {
+            return None;
+        }
+        let (vtx_loc, inst_loc) = (locs & 0xFFFF, locs >> 16);
+        let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
+        if vtx_loc != 0 || !(inst_loc == 0 || self.cpu_args_base_ok(vtx_loc, inst_loc)) {
+            return None;
+        }
+        let sz = self.index_size()?;
+        if !self.exec.as_mut().is_some_and(|e| e.args_written(&[(a, 20)])) {
+            return None;
+        }
+        const GS_USER_DATA: u32 = 0x8C;
+        self.draw(super::exec::DrawArgs { count: self.index_count, instances: 1, index: Some((self.index_base, sz)), base_vertex: Some(0), first_instance: 0, base_inst: (inst_loc != 0).then(|| (inst_loc - GS_USER_DATA) as u16), gpu_args: Some((a, 1, 20)) });
+        if self.last_draw == super::exec::NEEDS_CPU_ARGS {
+            self.last_draw = Default::default();
+            return None;
+        }
+        MDI_DRAWS.fetch_add(1, Ordering::Relaxed);
+        Some(format!("drawn with arguments the GPU reads ({})", std::mem::take(&mut self.last_draw)))
+    }
+
+    /// DRAW_INDIRECT (not indexed) whose record GPU work or a deferred CP write still writes
+    /// (`gpu_di`): drawn with vkCmdDrawIndirect from front end 2's mirror, the GPU reading the
+    /// vertex count, instance count, first vertex and first instance, instead of the command
+    /// processor waiting for that work; as the CPU path draws them (first vertex and instance as
+    /// Vulkan's), so only without a base-vertex location, and with a start-instance location only
+    /// through gl_BaseInstance (`cpu_args_base_ok`). Walking at the benchmark save point the graphics
+    /// CP waited ~1-2 ms at a time for queue 0x50's batches writing such records, and a parallel
+    /// run's planning for all of its records at once (P526f trace, 2026-12-03).
+    fn draw_indirect_gpu(&mut self, a: u64, locs: u32) -> Option<String> {
+        if !gpu_di() || !super::fe2::on() || super::capture::capturing() || !super::fe2::in_span(a, 16) {
+            return None;
+        }
+        let (vtx_loc, inst_loc) = (locs & 0xFFFF, locs >> 16);
+        let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
+        if vtx_loc != 0 || !(inst_loc == 0 || self.cpu_args_base_ok(vtx_loc, inst_loc)) {
+            return None;
+        }
+        if !self.exec.as_mut().is_some_and(|e| e.args_written(&[(a, 16)])) {
+            return None;
+        }
+        const GS_USER_DATA: u32 = 0x8C;
+        self.draw(super::exec::DrawArgs { count: 1, instances: 1, index: None, base_vertex: Some(0), first_instance: 0, base_inst: (inst_loc != 0).then(|| (inst_loc - GS_USER_DATA) as u16), gpu_args: Some((a, 1, 16)) });
+        if self.last_draw == super::exec::NEEDS_CPU_ARGS {
+            self.last_draw = Default::default();
+            return None;
+        }
+        DI_DRAWS.fetch_add(1, Ordering::Relaxed);
+        Some(format!("drawn with arguments the GPU reads ({})", std::mem::take(&mut self.last_draw)))
+    }
+
     fn draw_indirect_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> String {
         let (vtx_loc, inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
         let inst_loc = if inst_loc != 0 { inst_loc } else { self.instance_offset_loc() };
@@ -6177,6 +6440,34 @@ impl Cp {
             if ta != 0 && first & !0xFFF == ta & !0xFFF {
                 let w: Vec<u32> = (0..(count.min(4) as u64 * stride / 4).max(5)).map(|k| first + 4 * k).filter(|&x| valid(x, 4)).map(|x| unsafe { rd32(x) }).collect();
                 crate::info!("trace args {first:#x} [{}] for flip {}: multi ({count_src}, stride {stride}) {w:?} vs {:#x}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, super::shaders::ngg_addr(self));
+            }
+        }
+        // Indexed records GPU work still writes: read by the GPU
+        // (`DS_GPU_MDI=1`, `DrawArgs::gpu_args`) instead of waiting for that
+        // work. Each record's start instance through gl_BaseInstance (no
+        // base-vertex or draw-index word), the whole index buffer bound.
+        if gpu_mdi() && indexed && super::FRAMES.load(Ordering::Relaxed) > 2000 {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 30 {
+                let first = self.draw_indirect_base + p(0) as u64;
+                crate::info!("gpu[{}]: mdi at {first:#x}: count {count} (from memory {}), id {id_enable}/{id_loc:#x}, vtx {vtx_loc:#x}, inst {inst_loc:#x}, index_count {}, base ok {}, par {}, stride {stride}", self.name, p(3) & (1 << 30) != 0, self.index_count, self.cpu_args_base_ok(vtx_loc, inst_loc), self.par.is_some());
+            }
+        }
+        if indexed && count > 0 && p(3) & (1 << 30) == 0 && !(id_enable && id_loc != 0) && gpu_mdi() && self.index_count != 0 && super::fe2::on() && !super::capture::capturing() && vtx_loc == 0 && (inst_loc == 0 || self.cpu_args_base_ok(vtx_loc, inst_loc)) {
+            let first = self.draw_indirect_base + p(0) as u64;
+            let n = count.min(1 << 16);
+            let bytes = (n as u64 - 1) * stride + rec;
+            let sz = self.index_size();
+            let pending = super::fe2::in_span(first, bytes) && stride % 4 == 0 && stride >= rec && self.exec.as_mut().is_some_and(|e| e.args_pending(&[(first, bytes)]));
+            if let (true, Some(sz)) = (pending, sz) {
+                const GS_USER_DATA: u32 = 0x8C;
+                self.draw(super::exec::DrawArgs { count: self.index_count, instances: 1, index: Some((self.index_base, sz)), base_vertex: Some(0), first_instance: 0, base_inst: (inst_loc != 0).then(|| (inst_loc - GS_USER_DATA) as u16), gpu_args: Some((first, n, stride as u32)) });
+                if self.last_draw != super::exec::NEEDS_CPU_ARGS {
+                    MDI_DRAWS.fetch_add(n as u64, Ordering::Relaxed);
+                    let outcome = std::mem::take(&mut self.last_draw).into_owned();
+                    return format!("{n} draws with arguments the GPU reads ({outcome})");
+                }
+                self.last_draw = Default::default();
             }
         }
         // So may the arguments.
@@ -6208,9 +6499,9 @@ impl Cp {
                 w
             };
             let (args, bv, si) = if indexed {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])
+                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, gpu_args: None }, w[3], w[4])
             } else {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3])
+                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu_args: None }, w[2], w[3])
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);
@@ -6512,7 +6803,7 @@ impl Cp {
                     None => break,
                 }
             }
-            if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers() > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
+            if self.par.is_none() && !skip && is_command(opcode) && h & 1 == 0 && f.words.is_empty() && !f.live && self.exec.is_some() && (self.held.is_none() || self.held_runs_ok()) && (if self.compute { compute_workers_for(&self.name) > 0 } else { super::par::workers() > 0 }) && !super::capture::capturing() {
                 let t = class_start(classes);
                 self.par_plan(&f, cur, end);
                 class_end(7, t);
@@ -6935,9 +7226,9 @@ impl Cp {
                 let mut multi: Option<String> = None;
                 let mut indirect: Option<String> = None;
                 let args = match opcode {
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None }),
-                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None }),
+                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, gpu_args: None }),
+                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu_args: None }),
+                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, gpu_args: None }),
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
                         // Arguments may have been written by earlier GPU work.
                         let a = self.draw_indirect_base + p(0) as u64;
@@ -6948,6 +7239,12 @@ impl Cp {
                             let w = unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] };
                             crate::info!("trace args {a:#x} [{}] for flip {}: {w:?} vs {:#x} ps {:#x} locs {:#x} repeat_ok {}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, super::shaders::ngg_addr(self), super::shaders::ps_addr(self), p(1), self.repeat_ok);
                         }
+                        // A record GPU work still writes: read by the GPU (`DS_GPU_MDI`).
+                        let gpu = if opcode == op::DRAW_INDEX_INDIRECT { self.draw_index_indirect_gpu(a, p(1)) } else { self.draw_indirect_gpu(a, p(1)) };
+                        if let Some(out) = gpu {
+                            multi = Some(out);
+                            None
+                        } else {
                         let laps = (!self.compute && super::tune::cp_classes()).then(|| {
                             IDRAW_GROUP.with(|g| g.set(if !self.main_gfx { 2 } else if self.past_wait.is_some() { 1 } else { 0 }));
                             Instant::now()
@@ -6969,7 +7266,7 @@ impl Cp {
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
-                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None }, w[2], w[3]))
+                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, gpu_args: None }, w[2], w[3]))
                         } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             if super::verify::args_check_on() {
                                 self.args_checked = Some((a, w));
@@ -6991,7 +7288,7 @@ impl Cp {
                                     multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
                                     None
                                 }
-                                sz => sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None }, w[3], w[4])),
+                                sz => sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, gpu_args: None }, w[3], w[4])),
                             }
                         } else {
                             None
@@ -7010,6 +7307,7 @@ impl Cp {
                             }
                             a
                         })
+                        }
                     }
                     op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI => {
                         multi = Some(self.draw_indirect_multi(opcode == op::DRAW_INDEX_INDIRECT_MULTI, p));
@@ -7655,12 +7953,31 @@ impl Cp {
             crate::error!("gpu[{}]: WAIT_REG_MEM on {a:#x} outside guest memory", self.name);
             return Flow::Next;
         }
+        // `DS_PROMISE_FIRST`: the graphics queue takes an unfinished writer's promise before
+        // reading the label (`before_fetch` would wait for that writer first).
+        if promise_first() != 0 && !self.compute {
+            if let Some((seq, by_cpu, epoch)) = promised(a, wide, func, mask, reference) {
+                if let Some(e) = self.exec.as_mut() {
+                    waited_insert(a & !7);
+                    e.depend_on(seq, by_cpu);
+                    PROMISED.fetch_add(1, Ordering::Relaxed);
+                    PROMISE_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                    self.last_wait_func = func;
+                    self.last_wait_kind = b'P';
+                    self.last_wait_epoch = epoch;
+                    let v0 = if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
+                    label_event(&self.name, b'P', a, v0, reference, at);
+                    self.last_wait_gpu = true;
+                    return Flow::Next;
+                }
+            }
+        }
         // The label is read from guest memory: as for command buffers
         // (`before_fetch`), no home for reads goes over it, and GPU-written
         // parts of one already there are written back first.
         self.before_fetch(a, 8);
         let read = move || if wide { unsafe { rd64(a) } } else { (unsafe { rd32(a) }) as u64 };
-        WAITED.lock().get_or_insert_with(HashSet::new).insert(a & !7);
+        waited_insert(a & !7);
         self.last_wait_gpu = false;
         self.last_wait_kind = b'-';
         self.last_wait_func = func;
@@ -7762,7 +8079,8 @@ impl Cp {
             self.last_wait_kind = b'G';
             return self.past_wait_start(control, a, wide, reference, mask, at);
         }
-        if let Some(why) = self.past_wait_not(a) {
+        let not_past = self.past_wait_not(a);
+        if let Some(why) = not_past {
             note_why(&PAST_WAIT_NOT, why);
         }
         label_event(&self.name, b'S', a, v0, reference, at);
@@ -7845,13 +8163,13 @@ impl Cp {
         let counter_moved = std::cell::Cell::new(false);
         let history_moved = std::cell::Cell::new(false);
         let submitted_at = self.submitted_at;
+        // (Checked again once the wait has stalled, when one step on may pass too.)
+        let waited_from = Instant::now();
+        let counter_stalled = std::cell::Cell::new(false);
         // (`DS_TIMELINE_ON_CPWAIT=<n>`: the first n waits of the graphics CP of 10 ms or more on
         // a compute queue's label start a timeline of the next flips, `timeline`.)
         let cpwait_capture = self.name == "gpu-gfx" && gpu_label && cpwait_captures_left();
         let captured = std::cell::Cell::new(false);
-        // (Checked again once the wait has stalled, when one step on may pass too.)
-        let waited_from = Instant::now();
-        let counter_stalled = std::cell::Cell::new(false);
         let r = self.poll_until_wake(
             at,
             &what,
@@ -7872,7 +8190,6 @@ impl Cp {
                             // A write can land between the first missed_write check and
                             // ACTIVE_WAITS registration, then be reset. Recheck history,
                             // not only counters: a 0/1 flag is deliberately no counter.
-                            // (Once stalled, a counter one step on may pass too.)
                             let missed = new_writes && submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since));
                             history_moved.set(missed);
                             let counter = !missed && counter_passed(a, wide, func, mask, reference, stalled);
@@ -8251,7 +8568,7 @@ mod tests {
     #[test]
     fn late_flag_write_between_check_and_registration_is_observable() {
         let addr = 0x39003900;
-        WAITED.lock().get_or_insert_with(HashSet::new).insert(addr);
+        waited_insert(addr);
         let since = Instant::now();
         assert!(!missed_write(addr, false, 3, u32::MAX as u64, 1, since));
         // No active waiter yet; the GPU writes and the title resets the word.
@@ -8426,4 +8743,53 @@ mod whole_run_tests {
         s.cp_writes.push((1, 2, 4)); assert!(!s.pure_direct()); s.cp_writes.clear();
         s.sync = true; assert!(!s.pure_direct());
     }
+}
+
+/// Indexed multi-draws whose records GPU work still writes are drawn with the
+/// GPU reading the records (`Cp::draw_indirect_multi`): `DS_GPU_MDI=1` on, `=0` off, unset
+/// `MDI_DEFAULT` (NVIDIA on Windows, where every desktop measurement ran with it; AMD on Linux
+/// sets the variable, `linux_main::LINUX_AMD_DEFAULTS`).
+pub(crate) fn gpu_mdi() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_GPU_MDI").ok().as_deref().map(str::trim) {
+        Some(v) => v == "1",
+        None => MDI_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// `gpu_mdi`'s default, set by `vk` before the first command.
+pub(crate) static MDI_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Non-indexed DRAW_INDIRECT records GPU work still writes are drawn with the GPU reading them
+/// too (`Cp::draw_indirect_gpu`): `DS_GPU_DI=1`, with `DS_GPU_MDI=1`.
+/// Off by default except on Linux with AMD graphics (`linux_main::LINUX_AMD_DEFAULTS`): walking at the benchmark save point it took ~6,200 draws a run off the CPU and
+/// a quarter of the graphics CP's waits for other queues, and was level (P529, four interleaved
+/// rounds: 57.45 fps, 1% low 40.1 against 57.58 / 39.8 without; save walking 59.0 both).
+pub(crate) fn gpu_di() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gpu_mdi() && std::env::var("DS_GPU_DI").ok().as_deref() == Some("1"))
+}
+
+/// A parallel run's planning leaves out the indexed DRAW_INDEX_INDIRECT records whose packets
+/// show the chunks may let the GPU read them (`Cp::draw_index_indirect_gpu`, which `DS_GPU_MDI=1`
+/// enables), as `DS_GPU_DI` does for non-indexed ones: `DS_GPU_DII`, with `DS_GPU_MDI=1`; on with
+/// the fusion defaults (Windows with the graphics CP's own core, `exec::fusion_defaults`), `=0`
+/// off, `=1` on elsewhere. The planning otherwise waits for the GPU work writing every record of
+/// the run, after which the chunks find none in flight and read them all on the CPU: walking on
+/// the desktop the graphics CP waited ~1.1 ms a flip in the turn windows for a compute queue's
+/// batch rewriting 0x15000 bytes of records each flip (um-48p, 2026-12-06). A chunk whose draw
+/// needs a record on the CPU waits for it itself. Interleaved walks on the i9-14900KF and RTX 4090
+/// at base clocks (um-50p, four clean pairs): 58.98 fps (58.9-59.1) against 58.70 (58.5-58.8),
+/// frame time lost over 16.7 ms 454 ms against 517 a 20 s walk; 1% low 40.3 against 41.0, the
+/// mean of the slowest 1% level (29.6 ms against 30.1).
+pub(crate) fn gpu_dii() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        gpu_mdi()
+            && match std::env::var("DS_GPU_DII").ok().as_deref().map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => super::exec::fusion_defaults(),
+            }
+    })
 }
