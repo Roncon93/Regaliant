@@ -97,8 +97,10 @@ pub(super) struct LeanPlan {
     dim3: u64,
     dim2: (u64, u64),
     cmp: u64,
-    /// The plan supports the lean path (no image tables, no errors).
+    /// The plan supports the lean path (no errors).
     ok: bool,
+    /// It has image tables (`join_items` leaves them to the full path).
+    tables: bool,
     hints: Cell<[u32; 3]>,
     trs: RefCell<Vec<TrEntry>>,
     /// The next entry `learn` replaces when `trs` is full.
@@ -114,11 +116,16 @@ pub(super) struct LeanPlan {
 /// Translations kept per plan (round robin).
 const TRS_PER_PLAN: usize = 16;
 
-/// Direct-mapped slots of compiled plans per thread.
+/// Direct-mapped slots of compiled plans per thread (the first look; `PLAN_MAP` keeps them all).
 const PLAN_SLOTS: usize = 1024;
 
 thread_local! {
     static PLANS: RefCell<Vec<Option<Rc<LeanPlan>>>> = const { RefCell::new(Vec::new()) };
+    /// Every plan this thread compiled, by key: a plan whose slot another took stays here with
+    /// its translations. (Direct-mapped alone, two programs sharing a slot dropped each other's
+    /// translations: 130-160 full-path preparations a flip on the desktop's walk, 2026-12-06,
+    /// never with a plan's table full.)
+    static PLAN_MAP: RefCell<std::collections::HashMap<u64, Rc<LeanPlan>>> = RefCell::new(std::collections::HashMap::new());
     /// The resource specializations of the preparation in progress (the translation's key).
     static RES_SPECS: RefCell<Vec<ResSpec>> = const { RefCell::new(Vec::new()) };
 }
@@ -127,6 +134,31 @@ thread_local! {
 /// table), fell back (unreadable or unevaluable), fell back (diagnosis), checked, differing,
 /// of those equal at a second lean read, still differing then].
 pub static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Stages this path made in `prepare_stage` after a template miss (`made_late`;
+/// `window_counters`).
+static MADE_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// A stage `prepare_stage` made through this path after its template missed.
+pub(super) fn made_late() {
+    MADE_LATE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// This thread's compiled plan for `key` if it has one: its slot, else `PLAN_MAP` (then the slot).
+fn find_plan(key: u64) -> Option<Rc<LeanPlan>> {
+    let s = slot(key);
+    if let Some(p) = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|p| p.key == key).cloned())) {
+        return Some(p);
+    }
+    let p = PLAN_MAP.with(|m| m.borrow().get(&key).cloned())?;
+    PLANS.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_empty() {
+            t.resize(PLAN_SLOTS, None);
+        }
+        t[s] = Some(p.clone());
+    });
+    Some(p)
+}
 
 fn slot(key: u64) -> usize {
     ((key ^ (key >> 21) ^ (key >> 43)) as usize) & (PLAN_SLOTS - 1)
@@ -180,18 +212,14 @@ fn compile_loads(plan: &Plan, nodes: &mut Vec<(Ptr, Node)>) -> Option<Vec<Load>>
 /// first use; None while the full path has not made the plan).
 fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>> {
     let s = slot(key);
-    let hit = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|p| p.key == key).cloned()));
-    if hit.is_some() {
-        return hit;
+    if let Some(p) = find_plan(key) {
+        return Some(p);
     }
     let plan: Arc<Plan> = super::LOCAL_PLANS.with(|c| c.borrow().get(&key).map(|p| (**p).clone()))?;
     let mut nodes: Vec<(Ptr, Node)> = Vec::new();
     let mut res = Vec::with_capacity(plan.resources.len());
     let mut ok = plan.errors.is_empty();
     for (i, r) in plan.resources.iter().enumerate() {
-        if r.kind == ResKind::ImageTable {
-            ok = false;
-        }
         let first = match r.dwords.first() {
             Some(Prov::Mem(p, off)) => match root_of(p, &mut nodes) {
                 Some(rt) => Some((rt, *off)),
@@ -228,6 +256,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         dim2,
         cmp,
         ok,
+        tables: plan.resources.iter().any(|r| r.kind == ResKind::ImageTable),
         hints: Cell::new(super::READ_HINTS.with(|h| h.borrow().get(&key).copied().unwrap_or([0; 3]))),
         trs: RefCell::new(Vec::new()),
         next: Cell::new(0),
@@ -241,6 +270,7 @@ fn plan_for(key: u64, insts: &[rdna::Inst], stage: Stage) -> Option<Rc<LeanPlan>
         }
         t[s] = Some(lp.clone());
     });
+    PLAN_MAP.with(|m| m.borrow_mut().insert(key, lp.clone()));
     Some(lp)
 }
 
@@ -358,6 +388,44 @@ static CYCLES: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }
 
 thread_local! {
     static CYC_LOCAL: Cell<[(u64, u64); 4]> = const { Cell::new([(0, 0); 4]) };
+    /// Lean preparations not yet added to `STATS[0]` (one shared counter bumped by every
+    /// recording thread at each preparation, as `mem::SPAN_CALLS` was).
+    static SERVED_LOCAL: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Counts a lean preparation made (`STATS[0]`, every 256 per thread).
+#[inline]
+fn note_served() {
+    SERVED_LOCAL.with(|c| {
+        let n = c.get() + 1;
+        if n >= 256 {
+            STATS[0].fetch_add(n as u64, Ordering::Relaxed);
+            c.set(0);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
+/// The lane's counts for the CPU self profile's windows (`cpu_profile`; per-thread sums are
+/// added every 256): preparations by path and their nanoseconds, and why the lane left some.
+pub fn window_counters(out: &mut Vec<(&'static str, u64)>) {
+    let hz = super::super::threadcpu::tsc_hz().max(1.0);
+    let ns = |c: u64| (c as f64 * 1e9 / hz) as u64;
+    let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    out.extend([
+        ("lean preparations", l(&CYCLES[0][1])),
+        ("lean preparation ns", ns(l(&CYCLES[0][0]))),
+        ("full preparations (lane off)", l(&CYCLES[1][1])),
+        ("full preparation ns (lane off)", ns(l(&CYCLES[1][0]))),
+        ("full preparations (lane left)", l(&CYCLES[2][1])),
+        ("full preparation ns (lane left)", ns(l(&CYCLES[2][0]))),
+        ("lane left: unsupported plan", l(&STATS[1])),
+        ("lane left: translation not in table", l(&STATS[2])),
+        ("lane left: unreadable", l(&STATS[3])),
+        ("lane left: diagnosis", l(&STATS[4])),
+        ("made after a template miss", l(&MADE_LATE)),
+    ]);
 }
 
 /// Adds one preparation's cycles to kind `k` (0 lean, 1 the full path with the lane off, 2 the
@@ -367,7 +435,7 @@ pub(super) fn time(k: usize, cycles: u64) {
         let mut v = c.get();
         v[k].0 += cycles;
         v[k].1 += 1;
-        if v[k].1 >= 4096 {
+        if v[k].1 >= 256 {
             CYCLES[k][0].fetch_add(v[k].0, Ordering::Relaxed);
             CYCLES[k][1].fetch_add(v[k].1, Ordering::Relaxed);
             v[k] = (0, 0);
@@ -526,8 +594,45 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
                 resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
             }
             ResKind::ImageTable => {
-                fail(resources, res_addrs);
-                return None;
+                // (As the full path reads one, `shaders::prepare_stage`: entries of 32 bytes
+                // from a V#'s range, or from a pointer as many as its constant-offset loads
+                // read, else up to the first unusable T#.)
+                let len = translate::IMAGE_TABLE_LEN as u64;
+                let (tbase, cnt, stop) = if n == 2 {
+                    let b = w[0] as u64 | ((w[1] as u64) << 32);
+                    match r.extent {
+                        Some(e) => (b, (e / 32).min(len), false),
+                        None => (b, 32.min(len), true),
+                    }
+                } else {
+                    let v = Vsharp::decode(&w);
+                    (v.base, (v.extent() / 32).min(len), false)
+                };
+                let mut entries = Vec::with_capacity(cnt as usize);
+                let mut first: Option<(ImageDim, _)> = None;
+                for k in 0..cnt {
+                    let mut d = [0u32; 8];
+                    let ok = rd.read_into(tbase + 32 * k, &mut d);
+                    let t = Tsharp::decode(&d);
+                    if ok {
+                        super::super::lodstats::note(&t.raw);
+                    }
+                    let dim = ImageDim::from_type(t.ty, t.depth);
+                    let usable = ok && t.base != 0 && super::super::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
+                    if !usable && stop {
+                        break;
+                    }
+                    if usable && first.is_none() {
+                        first = Some((dim.unwrap(), t.format));
+                    }
+                    entries.push(usable.then_some(t));
+                }
+                let Some((dim, format)) = first else {
+                    fail(resources, res_addrs);
+                    return None;
+                };
+                specs.push(ResSpec::Image { dim, class: super::num_class(format), depth: false });
+                resources.push(Resolved::ImageTable(entries));
             }
         }
     }
@@ -543,18 +648,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             }
         }
         if cmp_images != 0 {
-            super::super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
-                        }
-                    }
-                }
-            });
+            cmp_depth = super::decide_depth_views(&resources, &mut specs[..], cmp_images);
         }
     }
     // The translation by template and resource specializations.
@@ -606,9 +700,19 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
         sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
     }
     for (k, r) in resources.iter().enumerate() {
-        if let Resolved::Image(t) = r {
-            sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k] = super::super::lodstats::info(t);
-            super::super::lodstats::note(&t.raw);
+        match r {
+            Resolved::Image(t) => {
+                sgpr_data[te.res_info + translate::RES_INFO_DWORDS as usize * k] = super::super::lodstats::info(t);
+                super::super::lodstats::note(&t.raw);
+            }
+            // (The tables' entries were noted as read.)
+            Resolved::ImageTable(entries) => {
+                let at = (translate::lod_info_offset(&te.tr.plan) + translate::IMAGE_TABLE_LEN * translate::table_slot(&te.tr.plan, k)) as usize;
+                for (j, t) in entries.iter().enumerate().take(translate::IMAGE_TABLE_LEN as usize) {
+                    sgpr_data[at + j] = t.as_ref().map(super::super::lodstats::info).unwrap_or(0);
+                }
+            }
+            _ => {}
         }
     }
     drop(trs);
@@ -642,7 +746,7 @@ fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
     drop(nodes_ref);
     let Reader { reads, words, unread, chain_vals, .. } = rd;
     pool::put_addrs(chain_vals);
-    STATS[0].fetch_add(1, Ordering::Relaxed);
+    note_served();
     let found = Arc::new(Found { insts: insts.clone(), tr, resources, res_addrs, reads, words, unread, data_loads });
     mark(4);
     if phases {
@@ -794,7 +898,7 @@ pub(in crate::gpu) fn join_content() -> u64 {
 pub(in crate::gpu) fn join_items(addr: u64, code_hash: u64, user: &[u32; 16], user_sgprs: u16, user_base: u16, first: &Found, jf: &mut JoinFirst, block: &mut [u32], items: &mut Vec<(usize, Resolved)>, reads: &mut Vec<(u64, u64)>) -> Option<u64> {
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
     let lp = plan_for(plan_key, &first.insts, Stage::Compute)?;
-    if !lp.ok {
+    if !lp.ok || lp.tables {
         return None;
     }
     let trs = lp.trs.borrow();
@@ -936,8 +1040,7 @@ pub(super) fn learn(p: &Prepared, spec: &Spec, tkey: u64) {
         return;
     }
     let plan_key = p.code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
-    let s = slot(plan_key);
-    let Some(lp) = PLANS.with(|t| t.borrow().get(s).and_then(|e| e.as_ref().filter(|q| q.key == plan_key).cloned())) else { return };
+    let Some(lp) = find_plan(plan_key) else { return };
     if !lp.ok {
         return;
     }

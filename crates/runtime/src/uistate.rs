@@ -63,7 +63,6 @@ pub fn menu_depth() -> Option<u64> {
 }
 
 /// Identity of the current menu, for retrying a relay's known offline dialog only.
-#[cfg(target_os = "linux")]
 pub fn top_menu() -> Option<u64> {
     let m = manager()?;
     let n = vec_len(m, 0x1260)?;
@@ -288,10 +287,18 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
                 continue;
             }
             let mut a = c;
+            let t0 = std::time::Instant::now();
             while a < end && a + len <= hi {
                 // (A page the GPU holds, no-access while its newer words are elsewhere: a read
                 // would force its release, about 3,650 a sweep; UI nodes are never there.)
                 if a & 0xFFF == 0 || a == c {
+                    // Memory slow to read (~65 ms a MiB on the Steam machine, twice a sweep,
+                    // 2026-12-08): the lock is given up after 1 ms and the piece goes on from
+                    // here. Unmaps wait for it holding the mapping table, which every GPU
+                    // thread's memory checks wait on (two ~85 ms frames each time a menu screen opened).
+                    if a != c && t0.elapsed() > std::time::Duration::from_millis(1) {
+                        break;
+                    }
                     let page = a & !0xFFF;
                     if crate::hosted::page_held(page) {
                         a = page + 0x1000;
@@ -304,7 +311,8 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
                 a += 8;
             }
             drop(readers);
-            c = end;
+            // (The next piece starts where this one stopped: `end` when read whole.)
+            c = a.min(end);
             tries = 0;
         }
     }

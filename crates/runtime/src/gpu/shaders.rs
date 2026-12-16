@@ -273,7 +273,11 @@ impl<T> std::ops::Deref for Local<T> {
 pub struct Translated {
     pub program_hash: u64,
     pub binding_facts: super::record_opts::BindingFacts,
+    /// The translation's output without its SPIR-V (`out.spirv` is empty): the code is
+    /// `spirv`'s, read through `spirv()` or `full()`.
     pub out: Output,
+    /// The SPIR-V, given up while idle once the translation store holds it (`sweep_spirv`).
+    pub spirv: SpirvSlot,
     pub plan: Arc<Plan>,
     /// Cache key (program hash ^ specialization hash).
     pub key: u64,
@@ -283,6 +287,157 @@ pub struct Translated {
     /// DS_WAVEMASK keys translations by it): the per-thread lookup by a fast
     /// hash compares it.
     pub spec: Spec,
+}
+
+/// A translation's SPIR-V, kept in memory or given up and read again from the translation
+/// store (`trcache`) when a pipeline needs it. Only pipeline creation reads the code; draws
+/// and dispatches read the rest of the record. A long session kept every translation's code
+/// (2.4 GiB of host heap 42 s after a boot, more with every area: swapped out at loads and
+/// faulted back in under the GPU threads' memory checks, P5882 heap census, 2026-12-09).
+pub struct SpirvSlot {
+    words: Mutex<Option<Arc<Vec<u32>>>>,
+    len: usize,
+    /// (plan key, spec hash): where the store holds it; none: never given up.
+    stored_as: Option<(u64, u64)>,
+    /// When it was last read (ms since `spirv_clock`'s start).
+    used: std::sync::atomic::AtomicU64,
+}
+
+impl Clone for SpirvSlot {
+    fn clone(&self) -> Self {
+        SpirvSlot { words: Mutex::new(self.words.lock().clone()), len: self.len, stored_as: self.stored_as, used: std::sync::atomic::AtomicU64::new(self.used.load(std::sync::atomic::Ordering::Relaxed)) }
+    }
+}
+
+fn spirv_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// [given up, read again, their ns, read failures].
+pub(crate) static SPIRV_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+impl SpirvSlot {
+    /// `words` kept (its spare capacity freed); `stored_as`: the store's keys when it may be
+    /// given up.
+    pub fn new(mut words: Vec<u32>, stored_as: Option<(u64, u64)>) -> SpirvSlot {
+        words.shrink_to_fit();
+        SpirvSlot { len: words.len(), words: Mutex::new(Some(Arc::new(words))), stored_as, used: std::sync::atomic::AtomicU64::new(spirv_clock()) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The code: kept, or read again from the store.
+    pub fn get(&self) -> Result<Arc<Vec<u32>>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used.store(spirv_clock(), Relaxed);
+        let mut g = self.words.lock();
+        if let Some(w) = g.as_ref() {
+            return Ok(Arc::clone(w));
+        }
+        let (plan_key, spec_hash) = self.stored_as.ok_or("SPIR-V given up without a store key")?;
+        let t = std::time::Instant::now();
+        let Some(out) = super::trcache::load(plan_key, spec_hash) else {
+            SPIRV_STATS[3].fetch_add(1, Relaxed);
+            return Err(format!("translation {plan_key:016x}-{spec_hash:016x}: its SPIR-V was given up and the store no longer has it"));
+        };
+        let mut words = out.spirv;
+        words.shrink_to_fit();
+        let w = Arc::new(words);
+        *g = Some(Arc::clone(&w));
+        SPIRV_STATS[1].fetch_add(1, Relaxed);
+        SPIRV_STATS[2].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        Ok(w)
+    }
+
+    /// Gives the code up when it was not read for `idle_ms` and the store holds it.
+    fn give_up_idle(&self, now: u64, idle_ms: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some((plan_key, spec_hash)) = self.stored_as else { return false };
+        if now.saturating_sub(self.used.load(Relaxed)) < idle_ms {
+            return false;
+        }
+        let mut g = self.words.lock();
+        if g.is_none() || !super::trcache::stored(plan_key, spec_hash) {
+            return false;
+        }
+        *g = None;
+        SPIRV_STATS[0].fetch_add(1, Relaxed);
+        true
+    }
+
+    fn kept(&self) -> bool {
+        self.words.lock().is_some()
+    }
+}
+
+impl Translated {
+    /// The SPIR-V (read again from the store when it was given up).
+    pub fn spirv(&self) -> Result<Arc<Vec<u32>>, String> {
+        self.spirv.get()
+    }
+
+    /// The whole output, SPIR-V included (a copy: pipeline creation).
+    pub fn full(&self) -> Result<Output, String> {
+        let words = self.spirv()?;
+        let mut o = self.out.clone();
+        o.spirv = (*words).clone();
+        Ok(o)
+    }
+}
+
+/// `DS_SPIRV_IDLE_S` (default 60; 0: kept): kept translations' SPIR-V unread that long is
+/// given up once the translation store holds it, checked every 10 s.
+fn spirv_idle_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("DS_SPIRV_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)) * 1000
+}
+
+/// Starts the sweep of idle SPIR-V (once, with the first kept translation).
+fn start_spirv_sweep() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if spirv_idle_ms() == 0 || !super::trcache::on() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("spirv-sweep".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let all: Vec<Arc<Translated>> = TRANSLATIONS.lock().as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default();
+            let now = spirv_clock();
+            let idle = spirv_idle_ms();
+            for t in &all {
+                t.spirv.give_up_idle(now, idle);
+            }
+        });
+    });
+}
+
+/// The status line's SPIR-V part: kept and given up now, and the store's reads since boot.
+pub(crate) fn spirv_status() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all: Vec<Arc<Translated>> = TRANSLATIONS.lock().as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default();
+    let (mut kept, mut kept_words, mut out, mut out_words) = (0u64, 0u64, 0u64, 0u64);
+    for t in &all {
+        if t.spirv.kept() {
+            kept += 1;
+            kept_words += t.spirv.len() as u64;
+        } else {
+            out += 1;
+            out_words += t.spirv.len() as u64;
+        }
+    }
+    let reads = SPIRV_STATS[1].load(Relaxed);
+    format!(
+        "translations' SPIR-V (`DS_SPIRV_IDLE_S` {} s): {kept} kept ({} MiB), {out} given up ({} MiB); {} give-ups since boot, {reads} read again from the store ({:.2} ms each), {} reads failed",
+        spirv_idle_ms() / 1000,
+        kept_words * 4 >> 20,
+        out_words * 4 >> 20,
+        SPIRV_STATS[0].load(Relaxed),
+        SPIRV_STATS[2].load(Relaxed) as f64 / 1e6 / reads.max(1) as f64,
+        SPIRV_STATS[3].load(Relaxed)
+    )
 }
 
 pub(crate) fn hash_words(w: &[u32]) -> u64 {
@@ -887,11 +1042,58 @@ fn compare_images(plan_key: u64, insts: &[rdna::Inst], plan: &Plan) -> u64 {
     })
 }
 
+/// The depth-view decisions for the images comparison instructions sample (`cmp`, by
+/// resource index; `images::Images::depth_view`) into `specs`, and their mask. From this
+/// thread's key memo when every one holds there; the image cache's lock only on a miss.
+pub(crate) fn decide_depth_views(resources: &[Resolved], specs: &mut [ResSpec], cmp: u64) -> u64 {
+    let mut mask = 0u64;
+    let mut missed = false;
+    for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
+        if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+            if i < 64 && cmp & (1 << i) != 0 {
+                match super::images::depth_view_hit(t) {
+                    Some(d) => {
+                        *depth = d;
+                        mask |= (d as u64) << i;
+                    }
+                    None => {
+                        missed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !missed {
+        return mask;
+    }
+    super::images::with(|im| {
+        let mut mask = 0u64;
+        for (i, (r, s)) in resources.iter().zip(specs.iter_mut()).enumerate() {
+            if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
+                if i < 64 && cmp & (1 << i) != 0 {
+                    *depth = im.depth_view(t);
+                    mask |= (*depth as u64) << i;
+                }
+            }
+        }
+        mask
+    })
+}
+
 /// Whether the depth-view decisions a preparation made for its compared
 /// images still hold (`images::Images::depth_view`).
 pub fn depth_views_hold(p: &Prepared) -> bool {
     if p.cmp_images == 0 || p.images_gen == super::images::GPU_IMAGES_GEN.load(std::sync::atomic::Ordering::Acquire) {
         return true;
+    }
+    // This thread's key memo first; the image cache's lock only on a miss.
+    let hit = p.resources.iter().enumerate().try_fold(true, |ok, (i, r)| match r {
+        Resolved::Image(t) if i < 64 && p.cmp_images & (1 << i) != 0 => super::images::depth_view_hit(t).map(|d| ok && d == (p.cmp_depth & (1 << i) != 0)),
+        _ => Some(ok),
+    });
+    if let Some(ok) = hit {
+        return ok;
     }
     super::images::with(|im| {
         p.resources.iter().enumerate().all(|(i, r)| match r {
@@ -1338,6 +1540,19 @@ fn prep_lap_volume(words: usize, ranges: usize, ptrs: usize, resources: usize) {
     }
 }
 
+/// Stage preparation work for the CPU self profile's windows (`cpu_profile`): [plans analyzed,
+/// their ns, plans a thread took from the shared table (its first use), translations made or
+/// loaded from the store, their ns].
+static PREP_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The preparation counts (`PREP_COUNTS`, the lean lane's) for `cpu_profile`'s windows.
+pub fn window_counters() -> Vec<(&'static str, u64)> {
+    let l = |k: usize| PREP_COUNTS[k].load(std::sync::atomic::Ordering::Relaxed);
+    let mut v = vec![("plans analyzed", l(0)), ("plan analysis ns", l(1)), ("plans from the shared table", l(2)), ("translations made or loaded", l(3)), ("translation ns", l(4))];
+    lean::window_counters(&mut v);
+    v
+}
+
 /// `PREP_PARTS` emptied (`profile reset`).
 pub fn reset_prep_parts() {
     for c in PREP_PARTS.iter().flatten().chain(TMPL_CENSUS.iter().flatten()) {
@@ -1401,8 +1616,9 @@ fn repeat_stats_on() -> bool {
 
 /// A stage's preparation through the lean lane when it is on (`tune lean`, `lean::prepare`),
 /// else (or for what it leaves) through `prepare`; `DS_LEAN_CHECK=1` makes both and compares.
+/// `lean_left`: the call site's lean try from its template already left this preparation.
 #[allow(clippy::too_many_arguments)]
-fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
+fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64, lean_left: bool) -> Result<Prepared, String> {
     if tkey == 0 || !super::tune::lean() || repeat_stats_on() {
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let r = prepare(addr, insts, code_hash, user, spec, tmpl);
@@ -1425,6 +1641,16 @@ fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, 
             lean::learn(p, spec, tkey);
         }
         return b;
+    }
+    // A template that missed (another program or keys in its slot, or made again) skipped the
+    // call site's try: the lane first here, with the translation it may already have. (40-270
+    // full-path preparations a flip found theirs in the lane's table: `learn`'s "present".)
+    if !lean_left {
+        if let Some(r) = lean::prepare(addr, &insts, code_hash, user, spec.stage, spec.user_sgprs, spec.user_base, tkey) {
+            lean::made_late();
+            prep_lap_end();
+            return r;
+        }
     }
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     let r = prepare(addr, insts, code_hash, user, spec, tmpl);
@@ -1998,7 +2224,9 @@ struct CsTmpl {
     lod_measure: bool,
     tune_gen: u64,
     batch_gen: u64,
-    regs: u64,
+    /// The title's shader registrations it holds at (`tmpl_regs_hold`) and its program's own.
+    regs: std::cell::Cell<u64>,
+    reg: u64,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
@@ -2055,6 +2283,42 @@ fn tmpl_way(len: usize, at: impl Fn(usize) -> (u64, u32), addr: u64, set: usize)
     victim
 }
 
+/// Whether a template made at the title's shader registrations `e_regs` (its program's own:
+/// `reg`) holds at `regs`: the same count, or no shader object created at its program's address
+/// since (`program_holds`); then it moves to `regs`. (A creation anywhere made every template
+/// again: ~35k stage preparations in the desktop walk's last 2.5 s, 2026-12-06.)
+fn tmpl_regs_hold(e_regs: &std::cell::Cell<u64>, reg: u64, addr: u64, regs: u64) -> bool {
+    if e_regs.get() == regs {
+        return true;
+    }
+    if program_holds(addr, reg, regs) {
+        e_regs.set(regs);
+        return true;
+    }
+    false
+}
+
+/// Whether the program at `addr` is still shader registration `reg`'s with the title's
+/// registrations at `regs` (`program_local`'s check; its memo moves to `regs`).
+fn program_holds(addr: u64, reg: u64, regs: u64) -> bool {
+    use crate::hle::libs::agc;
+    LOCAL_PROGRAMS.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get_mut(&addr) {
+            Some(e) if e.1 == reg => {
+                if e.0 != regs {
+                    if agc::shader_registration(addr) != Some(reg) {
+                        return false;
+                    }
+                    e.0 = regs;
+                }
+                true
+            }
+            _ => agc::shader_registration(addr) == Some(reg),
+        }
+    })
+}
+
 /// Bumped when a program is marked batchable (`mark_now`): R2's compute
 /// templates made before are made again (`CsTmpl`).
 static BATCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2079,12 +2343,13 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
         tmpl_way(t.len(), |i| (t[i].addr, t[i].used.get()), addr, set)
     });
     // The lean lane first, from the template without cloning its specialization.
+    let mut lean_left = false;
     if lean_now() {
         let t = CS_TMPLS.with(|t| {
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen && e.regs == regs && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen && tmpl_regs_hold(&e.regs, e.reg, addr, regs) && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -2094,6 +2359,7 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
                 prep_lap_end();
                 return r;
             }
+            lean_left = true;
         }
     }
     let hit = CS_TMPLS.with(|t| {
@@ -2102,8 +2368,8 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
             tmpl_census(2, 1);
             return None;
         };
-        tmpl_census(2, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen && e.regs == regs {
+        tmpl_census(2, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if !tmpl_regs_hold(&e.regs, e.reg, addr, regs) { 3 } else if e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.local == local && e.wave64 == wave64 && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.batch_gen == batch_gen && tmpl_regs_hold(&e.regs, e.reg, addr, regs) {
             e.used.set(tmpl_tick());
             Some((e.insts.clone()?, e.code_hash, (**e.spec.as_ref()?).clone(), (e.id, e.tkey)))
         } else {
@@ -2132,25 +2398,26 @@ fn prepare_compute_r2<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepa
             // a program from a shader object, which `program_local` keeps
             // until another registration: others are checked by hashing
             // their code at every preparation.)
-            let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
+            let reg = LOCAL_PROGRAMS.with(|c| c.borrow().get(&addr).map(|e| e.1));
+            let registered = reg.is_some();
             CS_TMPLS.with(|t| {
                 if !registered {
                     return;
                 }
                 let mut t = t.borrow_mut();
                 if t.is_empty() {
-                    t.resize_with(CS_TMPL_SLOTS, || CsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, local: [0; 3], wave64: false, lod_measure: false, tune_gen: 0, batch_gen: 0, regs: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
+                    t.resize_with(CS_TMPL_SLOTS, || CsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, local: [0; 3], wave64: false, lod_measure: false, tune_gen: 0, batch_gen: 0, regs: std::cell::Cell::new(0), reg: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
                 }
                 let mut tmpl = spec.clone();
                 tmpl.ps_inputs = Vec::new();
                 tmpl.resources = Vec::new();
-                t[slot] = CsTmpl { id, tkey, addr, rsrc2, local, wave64, lod_measure, tune_gen, batch_gen, regs, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                t[slot] = CsTmpl { id, tkey, addr, rsrc2, local, wave64, lod_measure, tune_gen, batch_gen, regs: std::cell::Cell::new(regs), reg: reg.unwrap_or(0), insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
             });
             (insts, code_hash, spec, (id, tkey))
         }
     };
     prep_lap(2);
-    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey, lean_left);
     spec_vecs_back(spec);
     r
 }
@@ -2327,7 +2594,7 @@ pub(crate) fn apply_modes(spec: &mut rdna::translate::Spec, code_hash: u64) {
         spec.lane_votes = spec.per_lane && votes;
     }
     spec.lockstep_off = no_lockstep_program(code_hash) && !plain_modes();
-    spec.sg_waves = sg_wave_program(code_hash) && !plain_modes();
+    spec.sg_waves = (sg_wave_program(code_hash) && !plain_modes()) || (rdna::translate::sg64() && spec.stage == rdna::translate::Stage::Compute && spec.wave64);
     spec.sg_appends = append_program(code_hash) && !plain_modes();
 }
 
@@ -2669,7 +2936,9 @@ struct PsTmpl {
     lod_measure: bool,
     key: [u32; PS_KEY_MAX],
     tune_gen: u64,
-    regs: u64,
+    /// The title's shader registrations it holds at (`tmpl_regs_hold`) and its program's own.
+    regs: std::cell::Cell<u64>,
+    reg: u64,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
     /// The spec's pixel inputs (the template spec's vectors stay empty).
@@ -2705,12 +2974,13 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         tmpl_way(t.len(), |i| (t[i].addr, t[i].used.get()), addr, set)
     });
     // The lean lane first, from the template without cloning its specialization.
+    let mut lean_left = false;
     if lean_now() {
         let t = PS_TMPLS.with(|t| {
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.regs == regs && e.key[..n] == key[..n] && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && tmpl_regs_hold(&e.regs, e.reg, addr, regs) && e.key[..n] == key[..n] && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -2720,6 +2990,7 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
                 prep_lap_end();
                 return r;
             }
+            lean_left = true;
         }
     }
     let hit = PS_TMPLS.with(|t| {
@@ -2728,8 +2999,8 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             tmpl_census(1, 1);
             return None;
         };
-        tmpl_census(1, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.key[..n] == key[..n] { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.regs == regs && e.key[..n] == key[..n] {
+        tmpl_census(1, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if !tmpl_regs_hold(&e.regs, e.reg, addr, regs) { 3 } else if e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && e.key[..n] == key[..n] { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.n as usize == n && e.batched == batched && e.lod_measure == lod_measure && e.tune_gen == tune_gen && tmpl_regs_hold(&e.regs, e.reg, addr, regs) && e.key[..n] == key[..n] {
             // (The template's vectors are empty: its clone allocates nothing.)
             e.used.set(tmpl_tick());
             let mut spec = (**e.spec.as_ref()?).clone();
@@ -2755,25 +3026,26 @@ fn prepare_ps_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             prep_lap(1);
             let spec = ps_spec(addr, rsrc2, &|a: u32| cp.ctx(a));
             let id = next_tmpl_id();
-            let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
+            let reg = LOCAL_PROGRAMS.with(|c| c.borrow().get(&addr).map(|e| e.1));
+            let registered = reg.is_some();
             let tkey = if registered { tmpl_key(&spec) } else { 0 };
             if registered {
                 PS_TMPLS.with(|t| {
                     let mut t = t.borrow_mut();
                     if t.is_empty() {
-                        t.resize_with(PS_TMPL_SLOTS, || PsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, n: 0, batched: false, lod_measure: false, key: [0; PS_KEY_MAX], tune_gen: 0, regs: 0, insts: None, code_hash: 0, inputs: Vec::new(), spec: None, used: std::cell::Cell::new(0) });
+                        t.resize_with(PS_TMPL_SLOTS, || PsTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, n: 0, batched: false, lod_measure: false, key: [0; PS_KEY_MAX], tune_gen: 0, regs: std::cell::Cell::new(0), reg: 0, insts: None, code_hash: 0, inputs: Vec::new(), spec: None, used: std::cell::Cell::new(0) });
                     }
                     let mut tmpl = spec.clone();
                     let inputs = std::mem::take(&mut tmpl.ps_inputs);
                     tmpl.resources = Vec::new();
-                    t[slot] = PsTmpl { id, tkey, addr, rsrc2, n: n as u8, batched, lod_measure, key, tune_gen, regs, insts: Some(insts.clone()), code_hash, inputs, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                    t[slot] = PsTmpl { id, tkey, addr, rsrc2, n: n as u8, batched, lod_measure, key, tune_gen, regs: std::cell::Cell::new(regs), reg: reg.unwrap_or(0), insts: Some(insts.clone()), code_hash, inputs, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
                 });
             }
             (insts, code_hash, spec, (id, tkey))
         }
     };
     prep_lap(2);
-    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey, lean_left);
     spec_vecs_back(spec);
     r
 }
@@ -3063,7 +3335,9 @@ struct NggTmpl {
     base_instance: Option<u16>,
     batched: bool,
     tune_gen: u64,
-    regs: u64,
+    /// The title's shader registrations it holds at (`tmpl_regs_hold`) and its program's own.
+    regs: std::cell::Cell<u64>,
+    reg: u64,
     insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
@@ -3097,12 +3371,13 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
         tmpl_way(t.len(), |i| (t[i].addr, t[i].used.get()), addr, set)
     });
     // The lean lane first, from the template without cloning its specialization.
+    let mut lean_left = false;
     if lean_now() {
         let t = NGG_TMPLS.with(|t| {
             let t = t.borrow();
             let e = t.get(slot)?;
             let s = e.spec.as_ref()?;
-            (e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs && e.tkey != 0).then(|| {
+            (e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && tmpl_regs_hold(&e.regs, e.reg, addr, regs) && e.tkey != 0).then(|| {
                 e.used.set(tmpl_tick());
                 (e.insts.clone(), e.code_hash, e.tkey, s.user_sgprs, s.user_base)
             })
@@ -3112,6 +3387,7 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
                 prep_lap_end();
                 return r;
             }
+            lean_left = true;
         }
     }
     let hit = NGG_TMPLS.with(|t| {
@@ -3120,8 +3396,8 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             tmpl_census(0, 1);
             return None;
         };
-        tmpl_census(0, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if e.regs != regs { 3 } else if e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen { 0 } else { 4 });
-        if e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && e.regs == regs {
+        tmpl_census(0, if e.spec.is_none() { 1 } else if e.addr != addr { 2 } else if !tmpl_regs_hold(&e.regs, e.reg, addr, regs) { 3 } else if e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen { 0 } else { 4 });
+        if e.addr == addr && e.rsrc2 == rsrc2 && e.wave == wave && e.base_instance == base_instance && e.batched == batched && e.tune_gen == tune_gen && tmpl_regs_hold(&e.regs, e.reg, addr, regs) {
             e.used.set(tmpl_tick());
             let mut spec = (**e.spec.as_ref()?).clone();
             let (ps_inputs, resources) = spec_vecs();
@@ -3145,25 +3421,26 @@ fn prepare_ngg_r2<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
             prep_lap(1);
             let spec = ngg_spec(addr, rsrc2, stages, &insts);
             let id = next_tmpl_id();
-            let registered = LOCAL_PROGRAMS.with(|c| c.borrow().contains_key(&addr));
+            let reg = LOCAL_PROGRAMS.with(|c| c.borrow().get(&addr).map(|e| e.1));
+            let registered = reg.is_some();
             let tkey = if registered { tmpl_key(&spec) } else { 0 };
             if registered {
                 NGG_TMPLS.with(|t| {
                     let mut t = t.borrow_mut();
                     if t.is_empty() {
-                        t.resize_with(NGG_TMPL_SLOTS, || NggTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, wave: 0, base_instance: None, batched: false, tune_gen: 0, regs: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
+                        t.resize_with(NGG_TMPL_SLOTS, || NggTmpl { id: 0, tkey: 0, addr: 0, rsrc2: 0, wave: 0, base_instance: None, batched: false, tune_gen: 0, regs: std::cell::Cell::new(0), reg: 0, insts: None, code_hash: 0, spec: None, used: std::cell::Cell::new(0) });
                     }
                     let mut tmpl = spec.clone();
                     tmpl.ps_inputs = Vec::new();
                     tmpl.resources = Vec::new();
-                    t[slot] = NggTmpl { id, tkey, addr, rsrc2, wave, base_instance, batched, tune_gen, regs, insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
+                    t[slot] = NggTmpl { id, tkey, addr, rsrc2, wave, base_instance, batched, tune_gen, regs: std::cell::Cell::new(regs), reg: reg.unwrap_or(0), insts: Some(insts.clone()), code_hash, spec: Some(Box::new(tmpl)), used: std::cell::Cell::new(tmpl_tick()) };
                 });
             }
             (insts, code_hash, spec, (id, tkey))
         }
     };
     prep_lap(2);
-    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey);
+    let r = prepare_stage(addr, insts, code_hash, &user, &mut spec, id, tkey, lean_left);
     spec_vecs_back(spec);
     r
 }
@@ -3505,9 +3782,13 @@ pub static CROSS_FRAME: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const
 
 /// Marks the calling thread as a compute queue's command processor: its
 /// compute preparations are counted apart from the graphics queue's
-/// (`repeats_line`).
+/// (`repeats_line`), and its stage reads may skip waits for copies already
+/// landed (`forward::enable_compute`).
 pub fn set_compute_queue(on: bool) {
     COMPUTE_QUEUE.with(|c| c.set(on));
+    if on {
+        super::forward::enable_compute();
+    }
 }
 
 /// The repeat statistics' class of a stage: vertex, pixel, compute on the
@@ -3783,6 +4064,8 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
         }
     };
     super::hitch::note_since(super::hitch::Kind::Translate, t0, || format!("{:?} {addr:#x}", spec.stage));
+    PREP_COUNTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PREP_COUNTS[4].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let ms = t0.elapsed().as_millis();
     if ms >= 100 {
         crate::info!("{:?} shader {addr:#x}: translated in {ms} ms ({} instructions, {} SPIR-V words)", spec.stage, insts.len(), out.spirv.len());
@@ -3849,14 +4132,15 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     for w in &out.warnings {
         crate::warn!("{:?} shader {addr:#x}: {w}", spec.stage);
     }
-    let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec));
+    let t = Arc::new(translated(insts, out, plan, plan_key, spec_hash, key_spec, true));
+    start_spirv_sweep();
     TRANSLATIONS.lock().get_or_insert_with(HashMap::new).insert((plan_key, spec_hash), t.clone());
     Ok(t)
 }
 
 /// A translation's record: its output, plan, key and the resources its
 /// atomics use.
-fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, key_spec: Spec) -> Translated {
+fn translated(insts: &[rdna::Inst], mut out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, key_spec: Spec, kept: bool) -> Translated {
     let mut atomic_res: Vec<usize> = insts
         .iter()
         .filter(|i| i.name().is_some_and(|n| n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")))
@@ -3866,7 +4150,10 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
     atomic_res.dedup();
     let program_hash = plan_key ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
     let binding_facts = super::record_opts::BindingFacts::new(plan, &out.bindings);
-    Translated { program_hash, binding_facts, out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec }
+    // (Kept translations' code may be given up while idle: the store's keys. Those of
+    // `translate_code_unkept` never are.)
+    let spirv = SpirvSlot::new(std::mem::take(&mut out.spirv), kept.then_some((plan_key, spec_hash)));
+    Translated { program_hash, binding_facts, out, spirv, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec }
 }
 
 /// `translate_code_for_spec` keeping neither the translation nor its plan,
@@ -3889,7 +4176,7 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
         h.finish()
     };
     let out = translate::translate(&insts, &plan, &key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
-    Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec))
+    Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec, false))
 }
 
 /// The code hash of the program at `addr` (as `prepare` keys it).
@@ -4558,6 +4845,17 @@ fn plan_rec_slot(key: u64) -> usize {
     ((key ^ (key >> 23) ^ (key >> 41)) as usize) & (PLAN_REC_SLOTS - 1)
 }
 
+/// Makes this thread's plan records (`par::worker_warm`: a parallel worker at its start, not at
+/// its first chunk).
+pub fn warm_thread() {
+    PLAN_RECS.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_empty() {
+            t.resize_with(PLAN_REC_SLOTS, PlanRec::default);
+        }
+    });
+}
+
 /// A plan's record taken out of its slot for one preparation and put back
 /// when dropped (early returns included).
 struct PlanRecGuard(Option<PlanRec>);
@@ -4634,6 +4932,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
     let mut rec = PlanRecGuard::take(super::tune::r2(), plan_key);
     let cached = rec.get().and_then(|r| r.plan.clone()).or_else(|| LOCAL_PLANS.with(|c| c.borrow().get(&plan_key).cloned())).or_else(|| {
         let p = std::rc::Rc::new(PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned())?);
+        PREP_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LOCAL_PLANS.with(|c| c.borrow_mut().insert(plan_key, p.clone()));
         Some(p)
     });
@@ -4642,6 +4941,8 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
         None => {
             let t0 = std::time::Instant::now();
             let p = Arc::new(rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false));
+            PREP_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PREP_COUNTS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             let ms = t0.elapsed().as_millis();
             if ms >= 100 {
                 crate::info!("{:?} shader {addr:#x}: analysis took {ms} ms ({} instructions)", spec.stage, insts.len());
@@ -4847,18 +5148,7 @@ fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: 
             }
         }
         if cmp_images != 0 {
-            super::images::with(|im| {
-                for (i, (r, s)) in resources.iter().zip(spec.resources.iter_mut()).enumerate() {
-                    if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
-                        if i < 64 && cmp_images & (1 << i) != 0 {
-                            *depth = im.depth_view(t);
-                            if *depth {
-                                cmp_depth |= 1 << i;
-                            }
-                        }
-                    }
-                }
-            });
+            cmp_depth = decide_depth_views(&resources, &mut spec.resources, cmp_images);
         }
     }
     prep_lap(6);

@@ -19,7 +19,7 @@ use super::vk::{ctx, Ctx};
 use ash::vk;
 use parking_lot::Mutex;
 use rdna::translate::{PT_BASE, PT_END, PT_FEEDBACK, PT_PAGE_SHIFT};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const PAGE: u64 = 1 << PT_PAGE_SHIFT;
 const PAGES: u64 = (PT_END - PT_BASE) >> PT_PAGE_SHIFT;
@@ -44,23 +44,103 @@ static TABLE: std::sync::OnceLock<Option<Table>> = std::sync::OnceLock::new();
 static PENDING: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Update submissions still running: (command buffer, fence, staging
-/// buffer, its memory), freed once their fence signalled.
+/// buffer, its memory, its mapping, its size), freed once their fence
+/// signalled (or kept as a spare).
 struct Flight {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     staging: vk::Buffer,
     mem: vk::DeviceMemory,
+    ptr: *mut u8,
+    cap: u64,
+    /// Its part of the ring (`ring_on`: start and end, counted from the ring's first use, not
+    /// wrapped); None: a staging buffer of its own.
+    ring: Option<(u64, u64)>,
 }
+
+unsafe impl Send for Flight {}
 
 struct Updater {
     pool: vk::CommandPool,
     flights: Vec<Flight>,
+    /// Finished flights kept for reuse (fence reset).
+    spares: Vec<Flight>,
+    /// The ring (`ring_on`) and the command buffers and fences its updates reuse.
+    ring: Option<Ring>,
+    cmds: Vec<(vk::CommandBuffer, vk::Fence)>,
+}
+
+/// One host buffer of RING_BYTES the updates' entries are written into in turn (`ring_on`).
+struct Ring {
+    buf: vk::Buffer,
+    ptr: *mut u8,
+    /// Where the next update goes, counted from the first (not wrapped).
+    head: u64,
+}
+unsafe impl Send for Ring {}
+
+/// `DS_PT_RING` (default on with AMD on Linux, `set_ring_default`; `0` off, `1` on): the
+/// updates' entries go into one host ring of RING_BYTES made with the table, recorded into
+/// command buffers and fences kept for reuse (RING_CMDS made with it), instead of a staging
+/// buffer, command buffer and fence of each update's own (or a spare's). An update
+/// the ring has no room for takes that way still. On the Steam machine (RX 9060 XT, RADV,
+/// P566, 2026-12-07) the walk's updates found the eight spares in flight behind the GPU and
+/// made staging buffers: 3.4-5.0 ms for 128-11,120 bytes, 21 ms for 394,176, the submission
+/// thread held meanwhile (a 14 ms one in the um-tl8 timeline left every queue waiting).
+static RING_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+/// The ring is on by default (AMD on Linux: `vk::Ctx::new`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn set_ring_default() {
+    RING_DEFAULT.store(true, Ordering::Relaxed);
+}
+
+fn ring_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_PT_RING").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => RING_DEFAULT.load(Ordering::Relaxed),
+    })
+}
+
+/// The ring's size, and the command buffers and fences made with it.
+const RING_BYTES: u64 = 16 << 20;
+const RING_CMDS: usize = 16;
+
+/// Where in the ring an update of `bytes` goes (counted from the first, not wrapped; it does
+/// not straddle the ring's end), if the room since the oldest update still running holds it.
+fn ring_take(flights: &[Flight], ring: &Ring, bytes: u64) -> Option<u64> {
+    let need = bytes.next_multiple_of(256);
+    if need > RING_BYTES {
+        return None;
+    }
+    let pos = ring.head % RING_BYTES;
+    let start = if pos + need > RING_BYTES { ring.head + (RING_BYTES - pos) } else { ring.head };
+    // (With none running the whole ring is free.)
+    let tail = flights.iter().filter_map(|f| f.ring.map(|r| r.0)).min().unwrap_or(start);
+    (start + need - tail <= RING_BYTES).then_some(start)
 }
 
 static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
 
 /// Pages mapped and cleared, update submissions and the bytes they copied.
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// An update's staging buffer, command buffer and fence are kept once it finished and reused
+/// by a later update, instead of each update allocating and freeing its own. The desktop's walk
+/// (Windows, RTX 4090, um23p-ft1): the fresh range's page-table updates come while
+/// `gpu-importahead` imports it, 16 MiB at a time with 4-5 ms in the driver each, back to back;
+/// the update's `vkAllocateMemory` for its staging buffer waited 5.4 and 9.9 ms for those
+/// imports (each wait ending within 0.3 ms of an import's end), then its one-off
+/// `vkQueueSubmit2` 9.4 ms more, while the GPU idled 19 ms twice (61 and 52 ms frames).
+///
+/// Spares kept at most, and the smallest staging buffer made (so most
+/// updates fit any spare).
+const MAX_SPARES: usize = 8;
+const MIN_STAGING: u64 = 64 << 10;
+/// Staging buffers larger than this are freed, not kept.
+const MAX_SPARE_STAGING: u64 = 4 << 20;
 
 fn table() -> Option<&'static Table> {
     TABLE
@@ -212,25 +292,100 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         Some(x) => x,
         None => {
             let pool = unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(|e| format!("page table pool: {e}"))?;
-            u.insert(Updater { pool, flights: Vec::new() })
+            // The ring and its command buffers and fences, made once (`ring_on`).
+            let (ring, cmds) = if ring_on() {
+                match c.host_buffer(RING_BYTES, vk::BufferUsageFlags::TRANSFER_SRC) {
+                    Ok((buf, _mem, ptr)) => {
+                        // Touched whole now, at the table's making: a fresh buffer's first writes
+                        // fault page by page (P566: 3.9 ms writing 2,880 bytes into one).
+                        unsafe { std::ptr::write_bytes(ptr, 0, RING_BYTES as usize) };
+                        let mut cmds = Vec::with_capacity(RING_CMDS);
+                        let bufs = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(RING_CMDS as u32)) }.unwrap_or_default();
+                        for cmd in bufs {
+                            match unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+                                Ok(fence) => cmds.push((cmd, fence)),
+                                Err(_) => unsafe { c.device.free_command_buffers(pool, &[cmd]) },
+                            }
+                        }
+                        crate::info!("gpu: page table updates through a ring of {} MiB with {} command buffers kept (`DS_PT_RING=0` off)", RING_BYTES >> 20, cmds.len());
+                        (Some(Ring { buf, ptr, head: 0 }), cmds)
+                    }
+                    Err(e) => {
+                        crate::warn!("gpu: page table update ring: {e}; staging buffers of their own");
+                        (None, Vec::new())
+                    }
+                }
+            } else {
+                (None, Vec::new())
+            };
+            u.insert(Updater { pool, flights: Vec::new(), spares: Vec::new(), ring, cmds })
         }
     };
-    // Earlier updates that completed: freed.
+    // Earlier updates that completed: kept as spares, else freed.
+    let mut finished = Vec::new();
     up.flights.retain(|f| {
         let done = unsafe { c.device.get_fence_status(f.fence) }.unwrap_or(false);
         if done {
-            unsafe {
-                c.device.destroy_fence(f.fence, None);
-                c.device.free_command_buffers(up.pool, &[f.cmd]);
-                c.device.destroy_buffer(f.staging, None);
-                c.device.free_tracked(f.mem, None);
-            }
+            finished.push(Flight { ..*f });
         }
         !done
     });
+    for f in finished {
+        // (A ring update's command buffer and fence are kept; its part of the ring is free once
+        // no earlier update runs, `ring_take`.)
+        if f.ring.is_some() {
+            if unsafe { c.device.reset_fences(&[f.fence]) }.is_ok() {
+                up.cmds.push((f.cmd, f.fence));
+            } else {
+                unsafe {
+                    c.device.destroy_fence(f.fence, None);
+                    c.device.free_command_buffers(up.pool, &[f.cmd]);
+                }
+            }
+            continue;
+        }
+        if f.cap <= MAX_SPARE_STAGING && up.spares.len() < MAX_SPARES && unsafe { c.device.reset_fences(&[f.fence]) }.is_ok() {
+            up.spares.push(f);
+            continue;
+        }
+        unsafe {
+            c.device.destroy_fence(f.fence, None);
+            c.device.free_command_buffers(up.pool, &[f.cmd]);
+            c.device.destroy_buffer(f.staging, None);
+            c.device.free_tracked(f.mem, None);
+        }
+    }
     let total: u64 = runs.iter().map(|r| r.1).sum();
     let bytes = (total * 8).max(8);
-    let (staging, mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    // The ring's room (`ring_on`), else the smallest spare that holds the update, else a new
+    // staging buffer, command buffer and fence.
+    let in_ring = up.ring.as_ref().and_then(|r| ring_take(&up.flights, r, bytes));
+    let spare = if in_ring.is_some() { None } else { up.spares.iter().enumerate().filter(|(_, f)| f.cap >= bytes).min_by_key(|(_, f)| f.cap).map(|(k, _)| k).map(|k| up.spares.swap_remove(k)) };
+    let mut base = 0u64;
+    let (cmd, fence, staging, mem, ptr, cap) = match (in_ring, spare) {
+        (Some(start), _) => {
+            let r = up.ring.as_mut().expect("ring");
+            r.head = start + bytes.next_multiple_of(256);
+            base = start % RING_BYTES;
+            let (cmd, fence) = match up.cmds.pop() {
+                Some(x) => x,
+                None => {
+                    let cmd = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(up.pool).command_buffer_count(1)) }.map_err(|e| format!("page table command buffer: {e}"))?[0];
+                    let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("page table fence: {e}"))?;
+                    (cmd, fence)
+                }
+            };
+            (cmd, fence, r.buf, vk::DeviceMemory::null(), unsafe { r.ptr.add(base as usize) }, 0)
+        }
+        (None, Some(f)) => (f.cmd, f.fence, f.staging, f.mem, f.ptr, f.cap),
+        (None, None) => {
+            let cap = bytes.next_power_of_two().max(MIN_STAGING);
+            let (staging, mem, ptr) = c.host_buffer(cap, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let cmd = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(up.pool).command_buffer_count(1)) }.map_err(|e| format!("page table command buffer: {e}"))?[0];
+            let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("page table fence: {e}"))?;
+            (cmd, fence, staging, mem, ptr, cap)
+        }
+    };
     let mut regions = Vec::with_capacity(runs.len());
     let mut at = 0u64;
     unsafe {
@@ -239,12 +394,10 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
             for k in 0..n {
                 words.add((at + k) as usize).write(if dev == 0 { 0 } else { dev + k * PAGE });
             }
-            regions.push(vk::BufferCopy { src_offset: at * 8, dst_offset: first * 8, size: n * 8 });
+            regions.push(vk::BufferCopy { src_offset: base + at * 8, dst_offset: first * 8, size: n * 8 });
             at += n;
         }
     }
-    let cmd = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(up.pool).command_buffer_count(1)) }.map_err(|e| format!("page table command buffer: {e}"))?[0];
-    let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("page table fence: {e}"))?;
     unsafe {
         c.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
         // Later runs of the same pages win: copies in order, each behind
@@ -269,7 +422,7 @@ pub(super) fn submit_pending(c: &Ctx, cwait: u64) -> Result<(), String> {
         Some(q) if cwait > c.batch_value_c() => c.submit_timeline(false, &[cmd], &[(q.batches, cwait, vk::PipelineStageFlags2::ALL_COMMANDS)], &[], fence)?,
         _ => c.submit(cmd, &[], &[], fence)?,
     }
-    up.flights.push(Flight { cmd, fence, staging, mem });
+    up.flights.push(Flight { cmd, fence, staging, mem, ptr, cap, ring: in_ring.map(|s| (s, s + bytes.next_multiple_of(256))) });
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(bytes, Ordering::Relaxed);
     Ok(())

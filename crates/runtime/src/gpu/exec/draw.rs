@@ -10,7 +10,7 @@ use crate::gpu::images::{self, Surface, Target};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
 
-pub static DRAWN: AtomicU64 = AtomicU64::new(0);
+pub static DRAWN: crate::gpu::stat::Sharded = crate::gpu::stat::Sharded::new();
 
 /// `DS_RUN_CENSUS`: the run a GPU-resolved pair's draws on this thread would be appended to:
 /// its pair, run roots' values, run user words and per-item buffers' formats as of its first
@@ -101,6 +101,14 @@ pub(super) fn steps_split_line() -> String {
 /// before those, of one of four more, none (the first draw since a dispatch or of its
 /// instance), none of the last eight pairs].
 static PAIR_CENSUS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The buffer-delta counters, their costs and the pair census emptied with the profile
+/// (`reset_profile`: a profile window, `cpu-profile-now`, counts its own draws alone).
+pub(super) fn reset_delta_census() {
+    for c in DELTA.iter().chain(DELTA_BIND.iter()).chain(DELTA_COST.iter().flatten().flatten()).chain(STEPS_SPLIT.iter().flatten()).chain(PAIR_CENSUS.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
+}
 
 /// What a full draw's targets, pipeline and hazard check gave, that a
 /// buffer-delta draw right after it takes over (`DrawDelta`).
@@ -387,6 +395,12 @@ pub struct DrawArgs {
     /// read, drawn with `first_instance` as Vulkan's first instance (`tune
     /// cpu_args_base`); None: any start instance is in that word's register.
     pub base_inst: Option<u16>,
+    /// An indexed multi-draw whose argument records GPU work still writes,
+    /// drawn with the GPU reading them (vkCmdDrawIndexedIndirect from front
+    /// end 2's mirror): the records' guest address, their count and stride.
+    /// `index` is then the whole index buffer (`count` its indices) and the
+    /// start instance comes from gl_BaseInstance (`base_inst`).
+    pub gpu_args: Option<(u64, u32, u32)>,
 }
 
 
@@ -1697,7 +1711,10 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
     let missing = if key.rect_gs.is_none() && bary_gs_of(key, vs, ps).is_none() {
         ps.map_or(0, |p| p.0.out.in_mask & !vs.0.out.param_mask & !batch)
     } else { 0 };
-    let linked_vs = link_vertex_outputs(&vs.0.out.spirv, missing)?;
+    // (The stages' code: kept, or read again from the translation store, `SpirvSlot`.)
+    let vs_code = vs.0.spirv()?;
+    let ps_code = match ps { Some(p) => Some(p.0.spirv()?), None => None };
+    let linked_vs = link_vertex_outputs(&vs_code, missing)?;
     unsafe {
         let mut stages_p = vec![(vs.0, vk::ShaderStageFlags::VERTEX)];
         if let Some(p) = ps {
@@ -1729,7 +1746,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         }
         if let Some(p) = ps {
             let g = super::super::vk::creating(|| format!("ps {:#x}", p.1));
-            modules.push((vk::ShaderStageFlags::FRAGMENT, module(&p.0.out.spirv)?));
+            modules.push((vk::ShaderStageFlags::FRAGMENT, module(ps_code.as_deref().expect("a pixel stage's code"))?));
             drop(g);
             super::super::vk::name_object(modules[modules.len() - 1].1, &format!("ps {:#x}", p.1));
         }
@@ -1822,7 +1839,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         // the rect-list geometry shader is made from.)
         let fp = {
             let gs = [key.rect_gs.unwrap_or(u32::MAX), vs.0.out.param_mask];
-            let ps_code: &[u32] = ps.map_or(&[], |p| p.0.out.spirv.as_slice());
+            let ps_code: &[u32] = ps_code.as_deref().map_or(&[], |c| c.as_slice());
             // (The barycentric geometry shader's version and inputs: pipelines
             // without one keep their fingerprints.)
             match bary_gs_of(key, vs, ps) {
@@ -1835,8 +1852,8 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
             || {
                 // (The modules as the driver gets them: `module_code`'s declaration included.)
                 let mut v = vec![("vs", super::module_code(&linked_vs).into_owned())];
-                if let Some(p) = ps {
-                    v.push(("ps", super::module_code(&p.0.out.spirv).into_owned()));
+                if let Some(code) = ps_code.as_deref() {
+                    v.push(("ps", super::module_code(code).into_owned()));
                 }
                 v
             },
@@ -1954,7 +1971,8 @@ impl Exec {
             self.scale_ui_layer(cp);
         }
         // (The vertices a non-indexed draw of one instance reads: `snap_prog`'s snapshots.)
-        set_snap_verts(if args.index.is_none() && args.instances == 1 { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
+        // (Not with arguments the GPU reads: their count is not known here.)
+        set_snap_verts(if args.index.is_none() && args.instances == 1 && args.gpu_args.is_none() { Some((args.base_vertex.unwrap_or_else(|| ctx_reg(cp, 0x28408) as i32).max(0) as u64, args.count as u64)) } else { None });
         let r = self.draw_inner(cp, &args, false);
         set_snap_verts(None);
         self.ui_sub = None;
@@ -2540,8 +2558,7 @@ impl Exec {
         }
         if !d.textures.is_empty() {
             // Texture sync's memo (`sync_textures`) as it would find them.
-            let tag = [self.own_gen, super::INFLIGHT.notes.load(Ordering::Acquire)];
-            if super::super::tune::tex_waits() == 0 || tag != self.tex_clean_tag || !d.textures.iter().all(|r| self.tex_clean.contains(r)) {
+            if super::super::tune::tex_waits() == 0 || self.tex_tag() != self.tex_clean_tag || !d.textures.iter().all(|r| self.tex_fresh(r)) {
                 return Err(6);
             }
         }
@@ -2664,8 +2681,13 @@ impl Exec {
         // GPU-resolved draws (`gpures`, stage G4): a pair whose per-item
         // chains the shaders resolve runs batched, its draws after a run's
         // first appended with their user data alone (no preparation).
-        let direct = !fg_composite && ps_addr != 0 && !rect && self.recording && !sync_mode();
+        let direct = !fg_composite && ps_addr != 0 && !rect && self.recording && !sync_mode() && a.gpu_args.is_none();
         let mut gpu_pair = if direct && matches!(super::super::tune::gpu_chains(), 1 | 3) && ctx().draw_indirect_count && ctx().device_addresses { super::super::gpures::draw_decided(vs_addr, ps_addr) } else { None };
+        // A pair whose chains front end 2 refused for its last draws is prepared the CPU way at
+        // once (`f3_skip`), not batched first and then again.
+        if gpu_pair.is_some() && super::super::fe2::on() && f3_skip((vs_addr, ps_addr)) {
+            gpu_pair = None;
+        }
         if gpu_pair.is_some() && self.draw_same {
             if let Some(drawn) = self.draw_gpu_append(cp, a, vs_addr, ps_addr)? {
                 return Ok(drawn);
@@ -2805,6 +2827,7 @@ impl Exec {
             let mut cpu_this = false;
             if super::super::fe2::on() {
                 cpu_this = self.fe2_gpu_ranges(&vs.found, vs.addr, &vs.user).is_err() || self.fe2_gpu_ranges(&p.found, p.addr, &p.user).is_err();
+                f3_note((vs_addr, ps_addr), cpu_this);
                 if cpu_this {
                     super::F3_PLACED[2].fetch_add(1, Ordering::Relaxed);
                 }
@@ -2841,7 +2864,18 @@ impl Exec {
         }
         self.sync_readers = [vs.addr, ps.as_ref().map_or(0, |p| p.addr)];
         // Each stage's reads in place (no combined copy per draw).
-        let waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_stage(&p.reads, SYNC_DRAW_READS));
+        let waited = match ps.as_ref() {
+            Some(p) if !p.reads.is_empty() && !vs.reads.is_empty() => {
+                let mut both = std::mem::take(&mut self.reads_scratch);
+                both.clear();
+                both.extend_from_slice(&vs.reads);
+                both.extend_from_slice(&p.reads);
+                let w = self.sync_for_stage(&both, SYNC_DRAW_READS);
+                self.reads_scratch = both;
+                w
+            }
+            _ => self.sync_for_stage(&vs.reads, SYNC_DRAW_READS) | ps.as_ref().is_some_and(|p| self.sync_for_stage(&p.reads, SYNC_DRAW_READS)),
+        };
         if self.stopped {
             return Err(super::STOPPED.into());
         }
@@ -2959,7 +2993,7 @@ impl Exec {
         let delta_mode = super::super::tune::buffer_delta();
         let mut sig = std::mem::take(&mut self.delta_sig);
         let keys = [vs.tr.key, ps.as_ref().map_or(0, |p| p.tr.key)];
-        let has_sig = !fg_composite && delta_mode != 0 && !batched && gpu_pair.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
+        let has_sig = !fg_composite && delta_mode != 0 && a.gpu_args.is_none() && !batched && gpu_pair.is_none() && image_sig([Some(&vs), ps.as_ref()], &mut sig);
         let mut delta = if has_sig { self.delta_check(delta_at, keys, &sig, a.index.is_some()) } else { None };
         if delta.is_some() && self.held {
             // A held executor's reads and its own clears and reloads, as the
@@ -3002,6 +3036,8 @@ impl Exec {
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
         let index_home = match a.index {
+            // (GPU-read arguments: the indices from the mirror, in order on the GPU.)
+            Some(_) if a.gpu_args.is_some() => None,
             Some((addr, size)) => {
                 let bytes = index_bytes(size);
                 let h = self.home_bind(addr, bytes, false, super::HomeUse::Index);
@@ -3253,6 +3289,15 @@ impl Exec {
                             match why {
                                 None if stored_inline => {
                                     inline_mark(true);
+                                    // The draws after this one: their pipelines queued for the
+                                    // background workers meanwhile, as a waiting draw's are
+                                    // (`Cp::prefetch_gfx`): one chunk worker made a walk's 8
+                                    // stored pipelines one after another, 13 of its 15 ms, the
+                                    // graphics CP waiting 18 ms for it (desktop 2026-12-06, walk
+                                    // frame ~1105 in every run).
+                                    if crate::gpu::compile::gfx_ahead() {
+                                        cp.prefetch_gfx();
+                                    }
                                 }
                                 None => {
                                     if async_gfx_submit(&key, hkey, &vs, ps.as_ref(), push_mode) {
@@ -3524,6 +3569,48 @@ impl Exec {
                 }
             }
         }
+        // GPU-read multi-draw arguments (`DrawArgs::gpu_args`): placed in the
+        // mirror now (outside the rendering instance), and a barrier first
+        // when work since the last one wrote them (earlier batches complete
+        // before this one starts).
+        let gpu_args = match (a.gpu_args, a.index) {
+            (Some((ga, n, stride)), Some((ia, isz))) => {
+                let bytes = (n as u64 - 1) * stride as u64 + 20;
+                let Some((buffer, off, _)) = self.fe2_place(ga, bytes, false) else {
+                    return Err(format!("indirect draw arguments {ga:#x}+{bytes:#x} are not mapped GPU memory (draw skipped)"));
+                };
+                let ibytes = a.count as u64 * isz as u64;
+                let Some((ibuf, ioff, _)) = self.fe2_place(ia, ibytes, false) else {
+                    return Err(format!("index buffer {ia:#x}+{ibytes:#x} is not mapped GPU memory (draw skipped)"));
+                };
+                if super::super::tune::skip_barriers() & 2 == 0 && (!super::super::tune::exact_indirect() || self.written_since_barrier(ga, bytes) || self.written_since_barrier(ia, ibytes)) {
+                    if self.rendering.is_some() {
+                        self.end_rendering();
+                    } else {
+                        self.barrier();
+                    }
+                }
+                GPU_ARG_DRAWS.fetch_add(1, Ordering::Relaxed);
+                Some((buffer, off, n, stride, ibuf, ioff))
+            }
+            // Not indexed (`Cp::draw_indirect_gpu`): the records alone.
+            (Some((ga, n, stride)), None) => {
+                let bytes = (n as u64 - 1) * stride as u64 + 16;
+                let Some((buffer, off, _)) = self.fe2_place(ga, bytes, false) else {
+                    return Err(format!("indirect draw arguments {ga:#x}+{bytes:#x} are not mapped GPU memory (draw skipped)"));
+                };
+                if super::super::tune::skip_barriers() & 2 == 0 && (!super::super::tune::exact_indirect() || self.written_since_barrier(ga, bytes)) {
+                    if self.rendering.is_some() {
+                        self.end_rendering();
+                    } else {
+                        self.barrier();
+                    }
+                }
+                GPU_ARG_DRAWS.fetch_add(1, Ordering::Relaxed);
+                Some((buffer, off, n, stride, vk::Buffer::null(), 0))
+            }
+            _ => None,
+        };
         let t_bind = since(t0);
         // (A buffer-delta draw keeps the instance: the draw before it
         // neither sampled nor stored an attachment of it.)
@@ -3937,7 +4024,7 @@ impl Exec {
                 }
             }
             let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).or_else(|| {
-                a.index.and_then(|(addr, size)| {
+                a.index.filter(|_| gpu_args.is_none()).and_then(|(addr, size)| {
                     let bytes = a.count as u64 * size as u64;
                     self.pre_copy(addr, bytes).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index()))
                 })
@@ -3972,6 +4059,17 @@ impl Exec {
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
                 let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
+            } else if let (Some((abuf, aoff, n, stride, ibuf, ioff)), Some((_, size))) = (gpu_args, a.index) {
+                // The whole index buffer bound (from the mirror); the GPU
+                // reads each record's count, first index, vertex offset and
+                // first instance.
+                let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
+                c.device.cmd_bind_index_buffer(cmd, ibuf, ioff, ty);
+                c.device.cmd_draw_indexed_indirect(cmd, abuf, aoff, n, stride);
+            } else if let (Some((abuf, aoff, n, stride, _, _)), None) = (gpu_args, a.index) {
+                // Not indexed: the GPU reads each record's vertex count, instance count, first
+                // vertex and first instance.
+                c.device.cmd_draw_indirect(cmd, abuf, aoff, n, stride);
             } else {
             match a.index {
                 Some((_, size)) if snap.is_some() => {
@@ -4111,14 +4209,14 @@ impl Exec {
         lap.mark(17);
         if super::laps() && !first {
             let c = &DELTA_COST[kind][was_delta as usize];
-            c[0].fetch_add(lap.local.iter().sum::<u64>(), Ordering::Relaxed);
-            c[1].fetch_add(1, Ordering::Relaxed);
+            super::lap_add(&c[0], lap.local.iter().sum::<u64>());
+            super::lap_add(&c[1], 1);
             let depth_only = fixed.colors.iter().all(Option::is_none);
             let s = &STEPS_SPLIT[(kind == 2) as usize * 4 + depth_only as usize * 2 + was_delta as usize];
             for (k, v) in lap.local[..18].iter().enumerate() {
-                s[k].fetch_add(*v, Ordering::Relaxed);
+                super::lap_add(&s[k], *v);
             }
-            s[18].fetch_add(1, Ordering::Relaxed);
+            super::lap_add(&s[18], 1);
         }
         if super::laps() {
             // The pair census: a draw that was not a buffer-delta draw whose pair one of the
@@ -4127,7 +4225,7 @@ impl Exec {
             let n = self.pair_ring_n as usize;
             if !was_delta && !first {
                 let pos = (0..n.min(8)).find(|&k| self.pair_ring[(n - 1 - k) % 8] == pair);
-                PAIR_CENSUS[0].fetch_add(1, Ordering::Relaxed);
+                super::lap_add(&PAIR_CENSUS[0], 1);
                 let slot = match pos {
                     Some(0) => 1,
                     Some(k) if k < 2 => 2,
@@ -4136,7 +4234,7 @@ impl Exec {
                     None if n == 0 => 5,
                     None => 6,
                 };
-                PAIR_CENSUS[slot].fetch_add(1, Ordering::Relaxed);
+                super::lap_add(&PAIR_CENSUS[slot], 1);
             }
             if n == 0 || self.pair_ring[(n - 1) % 8] != pair {
                 self.pair_ring[n % 8] = pair;
@@ -4149,16 +4247,16 @@ impl Exec {
         }
         if super::laps() {
             if first {
-                super::DRAW_STEPS_FIRST[kind][18].fetch_add(1, Ordering::Relaxed);
+                super::lap_add(&super::DRAW_STEPS_FIRST[kind][18], 1);
             } else {
-                super::DRAW_STEPS[kind][18].fetch_add(1, Ordering::Relaxed);
+                super::lap_add(&super::DRAW_STEPS[kind][18], 1);
             }
             if gpu_open {
                 let g = &super::DRAW_STEPS_GPU[kind];
                 for (c, &ns) in g.iter().zip(lap.local.iter().take(18)) {
-                    c.fetch_add(ns, Ordering::Relaxed);
+                    super::lap_add(&c, ns);
                 }
-                g[18].fetch_add(1, Ordering::Relaxed);
+                super::lap_add(&g[18], 1);
             }
             lap.slow(&self.name, || format!("vs {vs_addr:#x} ps {ps_addr:#x}{}", if first { ", first of its batch" } else { "" }));
         }
@@ -4289,6 +4387,11 @@ pub(crate) struct GpuDrawRun {
     /// (`Decided::run_user`), and the first draw's user data.
     run_user: [u32; 2],
     first_user: [[u32; 32]; 2],
+    /// The user-data words the run's roots were valued from (the first draw's preparation's,
+    /// at most 32): an append values them from as many. (A root on the stage's last user
+    /// word reads its high half from the word after; with only `users` words an append
+    /// valued it 0 and was always refused, 2026-11-30.)
+    user_len: [usize; 2],
     /// The vertex stage's user word that takes the start instance from
     /// `gl_BaseInstance` (`DrawArgs::base_inst`): its translation reads it
     /// there, so every draw of the run must.
@@ -4312,6 +4415,7 @@ impl GpuDrawRun {
             stages: [vs.clone(), ps.clone()],
             run_user: [d.stages[0].run_user, d.stages[1].run_user],
             first_user: [std::array::from_fn(|i| vs.user.get(i).copied().unwrap_or(0)), std::array::from_fn(|i| ps.user.get(i).copied().unwrap_or(0))],
+            user_len: [vs.user.len().min(32), ps.user.len().min(32)],
             base_inst,
             fe2_want,
         }
@@ -4531,7 +4635,8 @@ impl Exec {
         let vs_user: [u32; 32] = std::array::from_fn(|i| cp.reg(Space::Sh, 0x8C + i as u32));
         let ps_user: [u32; 32] = std::array::from_fn(|i| cp.reg(Space::Sh, 0x0C + i as u32));
         let users: [&[u32]; 2] = [&vs_user[..g.users[0].min(32)], &ps_user[..g.users[1].min(32)]];
-        if (0..2).any(|k| g.roots[k].iter().any(|&(root, v)| super::super::gpures::root_value(root, users[k]) != v) || (0..32).any(|j| g.run_user[k] & (1 << j) != 0 && users[k].get(j).copied().unwrap_or(0) != g.first_user[k][j])) {
+        let root_users: [&[u32]; 2] = [&vs_user[..g.user_len[0].max(g.users[0]).min(32)], &ps_user[..g.user_len[1].max(g.users[1]).min(32)]];
+        if (0..2).any(|k| g.roots[k].iter().any(|&(root, v)| super::super::gpures::root_value(root, root_users[k]) != v) || (0..32).any(|j| g.run_user[k] & (1 << j) != 0 && users[k].get(j).copied().unwrap_or(0) != g.first_user[k][j])) {
             stats[1].fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
@@ -4561,7 +4666,7 @@ impl Exec {
             }
             for k in 0..2 {
                 let st = &g.stages[k];
-                if self.fe2_gpu_ranges(&st.found, st.addr, users[k]).is_err() {
+                if self.fe2_gpu_ranges(&st.found, st.addr, root_users[k]).is_err() {
                     stats[3].fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
@@ -4569,7 +4674,7 @@ impl Exec {
         } else {
             for k in 0..2 {
                 let st = &g.stages[k];
-                if !super::gpu_pages_mapped(&g.items[k], users[k]) || !super::gpu_res_imported(&st.found, st.addr, st.tr.spec.gpu_res, users[k]) {
+                if !super::gpu_pages_mapped(&g.items[k], root_users[k]) || !super::gpu_res_imported(&st.found, st.addr, st.tr.spec.gpu_res, root_users[k]) {
                     stats[3].fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
@@ -5204,4 +5309,59 @@ pub(super) fn draw_diff_line() -> String {
         "    draws after a draw of the same programs (same executor): nothing different {}, the user data only {}, buffer resources (same images) {}, image resources {}; after other programs {}; right after it with the same context state (nothing recorded between): nothing different {}, the user data only {}, buffer resources {}, image resources {}; of the last, arguments by the CPU or none {}, GPU-read arguments next to the last's {}, at the same address {}, elsewhere {}; index base the same {}, within 64 MiB {}, farther {}, not indexed {}\n",
         v[0], v[1], v[2], v[3], v[4], c[0], c[1], c[2], c[3], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
     )
+}
+
+/// The status line of `f3_skip` ("" while it skipped none).
+pub(crate) fn f3_skip_line() -> String {
+    let w = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    if w(&F3_SKIPPED[0]) + w(&F3_SKIPPED[1]) == 0 {
+        return String::new();
+    }
+    format!("    GPU-resolved draws prepared the CPU way at once after front end 2's refusals: {} (retried {})\n", w(&F3_SKIPPED[0]), w(&F3_SKIPPED[1]))
+}
+
+thread_local! {
+    /// Front end 2's refusals of a GPU-resolved pair's chains on this thread (`f3_skip`):
+    /// [consecutive refusals, draws prepared the CPU way since].
+    static F3_STREAK: std::cell::RefCell<HashMap<(u64, u64), (u32, u32)>> = std::cell::RefCell::new(HashMap::new());
+}
+/// Draws of a pair prepared the CPU way at once (`f3_skip`), and retries.
+pub(crate) static F3_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Refusals in a row after which a pair's draws skip the GPU-resolved preparation, and how
+/// many draws until it is tried again.
+const F3_SKIP_AFTER: u32 = 4;
+const F3_SKIP_RETRY: u32 = 256;
+
+/// Whether a draw of GPU-resolved pair `pair` goes the CPU way at once: its chains were refused
+/// by front end 2 for its last `F3_SKIP_AFTER` draws (a load in memory none of the arena's
+/// buffers hold: 5.4M draws prepared twice in a run, 2026-11-30), but every `F3_SKIP_RETRY`th.
+fn f3_skip(pair: (u64, u64)) -> bool {
+    F3_STREAK.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(e) = m.get_mut(&pair) else { return false };
+        if e.0 < F3_SKIP_AFTER {
+            return false;
+        }
+        e.1 += 1;
+        if e.1 >= F3_SKIP_RETRY {
+            e.1 = 0;
+            F3_SKIPPED[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        F3_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+        true
+    })
+}
+
+/// A GPU-resolved run's first draw of `pair`: whether front end 2 refused its chains.
+fn f3_note(pair: (u64, u64), refused: bool) {
+    F3_STREAK.with(|m| {
+        let mut m = m.borrow_mut();
+        if refused {
+            let e = m.entry(pair).or_insert((0, 0));
+            e.0 = e.0.saturating_add(1);
+        } else {
+            m.remove(&pair);
+        }
+    })
 }

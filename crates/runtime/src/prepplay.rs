@@ -1186,10 +1186,8 @@ impl Play {
             let seconds = std::env::var("DS_RELAY_GAMEPLAY_SECONDS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).min(180);
             if seconds > 0 {
                 self.sleep(5.0)?;
-                #[cfg(target_os = "linux")]
                 { self.relay_settle()?; self.relay_capture_barrier()?; }
                 self.shot("measurement-scene");
-                #[cfg(target_os = "linux")]
                 self.relay_capture_barrier()?;
                 let cpu_profile = cfg!(target_os = "linux") && std::env::var("DS_RELAY_CPU_PROFILE").ok().as_deref() == Some("1");
                 if cpu_profile { crate::gpu::reset_profile(); }
@@ -1198,7 +1196,6 @@ impl Play {
                 self.shot("gameplay-measure-begin");
                 #[cfg(target_os = "linux")]
                 crate::hle::libs::videoout::arm_relative_shots("measure", "DS_MEASURE_SHOTS");
-                #[cfg(target_os = "linux")]
                 crate::platform::present_timing::begin();
                 // Wall time: a slow renderer must not extend the measurement.
                 #[cfg(target_os = "linux")]
@@ -1240,7 +1237,6 @@ impl Play {
                         std::thread::sleep(Duration::from_millis(250));
                     }
                 }
-                #[cfg(target_os = "linux")]
                 crate::platform::present_timing::end("gameplay");
                 self.shot("gameplay-measure-end");
                 self.measuring = false;
@@ -1300,7 +1296,6 @@ impl Play {
             return Err(End::Failed("no offline notice".into()));
         }
         self.sleep(2.0)?;
-        #[cfg(target_os = "linux")]
         if self.relay { return self.relay_load_save(); }
         let m = self.w.mark();
         self.press("cross", 300);
@@ -1310,7 +1305,6 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn relay_load_save(&mut self) -> Result<(), End> {
         use crate::platform::steady::{ResumeAction, ResumeWait};
         // Continue Offline was just observed. Only retry this same menu with the boot HUD;
@@ -1337,6 +1331,7 @@ impl Play {
                     self.press_flips("cross", 2);
                 }
                 ResumeAction::Ready => {
+                    #[cfg(target_os = "linux")]
                     crate::hle::libs::videoout::arm_relative_shots("load", "DS_LOAD_SHOTS");
                     self.step("saved-load gameplay observed"); return Ok(());
                 }
@@ -1352,12 +1347,16 @@ impl Play {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn relay_continue(&mut self) -> Result<(), End> {
+        if let Some((settle, window)) = idle_mode() {
+            self.continue_save()?;
+            return self.relay_idle(settle, window);
+        }
         self.continue_save()?;
         self.relay_settle()?;
         self.step("saved game resumed in gameplay");
         self.relay_capture_barrier()?;
+        #[cfg(target_os = "linux")]
         if std::env::var("DS_RELAY_STEADY").ok().as_deref() == Some("1") {
             return self.relay_steady();
         }
@@ -1408,6 +1407,104 @@ impl Play {
         }
         if std::env::var("DS_RELAY_SHORT").ok().as_deref() != Some("1") { self.menu()?; }
         self.sleep(1.0)
+    }
+
+    /// The save measurement (`DS_RELAY_IDLE`): the save continued, the player left standing
+    /// until the frame rate settles (at most `settle` seconds), then the frame rate over `window`
+    /// seconds logged ("relay idle fps") and written to `idle-fps.txt` in the run folder; the
+    /// session then ends.
+    ///
+    /// Settled: at least `MIN_SETTLE` s after gameplay showed, the frame rates of the last two
+    /// three-second spans (sampled every 0.5 s) within `SETTLE_DRIFT` fps of each other. (The
+    /// rate climbs for ~15 s after gameplay shows, with flat stretches on the way: 2026-12-01, a
+    /// spread of one-second rates over 2.5 s "settled" at 44-45 fps after 7 s, then measured 48,
+    /// and two three-second spans "settled" at 39-44 fps after 9 s, then measured 49-50.)
+    fn relay_idle(&mut self, settle: f64, window: f64) -> Result<(), End> {
+        const MIN_SETTLE: f64 = 15.0;
+        const SETTLE_DRIFT: f64 = 0.7;
+        let at = crate::log::elapsed_ms() as f64 / 1000.0;
+        crate::info!("relay idle: gameplay at {at:.1} s from launch; standing until settled (at most {settle} s), then measuring {window} s");
+        let start = Instant::now();
+        let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+        let settled = loop {
+            self.check_stop()?;
+            let now = Instant::now();
+            samples.push_back((now, crate::gpu::FRAMES.load(Relaxed)));
+            while samples.len() > 13 {
+                samples.pop_front();
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            if elapsed >= settle {
+                break None;
+            }
+            if elapsed >= MIN_SETTLE && samples.len() == 13 {
+                // The rates over samples 0..6 and 6..12 (three seconds each).
+                let rate = |a: (Instant, u64), b: (Instant, u64)| (b.1 - a.1) as f64 / b.0.duration_since(a.0).as_secs_f64().max(1e-3);
+                let (lo, hi) = (rate(samples[0], samples[6]), rate(samples[6], samples[12]));
+                if (hi - lo).abs() <= SETTLE_DRIFT {
+                    break Some((elapsed, lo, hi));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        match settled {
+            Some((s, a, b)) => crate::info!("relay idle: settled after {s:.1} s ({a:.1} then {b:.1} fps over three-second spans); measuring {window} s"),
+            None => crate::info!("relay idle: settled after {settle:.1} s (not steady by then); measuring {window} s"),
+        }
+        // `DS_RELAY_WALK=1`: the window walks forward (the left stick held up) and turns the
+        // camera right for half a second every 4 s, so new parts of the level stream in (the
+        // stutters a player meets; standing still never showed them, 2026-12-01).
+        let walk = std::env::var("DS_RELAY_WALK").ok().as_deref() == Some("1");
+        // (`DS_FE2_CALLERS=1`, diagnosis: front end 2's checks by caller over the window only,
+        // logged at its end; the totals at exit count from boot, 2026-12-05.)
+        if crate::gpu::fe2::callers_on() {
+            crate::gpu::fe2::reset_callers();
+        }
+        self.measuring = true;
+        crate::platform::present_timing::begin();
+        // (The GPU's busy time per frame over the window, `hitch::gpu_window_clause`: a new
+        // window here, its clause on the result line; whether the GPU or the command processors
+        // hold the frame rate, without a profiler's cost, 2026-12-02.)
+        let _ = crate::gpu::hitch::gpu_window_clause();
+        let (t0, f0) = (Instant::now(), crate::gpu::FRAMES.load(Relaxed));
+        if walk {
+            self.press("ls_up", (window * 1000.0) as u64);
+        }
+        let mut next_turn = 2.0;
+        while t0.elapsed() < Duration::from_secs_f64(window) {
+            self.check_stop()?;
+            if walk && t0.elapsed().as_secs_f64() >= next_turn {
+                self.press("rs_right", 500);
+                next_turn += 4.0;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (secs, f1) = (t0.elapsed().as_secs_f64(), crate::gpu::FRAMES.load(Relaxed));
+        crate::platform::present_timing::end("idle");
+        self.measuring = false;
+        let fps = (f1 - f0) as f64 / secs;
+        // Frame times from the presentation samples: the 1% low, frames past 33 and 50 ms, the worst.
+        let lows = crate::run_dir().and_then(|d| frame_lows(&d.join("idle-presentation.csv"))).map_or(String::new(), |(n, low, f33, f50, worst)| {
+            format!("; {n} frames, 1% low {low:.1} fps, {f33} over 33 ms, {f50} over 50 ms, worst {worst:.0} ms")
+        });
+        // (With present waits, what the screen showed: `on_screen`.)
+        let lows = lows + &crate::run_dir().and_then(|d| on_screen(&d.join("idle-presentation.csv"))).unwrap_or_default();
+        // (A frame's GPU time comes in a few flips after it: the window's last ones too.)
+        std::thread::sleep(Duration::from_millis(150));
+        let gpu = crate::gpu::hitch::gpu_window_clause();
+        let line = format!("{fps:.1} fps over {secs:.1} s (flips {f0}..{f1}); gameplay at {at:.1} s from launch{lows}{}{gpu}", if walk { "; walking" } else { "" });
+        crate::info!("relay idle fps: {line}");
+        if crate::gpu::fe2::callers_on() {
+            crate::info!("relay idle: front end 2's checks by caller over the window (flips {f0}..{f1}):
+{}", crate::gpu::fe2::callers_line());
+        }
+        if let Some(dir) = crate::run_dir() {
+            let _ = std::fs::write(dir.join("idle-fps.txt"), format!("{line}\n"));
+        }
+        // The picture right after the window, for the run's check (`fastrun.sh` keeps the newest).
+        self.shot("measured-end");
+        let _ = self.relay_capture_barrier();
+        Ok(())
     }
 
     /// Native-resolution benchmark. Wall-clock input slots keep the timed route bounded;
@@ -1513,7 +1610,6 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn relay_flips(&self, count: u64) -> Result<(), End> {
         let start = crate::gpu::FRAMES.load(Relaxed);
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -1525,7 +1621,6 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn relay_capture_barrier(&self) -> Result<(), End> {
         // A flip only starts readback. Wait for the complete request/readback/PNG
         // lifetime, outside the timed phase. A thermal pause can exceed ten seconds.
@@ -1540,7 +1635,6 @@ impl Play {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     fn relay_settle(&mut self) -> Result<(), End> {
         // The 1.07 loading screen has HUD=304/768 and can briefly have no menu.
         // Real Outpost gameplay has HUD=880. The shared loose HUD test is for
@@ -2153,11 +2247,81 @@ mod tests {
     }
 }
 
+/// Frame-time statistics of a presentation sample file (`present_timing::end`): frames, the 1%
+/// low (fps at the 99th percentile frame time), frames over 33.4 and 50 ms, the worst frame (ms).
+fn frame_lows(csv: &Path) -> Option<(usize, f64, usize, usize, f64)> {
+    let text = std::fs::read_to_string(csv).ok()?;
+    let mut ts: Vec<u64> = text.lines().skip(1).filter_map(|l| {
+        let mut f = l.split(',');
+        (f.next()? == "submit").then_some(())?;
+        f.next()?;
+        f.next()?.parse().ok()
+    }).collect();
+    ts.sort_unstable();
+    if ts.len() < 10 {
+        return None;
+    }
+    let mut ms: Vec<f64> = ts.windows(2).map(|w| (w[1] - w[0]) as f64 / 1e6).collect();
+    let (f33, f50) = (ms.iter().filter(|&&m| m > 33.4).count(), ms.iter().filter(|&&m| m > 50.0).count());
+    ms.sort_by(|a, b| a.total_cmp(b));
+    let p99 = ms[((ms.len() as f64 * 0.99) as usize).min(ms.len() - 1)];
+    Some((ms.len(), 1000.0 / p99, f33, f50, *ms.last()?))
+}
+
+/// What the screen showed over a presentation sample file, where its presents were waited for
+/// (`DS_PRESENT_STATS=1` or Linux's display clock: "wait_complete" rows, when each was shown):
+/// how many frames stayed the usual number of the display's refreshes, and how many longer
+/// (a frame dropped on screen) or shorter. The 1% low above is from the present calls' times,
+/// which a frame's lateness inside a refresh moves without changing what is shown: at fade 200
+/// it read 55-58 where 1-1.5% of frames stayed 3 refreshes of a 120 Hz screen (2026-12-10).
+fn on_screen(csv: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(csv).ok()?;
+    let mut shown: Vec<(u64, u64)> = text.lines().skip(1).filter_map(|l| {
+        let mut f = l.split(',');
+        (f.next()? == "wait_complete").then_some(())?;
+        Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+    }).collect();
+    shown.sort_unstable();
+    #[cfg(target_os = "linux")]
+    let refresh = 1e9 / crate::displayclock::nominal_refresh().clamp(24.0, 500.0);
+    #[cfg(not(target_os = "linux"))]
+    let refresh = crate::displayclock::snapshot().map_or(1e9 / 60.0, |s| s.period.as_nanos() as f64);
+    // Refreshes between consecutive presents' shown times.
+    let counts: Vec<u64> = shown.windows(2).filter(|w| w[1].0 == w[0].0 + 1).map(|w| ((w[1].1.saturating_sub(w[0].1)) as f64 / refresh).round().max(1.0) as u64).collect();
+    if counts.len() < 10 {
+        return None;
+    }
+    let mut by = std::collections::BTreeMap::new();
+    for &c in &counts {
+        *by.entry(c).or_insert(0usize) += 1;
+    }
+    let (&usual, &n_usual) = by.iter().max_by_key(|e| *e.1)?;
+    let longer: usize = by.range(usual + 1..).map(|(_, &n)| n).sum();
+    let shorter = counts.len() - n_usual - longer;
+    Some(format!("; on screen {} frames: {:.1}% held {usual} refreshes, {longer} longer, {shorter} shorter", counts.len(), 100.0 * n_usual as f64 / counts.len() as f64))
+}
+
+/// Test mode for frame-rate measurements, not for players (`DS_RELAY_IDLE=<settle s>:<window s>`
+/// with `--relay-continue`): the save continued, then `relay_idle` instead of the movement route.
+fn idle_mode() -> Option<(f64, f64)> {
+    let v = std::env::var("DS_RELAY_IDLE").ok()?;
+    let (a, b) = v.split_once(':')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
 /// The shared text-driven new-game/continue workflow, in the caller's isolated relay folder.
 /// No preparation folder deletion, player-save copying, or shader-tour changes are performed.
-#[cfg(target_os = "linux")]
 pub static RELAY_RESULT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-#[cfg(target_os = "linux")]
+/// The relay's settings before any worker starts (Windows' entry; Linux's sets the same itself):
+/// the title's text and name hooks, and the player's own controller and keyboard left unread.
+pub fn relay_setup() {
+    unsafe {
+        crate::set_unless_given("DS_TEXT_HOOK", TEXT_HOOK);
+        std::env::set_var("DS_IME_TEXT", "Regaliant");
+    }
+    crate::input::SYSTEM_OFF.store(true, Relaxed);
+}
+
 pub fn start_relay(resume: bool) -> Result<(), String> {
     crate::log::tap_on();
     std::thread::Builder::new().name("linux-selfplay".into()).spawn(move || {
@@ -2167,18 +2331,26 @@ pub fn start_relay(resume: bool) -> Result<(), String> {
         let result = if resume { p.relay_continue() } else { p.newgame() };
         let success = result.is_ok();
         let message = match result {
-            Ok(()) => if resume && cfg!(target_os = "linux") && std::env::var("DS_RELAY_SHORT").ok().as_deref() == Some("1") { "saved game resumed, movement and attacks (short relay)" } else if resume { "saved game resumed, movement, attacks and menu" } else { "new game reached gameplay, movement, attacks and menu" }.to_string(),
+            Ok(()) => if resume && idle_mode().is_some() { "saved game resumed, idle frame rate measured" } else if resume && cfg!(target_os = "linux") && std::env::var("DS_RELAY_SHORT").ok().as_deref() == Some("1") { "saved game resumed, movement and attacks (short relay)" } else if resume { "saved game resumed, movement, attacks and menu" } else { "new game reached gameplay, movement, attacks and menu" }.to_string(),
             Err(End::Failed(why)) => format!("FAILED: {why}"),
             Err(_) => "STOPPED before completing self-play".to_string(),
         };
-        p.shot("selfplay-result");
+        // (A measured save test (`DS_RELAY_IDLE`) ends at once: no final capture to wait for.)
+        let quick = success && resume && idle_mode().is_some();
+        if !quick {
+            p.shot("selfplay-result");
+        }
         crate::info!("Linux self-play result: {message}");
         if let Some(dir) = crate::run_dir() {
             let _ = std::fs::write(dir.join("selfplay.txt"), message);
-            let _ = crate::uistate::dump_nodes(dir, "selfplay-final");
+            if !quick {
+                let _ = crate::uistate::dump_nodes(dir, "selfplay-final");
+            }
         }
         // Let the requested final capture reach a guest flip before the main thread drains.
-        std::thread::sleep(Duration::from_secs(5));
+        if !quick {
+            std::thread::sleep(Duration::from_secs(5));
+        }
         RELAY_RESULT.store(if success { 0 } else { EXIT_FAILED }, std::sync::atomic::Ordering::Release);
     }).map(|_| ()).map_err(|e| e.to_string())
 }

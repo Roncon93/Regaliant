@@ -20,6 +20,7 @@ pub mod slotcensus;
 pub mod hitch;
 pub mod runprobe;
 pub mod smalltrack;
+pub mod stat;
 /// Run-time switches for A/B measurements within one run (`tune <name>
 /// <value>`; slowly varying load from other GPU users cancels out), each
 /// seeded from its environment variable.
@@ -35,7 +36,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 190] = [
+    static ALL: [Tunable; 191] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -226,6 +227,7 @@ pub mod tune {
         Tunable { name: "tick_lead", env: "DS_TICK_LEAD", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "layer_clears", env: "DS_LAYER_CLEARS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "arm_inline_max", env: "DS_ARM_INLINE_MAX", default: 1024, value: AtomicU64::new(UNSET) },
+        Tunable { name: "forward_compute", env: "DS_FORWARD_COMPUTE", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -253,9 +255,22 @@ pub mod tune {
     #[inline(never)]
     fn first_get(i: usize) -> u64 {
         let t = &ALL[i];
-        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(t.default);
+        let v = std::env::var(t.env).ok().and_then(|x| x.trim().parse().ok()).unwrap_or_else(|| machine_default(t));
         t.value.store(v, Ordering::Relaxed);
         v
+    }
+
+    /// A switch's default on this machine: `par_weight` 1000 with the graphics command processor
+    /// on a core of its own (`prio::own_core`, `prio::own_core_defaults`), `record_defer` 15 with
+    /// fusion's defaults (`exec::fusion_defaults`: Windows with that core), `default` otherwise.
+    fn machine_default(t: &Tunable) -> u64 {
+        if t.name == "par_weight" && super::prio::own_core_defaults() {
+            return 1000;
+        }
+        if t.name == "record_defer" && super::exec::fusion_defaults() {
+            return 15;
+        }
+        t.default
     }
 
     /// Label promises (`Cp::wait`).
@@ -946,7 +961,7 @@ pub mod tune {
         get(74)
     }
 
-    /// Batch slots of the graphics queue's command processor (2..=12, default 8; `slots` for
+    /// Batch slots of the graphics queue's command processor (2..=12, default 8, 12 on AMD Linux; `slots` for
     /// the others): its batches wait for a slot when the GPU is behind. 8
     /// against 4: level until 2026-11-12 (TRIED.md); 8 since then, once the
     /// SGPR rings moved to video memory (Castlewall Front x1.008, the swamp
@@ -1450,6 +1465,14 @@ pub mod tune {
     #[inline]
     pub fn arm_inline_max() -> u64 {
         get(189)
+    }
+
+    /// A compute queue's stage read does not wait for another queue's batch when that batch is a
+    /// submitted copy whose words memory already holds (`forward::enable_compute`): 1 on. Live.
+    /// On by default with an AMD GPU on Linux (`vk::init`); 0 elsewhere.
+    #[inline]
+    pub fn forward_compute() -> bool {
+        get(190) != 0
     }
 
     /// A stretch past a label wait whose check at its label (`Exec::past_current_for`) finds
@@ -2175,6 +2198,7 @@ pub mod prio;
 pub mod precache;
 pub mod fe2;
 pub mod zk;
+pub mod upk;
 pub mod kco;
 pub mod fe2census;
 pub mod precompile;
@@ -2858,6 +2882,8 @@ fn worker(q: &'static Queue, name: &str) {
     if q.id == GFX {
         forward::enable_here();
         prio::set_main();
+    } else {
+        forward::enable_compute();
     }
     shaders::set_compute_queue(q.id != GFX);
     if q.id != GFX {
@@ -3815,10 +3841,11 @@ pub fn status_ex(with_stacks: bool) -> String {
 "));
     }
     s.push_str(&format!(
-        "    gpu totals: {} submits, {} packets, {} draws ({} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later), {} dispatches, {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
+        "    gpu totals: {} submits, {} packets, {} draws ({} non-indexed indirect ones with arguments the GPU reads, {} from {} multi-draw packets, {} of them with a GPU-written count; {} indexed indirect draws dropped, their arguments past the index buffer, {} drawn as they read later), {} dispatches, {} EOP interrupts, {} flips, {} label waits latched (and {} by the label sampler, which saw {} values no CP wrote), {} passed on writes made after their submission, {} on counters past their value, {} passed on promises, {} CP reads waited for another queue{}\n",
         SUBMITS.load(Ordering::Relaxed),
         cp::PACKETS.load(Ordering::Relaxed),
         cp::DRAWS.load(Ordering::Relaxed),
+        cp::DI_DRAWS.load(Ordering::Relaxed),
         cp::MDI_DRAWS.load(Ordering::Relaxed),
         cp::MDI_PACKETS.load(Ordering::Relaxed),
         cp::MDI_COUNT_FROM_MEMORY.load(Ordering::Relaxed),

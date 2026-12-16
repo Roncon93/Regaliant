@@ -379,6 +379,14 @@ thread_local! {
 /// Mappings cached per thread (`vma_bounds`).
 const VMA_CACHED: usize = 256;
 
+/// Mapping changes, readable-range checks (added per thread every `SPAN_CALLS_BATCH`), their
+/// cache misses, and mapping bounds looked up under the table's lock: for the GPU CPU self
+/// profile's windows (`gpu::cpu_profile`).
+pub fn window_counters() -> [(&'static str, u64); 4] {
+    let o = std::sync::atomic::Ordering::Relaxed;
+    [("mapping changes", MAP_GEN.load(o)), ("readable checks", SPAN_CALLS.load(o)), ("readable cache misses", SPAN_MISSES.load(o)), ("mapping bounds under the lock", VMA_STATS[1].load(o))]
+}
+
 /// `vma_bounds`' cache carried over mapping changes (`tune map_ranges`; `DS_VMA_REVALIDATE=0`:
 /// emptied at every change, as before 2026-12-03).
 fn vma_revalidate() -> bool {
@@ -1373,7 +1381,7 @@ pub fn commit_census() -> String {
     let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = |k: &str| st.lines().find_map(|l| l.strip_prefix(k)).and_then(|r| r.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()).unwrap_or(0);
     let gib = |k: u64| k as f64 / (1u64 << 20) as f64;
-    format!("memory: resident {:.2} GiB (anonymous {:.2}, file {:.2}, shared {:.2}), virtual {:.2} GiB (Linux)", gib(kb("VmRSS:")), gib(kb("RssAnon:")), gib(kb("RssFile:")), gib(kb("RssShmem:")), gib(kb("VmSize:")))
+    format!("memory: resident {:.2} GiB (anonymous {:.2}, file {:.2}, shared {:.2}), virtual {:.2} GiB, swapped {:.2} GiB (Linux)", gib(kb("VmRSS:")), gib(kb("RssAnon:")), gib(kb("RssFile:")), gib(kb("RssShmem:")), gib(kb("VmSize:")), gib(kb("VmSwap:")))
 }
 
 #[cfg(windows)]
@@ -1440,6 +1448,7 @@ pub fn commit_census() -> String {
 }
 
 /// `commit_census` every two minutes (a thread of its own; nothing else waits for it).
+#[cfg(windows)]
 pub fn start_commit_census() {
     let _ = std::thread::Builder::new().name("mem-census".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(120));
@@ -2193,6 +2202,12 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
 /// query cannot tell (no write watching, section-backed memory, a view window, whose writes
 /// faults tell).
 pub fn written_pages(lo: u64, hi: u64, out: &mut Vec<u64>) -> Option<()> {
+    // Section-backed memory has no write watch: the protection tracker answers (pages not held
+    // clean and protected since their last take; `zk`'s zero-known pages, never on before with
+    // sections, 2026-12-01).
+    if crate::sections::on() && hi > lo {
+        return crate::gpu::resident::maybe_written(lo, hi, out);
+    }
     if !write_watched() || crate::sections::on() || hi <= lo {
         return None;
     }
@@ -3220,6 +3235,17 @@ fn trace_map(op: &str, start: u64, end: u64, detail: std::fmt::Arguments) {
     }
 }
 
+/// The section a mapping of `kind` is a view of: direct memory's, the executable mappings'
+/// (modules and the runtime's own: `Sec::Code`), or the anonymous one (flexible memory).
+fn section_of(kind: VmaKind) -> crate::sections::Sec {
+    use crate::sections::Sec;
+    match kind {
+        VmaKind::Direct => Sec::Dmem,
+        VmaKind::Module | VmaKind::Internal => Sec::Code,
+        _ => Sec::Anon,
+    }
+}
+
 static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Maps the views of a new mapping (`sections`): the guest view and its
@@ -3231,7 +3257,8 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     let c1 = std::time::Instant::now();
     repaged(addr, size);
     let c2 = std::time::Instant::now();
-    let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
+    let which = section_of(kind);
+    let off = if which == Sec::Dmem { phys } else { sec::anon_alloc(size).ok_or(MemError::NoSpace)? };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
     let c3 = std::time::Instant::now();
     // The alias first, outside the mapping guard: it maps the same section bytes at another
@@ -3250,7 +3277,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
         if let Ok(slot) = alias {
             sec::alias_unref(addr, size, slot, |_, _| false);
         }
-        if which == Sec::Anon {
+        if which.anon_like() {
             sec::anon_free(off, size);
         }
         return Err(MemError::HostFailure(0));
@@ -3279,7 +3306,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
     if total.as_micros() >= 5_000 && COMMIT_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
         crate::info!("section commit {addr:#x}+{size:#x}: {} us under the mapping guard (view {} us: isolate {iso}, map {map}, zero {zero} for {} bytes, protect {protect}; settling {} us; the alias before it {alias_us} us)", total.as_micros(), (t1 - t0).as_micros(), sec::zeroed_bytes() - z0, t1.elapsed().as_micros());
     }
-    Ok((slots, if which == Sec::Anon { off } else { 0 }))
+    Ok((slots, if which.anon_like() { off } else { 0 }))
 }
 
 /// Unmaps the views of mapping `v` (`sections`): its guest view now, its
@@ -3461,7 +3488,8 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
 /// pages are reset.
 fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
-    let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+    let which = section_of(v.kind);
+    let off = if which == Sec::Dmem { v.phys } else { v.off };
     crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
@@ -3719,6 +3747,10 @@ impl MemState {
         let t_rg = std::time::Instant::now();
         if kind == VmaKind::Direct && prot != 0 {
             crate::gpu::dmempool::mapped(addr, size, phys);
+            // (`DS_BACK_MAPS=<MiB>`: a direct mapping that large has its mirror pages bound ahead.)
+            crate::gpu::resident::back_ahead_map(addr, size);
+            // (`DS_IMPORT_AHEAD=<MiB>`: one that large imported ahead.)
+            crate::gpu::exec::import_ahead(addr, size);
         }
         let t_pool = std::time::Instant::now();
         note_map_phases([t_unmapped - t_phase, t_committed - t_unmapped, t_inserted - t_committed, t_rg - t_inserted, t_pool - t_rg], size, !existing.is_empty(), kind);

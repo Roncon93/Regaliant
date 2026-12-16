@@ -1668,6 +1668,21 @@ impl<'a> T<'a> {
     /// of subgroup waves.
     pub fn subgroup_ballot(&mut self, c: Word) -> R<(Word, Word)> {
         let u = self.t.u32;
+        // Subgroup waves: lanes are the subgroup's invocations (`T::lane` is
+        // SubgroupLocalInvocationId, the subgroup at most 64 wide), so the
+        // subgroup's ballot is the mask itself (its active invocations' bits,
+        // as the OR reductions below give): one mask operation on AMD instead
+        // of two reductions of ~10 instructions each (the largest lighting
+        // program built 137 masks so, 2026-12-02).
+        if self.sg_waves {
+            self.b.capability(Capability::GroupNonUniform);
+            self.b.capability(Capability::GroupNonUniformBallot);
+            let sg = self.u(spirv::Scope::Subgroup as u32);
+            let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+            let lo = e(self.b.composite_extract(u, None, ballot, [0]))?;
+            let hi = if self.spec.wave64 { e(self.b.composite_extract(u, None, ballot, [1]))? } else { self.u(0) };
+            return Ok((lo, hi));
+        }
         let lane = self.lane()?;
         let one = self.u(1);
         let k31 = self.u(31);
@@ -2257,7 +2272,7 @@ impl<'a> T<'a> {
     /// hardware lanes are: a barrier before a read that follows writes, or a
     /// write that follows any access, since the last barrier.
     pub fn lds_order(&mut self, pc: u32, write: bool) -> R<()> {
-        if self.spec.stage != Stage::Compute {
+        if self.spec.stage != Stage::Compute || (self.sg_waves && sg64()) {
             return Ok(());
         }
         if self.w2 {
@@ -3051,13 +3066,18 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // the LDS is ordered within each wave, and across waves by their s_barriers only, as on the
     // hardware.
     let w2 = spec.wave_sg && lockstep && spec.stage == Stage::Compute;
+    // Native waves (`DS_SG64=1`, subgroups of 64 lanes that are the guest's waves): wave64
+    // compute programs the runtime marks as subgroup waves run wave-mask mode per subgroup
+    // with or without LDS, s_barrier or several waves (see `sg64`).
+    let sg64_waves = sg64() && spec.stage == Stage::Compute && spec.wave64 && structured && spec.sg_waves && (lockstep || code.iter().any(crate::cross_lane) || code.iter().any(|i| i.enc == Enc::Ds));
+    let lockstep = lockstep || sg64_waves;
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
     // several waves do: each vote one workgroup barrier at a lane-dependent
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = w2 || (lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots));
+    let wave_masks = sg64_waves || w2 || (lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots));
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -3065,6 +3085,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // too, by address), where the translation allows.
     let sg_waves_asked = spec.sg_waves || sg_waves_wanted(spec.code_base);
     let sg_waves_why = if !sg_waves_asked {
+        None
+    } else if sg64_waves {
         None
     } else if !wave_masks {
         Some("not in wave-mask mode")
@@ -3778,6 +3800,19 @@ fn wave_masks_wanted(addr: u64) -> bool {
         Err(_) => true,
         Ok(v) => v.split(',').any(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).is_ok_and(|x| x == addr && x != 0)),
     }
+}
+
+/// `DS_SG64=1` (on Linux with AMD graphics by default, the runtime's `LINUX_AMD_DEFAULTS`): the
+/// device runs compute subgroups of 64 lanes, each one of the guest's waves
+/// (the runtime requires that size, full subgroups, for wave64 programs it marks as subgroup
+/// waves: AMD RDNA). Subgroup waves are then exact for any wave64 program, with LDS and
+/// s_barrier too: a subgroup's invocations are a hardware wave's lanes, which exchange data
+/// through LDS in lockstep without barriers, as the title's code expects; s_barrier stays a
+/// workgroup barrier. Lockstep mode's workgroup votes and LDS ordering barriers are left out
+/// (on the RX 9060 XT they were ~22% of the GPU's time a frame in the tutorial, 2026-11-26).
+pub fn sg64() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_SG64").ok().as_deref() == Some("1"))
 }
 
 /// `DS_SGWAVE=<hex,...>`: subgroup waves for these programs too (by code

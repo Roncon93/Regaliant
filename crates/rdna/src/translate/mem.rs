@@ -2083,6 +2083,34 @@ fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
         if tr.spec.marks_part {
             return mark_partitioned(tr, marks, w, m0, m1, n);
         }
+        // Consecutive stores (every active lane's first dword at the same
+        // start plus its subgroup index times `n`: a lane's thread index into
+        // a buffer) take their words' bits from the subgroup's ballot
+        // (`mark_linear`); the others go on below.
+        let linear_done = if n <= 2 && !tr.spec.marks_held {
+            tr.b.capability(spirv::Capability::GroupNonUniform);
+            tr.b.capability(spirv::Capability::GroupNonUniformVote);
+            let sg = tr.u(spirv::Scope::Subgroup as u32);
+            let sl = tr.subgroup_lane()?;
+            // Whether the lanes' first dwords are one start plus their index times `k`.
+            let consecutive = |tr: &mut T, k: u32| -> R<Word> {
+                let kk = tr.u(k);
+                let off = e(tr.b.i_mul(u, None, sl, kk))?;
+                let start = e(tr.b.i_sub(u, None, d0, off))?;
+                e(tr.b.group_non_uniform_all_equal(b, None, sg, start))
+            };
+            let linear = consecutive(tr, n)?;
+            let (done, lin_b, other_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(done, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(linear, lin_b, other_b, []))?;
+            e(tr.b.begin_block(Some(lin_b)))?;
+            mark_linear(tr, marks, w, d0, sl, n)?;
+            ok(tr.b.branch(done))?;
+            e(tr.b.begin_block(Some(other_b)))?;
+            Some(done)
+        } else {
+            None
+        };
         // Lanes whose words lie within four of the first active lane's
         // (consecutive stores: usually all) combine their bits: one lane
         // stores at most five words for them. The others store their own.
@@ -2112,55 +2140,7 @@ fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
             }
             ors.push(e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, c, None))?);
         }
-        let el = e(tr.b.group_non_uniform_elect(b, None, sg))?;
-        let once = tr.spec.touch_test;
-        tr.guarded(el, &mut |tr| {
-            let scope = tr.u(spirv::Scope::Device as u32);
-            let sem = tr.u(0);
-            for (k, &o) in ors.iter().enumerate() {
-                let z = tr.u(0);
-                let any = e(tr.b.i_not_equal(tr.t.bool_, None, o, z))?;
-                tr.guarded(any, &mut |tr| {
-                    let kk = tr.u(k as u32);
-                    let wk = e(tr.b.i_add(u, None, first, kk))?;
-                    let z = tr.u(0);
-                    let p = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, wk]))?;
-                    let scope = tr.u(spirv::Scope::Device as u32);
-                    let sem = tr.u(0);
-                    e(tr.b.atomic_or(u, None, p, scope, sem, o))?;
-                    if once {
-                        return Ok(());
-                    }
-                    touch_page(tr, marks, wk)
-                })?;
-            }
-            if once {
-                // (`Spec::touch_test`: the words lie in the first word's page
-                // or the next; each page with a set word touched once.)
-                let (z, k31, k32) = (tr.u(0), tr.u(31), tr.u(32));
-                let lo = e(tr.b.bitwise_and(u, None, first, k31))?;
-                let (mut in_lo, mut in_hi) = (z, z);
-                for (k, &o) in ors.iter().enumerate() {
-                    let kk = tr.u(k as u32);
-                    let at = e(tr.b.i_add(u, None, lo, kk))?;
-                    let same = e(tr.b.u_less_than(tr.t.bool_, None, at, k32))?;
-                    let a = e(tr.b.select(u, None, same, o, z))?;
-                    let c = e(tr.b.select(u, None, same, z, o))?;
-                    in_lo = e(tr.b.bitwise_or(u, None, in_lo, a))?;
-                    in_hi = e(tr.b.bitwise_or(u, None, in_hi, c))?;
-                }
-                let any_lo = e(tr.b.i_not_equal(tr.t.bool_, None, in_lo, z))?;
-                tr.guarded(any_lo, &mut |tr| touch_page(tr, marks, first))?;
-                let any_hi = e(tr.b.i_not_equal(tr.t.bool_, None, in_hi, z))?;
-                tr.guarded(any_hi, &mut |tr| {
-                    let last = tr.u(ors.len() as u32 - 1);
-                    let wl = e(tr.b.i_add(tr.t.u32, None, first, last))?;
-                    touch_page(tr, marks, wl)
-                })?;
-            }
-            let _ = (scope, sem);
-            Ok(())
-        })?;
+        mark_words(tr, marks, first, &ors)?;
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(far_b)))?;
         if tr.spec.marks_held {
@@ -2202,8 +2182,148 @@ fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;
+        if let Some(done) = linear_done {
+            ok(tr.b.branch(done))?;
+            e(tr.b.begin_block(Some(done)))?;
+        }
         Ok(())
     })
+}
+
+/// One invocation of the subgroup ORs `ors[k]` into map word `first` + k (`ors.len()` <= 9
+/// consecutive words: the first word's page and the next) and touches their pages.
+fn mark_words(tr: &mut T, marks: Word, first: Word, ors: &[Word]) -> R<()> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let el = e(tr.b.group_non_uniform_elect(b, None, sg))?;
+    let once = tr.spec.touch_test;
+    tr.guarded(el, &mut |tr| {
+        for (k, &o) in ors.iter().enumerate() {
+            let z = tr.u(0);
+            let any = e(tr.b.i_not_equal(tr.t.bool_, None, o, z))?;
+            tr.guarded(any, &mut |tr| {
+                let kk = tr.u(k as u32);
+                let wk = e(tr.b.i_add(u, None, first, kk))?;
+                let z = tr.u(0);
+                let p = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, wk]))?;
+                let scope = tr.u(spirv::Scope::Device as u32);
+                let sem = tr.u(0);
+                e(tr.b.atomic_or(u, None, p, scope, sem, o))?;
+                if once {
+                    return Ok(());
+                }
+                touch_page(tr, marks, wk)
+            })?;
+        }
+        if once {
+            // (`Spec::touch_test`: the words lie in the first word's page
+            // or the next; each page with a set word touched once.)
+            let (z, k31, k32) = (tr.u(0), tr.u(31), tr.u(32));
+            let lo = e(tr.b.bitwise_and(u, None, first, k31))?;
+            let (mut in_lo, mut in_hi) = (z, z);
+            for (k, &o) in ors.iter().enumerate() {
+                let kk = tr.u(k as u32);
+                let at = e(tr.b.i_add(u, None, lo, kk))?;
+                let same = e(tr.b.u_less_than(tr.t.bool_, None, at, k32))?;
+                let a = e(tr.b.select(u, None, same, o, z))?;
+                let c = e(tr.b.select(u, None, same, z, o))?;
+                in_lo = e(tr.b.bitwise_or(u, None, in_lo, a))?;
+                in_hi = e(tr.b.bitwise_or(u, None, in_hi, c))?;
+            }
+            let any_lo = e(tr.b.i_not_equal(tr.t.bool_, None, in_lo, z))?;
+            tr.guarded(any_lo, &mut |tr| touch_page(tr, marks, first))?;
+            let any_hi = e(tr.b.i_not_equal(tr.t.bool_, None, in_hi, z))?;
+            tr.guarded(any_hi, &mut |tr| {
+                let last = tr.u(ors.len() as u32 - 1);
+                let wl = e(tr.b.i_add(tr.t.u32, None, first, last))?;
+                touch_page(tr, marks, wl)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// `mark_dwords` for consecutive stores (every active invocation's first dword `d0` at one
+/// start plus its subgroup index `sl` times `n`, `n` 1 or 2): the
+/// marked dwords are the active invocations' ballot from the first active one on, each bit
+/// widened to `n`, placed at the first active invocation's dword. Its bits in the three (`n` 1)
+/// or five (`n` 2) map words from that dword's are uniform (scalar) values: no
+/// reduction per word (four or five of them otherwise, ~10 instructions each on AMD). The same
+/// bits as the reductions give.
+fn mark_linear(tr: &mut T, marks: Word, w: Word, d0: Word, sl: Word, n: u32) -> R<()> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, w))?;
+    let f = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, d0))?;
+    let fl = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, sl))?;
+    let t = tr.bool_c(true);
+    let ballot = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, t))?;
+    let bx = e(tr.b.composite_extract(u, None, ballot, [0]))?;
+    let by = e(tr.b.composite_extract(u, None, ballot, [1]))?;
+    let c64 = |tr: &mut T, v: u64| -> Word { tr.b.constant_bit64(u64t, v) };
+    let wide = |tr: &mut T, v: Word| -> R<Word> { e(tr.b.u_convert(u64t, None, v)) };
+    let k32 = c64(tr, 32);
+    let k64 = c64(tr, 64);
+    let z64 = c64(tr, 0);
+    let lo64 = wide(tr, bx)?;
+    let hi64 = wide(tr, by)?;
+    let hi64 = e(tr.b.shift_left_logical(u64t, None, hi64, k32))?;
+    let all = e(tr.b.bitwise_or(u64t, None, hi64, lo64))?;
+    // (From the first active invocation's bit on: it stores dword `f`.)
+    let fl64 = wide(tr, fl)?;
+    let rel = e(tr.b.shift_right_logical(u64t, None, all, fl64))?;
+    let k31 = tr.u(31);
+    let s = e(tr.b.bitwise_and(u, None, f, k31))?;
+    let s64 = wide(tr, s)?;
+    let z = tr.u(0);
+    let aligned = e(tr.b.i_equal(b, None, s, z))?;
+    let back = e(tr.b.i_sub(u64t, None, k64, s64))?;
+    // (Shifts by 64 are undefined: a part shifted out whole is 0 when `s` is 0.)
+    let back = e(tr.b.select(u64t, None, aligned, z64, back))?;
+    let lo32 = |tr: &mut T, v: Word| -> R<Word> { e(tr.b.u_convert(u, None, v)) };
+    let hi32 = |tr: &mut T, v: Word| -> R<Word> {
+        let k32 = tr.b.constant_bit64(tr.t.u64, 32);
+        let h = e(tr.b.shift_right_logical(tr.t.u64, None, v, k32))?;
+        e(tr.b.u_convert(tr.t.u32, None, h))
+    };
+    // Bits shifted left by `s` across 64-bit parts: the part, and what it pushes into the next.
+    let up = |tr: &mut T, v: Word| -> R<(Word, Word)> {
+        let lo = e(tr.b.shift_left_logical(u64t, None, v, s64))?;
+        let out = e(tr.b.shift_right_logical(u64t, None, v, back))?;
+        let z64 = tr.b.constant_bit64(u64t, 0);
+        let out = e(tr.b.select(u64t, None, aligned, z64, out))?;
+        Ok((lo, out))
+    };
+    let ors: Vec<Word> = if n == 1 {
+        let (p0, p1) = up(tr, rel)?;
+        vec![lo32(tr, p0)?, hi32(tr, p0)?, lo32(tr, p1)?]
+    } else {
+        // Each bit doubled: a 32-bit half spread to the even bits of 64, then ORed with itself
+        // shifted by one.
+        let spread = |tr: &mut T, v32: Word| -> R<Word> {
+            let mut v = e(tr.b.u_convert(u64t, None, v32))?;
+            for (sh, m) in [(16u64, 0x0000_FFFF_0000_FFFFu64), (8, 0x00FF_00FF_00FF_00FF), (4, 0x0F0F_0F0F_0F0F_0F0F), (2, 0x3333_3333_3333_3333), (1, 0x5555_5555_5555_5555)] {
+                let k = tr.b.constant_bit64(u64t, sh);
+                let mk = tr.b.constant_bit64(u64t, m);
+                let x = e(tr.b.shift_left_logical(u64t, None, v, k))?;
+                let x = e(tr.b.bitwise_or(u64t, None, v, x))?;
+                v = e(tr.b.bitwise_and(u64t, None, x, mk))?;
+            }
+            let one = tr.b.constant_bit64(u64t, 1);
+            let x = e(tr.b.shift_left_logical(u64t, None, v, one))?;
+            e(tr.b.bitwise_or(u64t, None, v, x))
+        };
+        let rlo = lo32(tr, rel)?;
+        let rhi = hi32(tr, rel)?;
+        let e0 = spread(tr, rlo)?;
+        let e1 = spread(tr, rhi)?;
+        let (p0, c0) = up(tr, e0)?;
+        let (p1, c1) = up(tr, e1)?;
+        let p1 = e(tr.b.bitwise_or(u64t, None, p1, c0))?;
+        vec![lo32(tr, p0)?, hi32(tr, p0)?, lo32(tr, p1)?, hi32(tr, p1)?, lo32(tr, c1)?]
+    };
+    mark_words(tr, marks, first, &ors)
 }
 
 /// C5 (`Spec::marks_held`): `bits` for map word `w`, or 0 when the word's
@@ -3671,13 +3791,19 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     // Vulkan compares only on depth formats (on the RTX 4090 not R16_UNORM,
     // R16/R32_SFLOAT): comparisons on color views are emulated with a plain
     // sampler (`compare_texels`).
-    let manual_cmp = has_c && !depth && !get_lod && matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array);
-    if has_c && !depth && !manual_cmp && !get_lod {
-        tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
-    }
+    // (A multisampled resource cannot be sampled at all, with a comparison or not: its sample 0
+    // is fetched and compared, `ms_compare`. A comparison sample of one is invalid SPIR-V, which
+    // RADV's front end crashed on in radv_shader_spirv_to_nir, the RX 9060 XT, 2026-11-25.)
+    let ms = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
+    let manual_cmp = has_c && !get_lod && ((!depth && matches!(rdim, ImageDim::D1 | ImageDim::D1Array | ImageDim::D2 | ImageDim::D2Array)) || ms);
+    // A comparison on a color image of another dimension (3D, cube, cube array): sampled or
+    // gathered plainly, the result compared afterwards (`compare_by_sampler`), unfiltered. A
+    // comparison sample of a color cube array had crashed RADV's front end like the
+    // multisampled one above.
+    let cmp_after = has_c && !depth && !manual_cmp && !get_lod;
     // (An explicit-level sample's sampler without the upscalers' texture bias, the level the
     // program chose: `native::Handle::unbiased`.)
-    let compare = has_c && !manual_cmp && !get_lod;
+    let compare = has_c && !manual_cmp && !get_lod && !cmp_after;
     let svar = if tr.native.is_some() && !compare && super::native::lod_split() && super::native::explicit_lod(name) { super::native::sampler_placeholder_unbiased(tr, sidx)? } else { tr.sampler_var(sidx, compare)? };
     let sampler = if tr.native.is_some() { super::native::load_sampler(tr, svar)? } else { e(tr.b.load(tr.sampler_ty, None, svar, None, []))? };
     let si_ty = tr.b.type_sampled_image(img_ty);
@@ -3794,13 +3920,22 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     let mut mask = ImageOperands::NONE;
     let explicit;
     if let (Some((dx, dy)), false) = (&derivs, cube) {
-        let (vty, dx, dy) = if gdims == 1 {
-            // 1D images are 2D on the host: zero y gradient.
-            let z = tr.f(0.0);
-            (tr.t.v2f, vec![dx[0], z], vec![dy[0], z])
-        } else {
-            (if gdims == 2 { tr.t.v2f } else { tr.t.v3f }, dx.clone(), dy.clone())
+        // The gradients have the resource's dimensions, not the instruction's: 1D images are 2D
+        // on the host (a zero y gradient), and a 3D resource sampled by a 2D instruction gets a
+        // zero r gradient (its coordinates are padded the same way above). With the
+        // instruction's two, the SPIR-V was invalid ("Grad dx to have 3 components, but given
+        // 2", spirv-val) and RADV's compiler could crash on it at boot, 2026-12-02.
+        let need = if rdim == ImageDim::D3 { 3 } else { 2 };
+        let fit = |tr: &mut T, v: &[Word]| -> Vec<Word> {
+            let mut v = v.to_vec();
+            while v.len() < need {
+                v.push(tr.f(0.0));
+            }
+            v.truncate(need);
+            v
         };
+        let (dx, dy) = (fit(tr, dx), fit(tr, dy));
+        let vty = if need == 3 { tr.t.v3f } else { tr.t.v2f };
         let gx = e(tr.b.composite_construct(vty, None, dx))?;
         let gy = e(tr.b.composite_construct(vty, None, dy))?;
         mask |= ImageOperands::GRAD;
@@ -3899,8 +4034,12 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         let zf = tr.to_f(zc)?;
         // A gather's offset operand (samples had theirs folded into coord).
         let goff = if gather && mask.contains(ImageOperands::OFFSET) { operands.last().cloned() } else { None };
-        let arrayed = matches!(rdim, ImageDim::D1Array | ImageDim::D2Array);
-        compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff)?
+        if ms {
+            ms_compare(tr, ins, image, coord, zf, rdim == ImageDim::D2MsaaArray, gather, res_ty)?
+        } else {
+            let arrayed = matches!(rdim, ImageDim::D1Array | ImageDim::D2Array);
+            compare_texels(tr, ins, image, simg, coord, zf, arrayed, gather, goff)?
+        }
     } else if gather {
         let comp = tr.u(match ins.mimg_dmask() {
             2 => 1,
@@ -3915,12 +4054,29 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         } else {
             (m, operands)
         };
-        if let Some(zc) = zcmp {
+        if let (Some(zc), true) = (zcmp, cmp_after) {
+            let zf = tr.to_f(zc)?;
+            let comp0 = tr.u(0);
+            let g = e(tr.b.image_gather(res_ty, None, simg, coord, comp0, m, operands))?;
+            let mut c = [0; 4];
+            for (k, ck) in c.iter_mut().enumerate() {
+                let t = component_as_f(tr, g, res_ty, k as u32)?;
+                *ck = compare_by_sampler(tr, ins, zf, t)?;
+            }
+            e(tr.b.composite_construct(tr.t.v4f, None, c))?
+        } else if let Some(zc) = zcmp {
             let zf = tr.to_f(zc)?;
             e(tr.b.image_dref_gather(res_ty, None, simg, coord, zf, m, operands))?
         } else {
             e(tr.b.image_gather(res_ty, None, simg, coord, comp, m, operands))?
         }
+    } else if let (Some(zc), true) = (zcmp, cmp_after) {
+        let zf = tr.to_f(zc)?;
+        let s = if explicit { e(tr.b.image_sample_explicit_lod(res_ty, None, simg, coord, mask, operands))? } else { e(tr.b.image_sample_implicit_lod(res_ty, None, simg, coord, m, operands))? };
+        let t = component_as_f(tr, s, res_ty, 0)?;
+        let c = compare_by_sampler(tr, ins, zf, t)?;
+        let (z, one) = (tr.f(0.0), tr.f(1.0));
+        e(tr.b.composite_construct(tr.t.v4f, None, [c, z, z, one]))?
     } else if let Some(zc) = zcmp {
         let zf = tr.to_f(zc)?;
         let r = if explicit { e(tr.b.image_sample_dref_explicit_lod(f, None, simg, coord, zf, mask, operands))? } else { e(tr.b.image_sample_dref_implicit_lod(f, None, simg, coord, zf, m, operands))? };
@@ -3939,7 +4095,10 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     };
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
-    if (tr.lod_stats_var.is_some() || tr.lod_stats_native) && !gather && !has_c {
+    // (Not for a multisampled resource: it has no levels, and its LOD and per-level size
+    // queries are invalid SPIR-V, `OpImageQuerySizeLod` on an MS image, which `spirv-val`
+    // rejected in a learned spec of cs 0x1008a05b00 that RADV crashed on.)
+    if (tr.lod_stats_var.is_some() || tr.lod_stats_native) && !gather && !has_c && !ms {
         let how = match (&derivs, cube) {
             (Some((dx, dy)), false) => LodHow::Grad(dx.clone(), dy.clone()),
             _ if has_l => LodHow::Explicit(lod_or_clamp.unwrap()),
@@ -3948,6 +4107,12 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
         };
         record_lod(tr, ins, image, simg, (si_ty, sampler), coord, rdim, how)?;
     }
+    // A comparison's result is (r, 0, 0, 1) as floats (every path but a depth gather, which has
+    // the image's class): on an integer image their bits go to the VGPRs as the image's class,
+    // as the hardware writes them. (Extracted as that class from the float vector, the SPIR-V was
+    // invalid: "Result type (OpTypeInt) does not match ... (OpTypeFloat)", spirv-val, 2026-12-02.)
+    let float_cmp = zcmp.is_some() && !(gather && !cmp_after && !manual_cmp);
+    let res = if float_cmp && res_ty != tr.t.v4f { e(tr.b.bitcast(res_ty, None, res))? } else { res };
     write_result(tr, res)
 }
 
@@ -3959,6 +4124,61 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
 /// word2[20]; PCF as the hardware does) or takes the nearest one. Gathers
 /// return the four comparisons. The result is (r, 0, 0, 1) for samples.
 #[allow(clippy::too_many_arguments)]
+/// A comparison sample or gather of a multisampled resource: sample 0 of the texel the
+/// coordinates fall in (`ms_fetch`), compared with `zref` by the sampler's function (as
+/// `compare_texels` reads it); a gather gives the one result in all four components.
+fn ms_compare(tr: &mut T, ins: &Inst, image: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, res_ty: Word) -> R<Word> {
+    // (Fetched as the image's own class; an integer texel compared as its value.)
+    let texel = ms_fetch(tr, image, coord, arrayed, res_ty)?;
+    let t = component_as_f(tr, texel, res_ty, 0)?;
+    let c = compare_by_sampler(tr, ins, zref, t)?;
+    let (one, zero) = (tr.f(1.0), tr.f(0.0));
+    Ok(if gather { e(tr.b.composite_construct(tr.t.v4f, None, [c, c, c, c]))? } else { e(tr.b.composite_construct(tr.t.v4f, None, [c, zero, zero, one]))? })
+}
+
+/// Component `k` of texel vector `v` (of class `res_ty`) as a float value.
+fn component_as_f(tr: &mut T, v: Word, res_ty: Word, k: u32) -> R<Word> {
+    let f = tr.t.f32;
+    Ok(if res_ty == tr.t.v4i {
+        let x = e(tr.b.composite_extract(tr.t.i32, None, v, [k]))?;
+        e(tr.b.convert_s_to_f(f, None, x))?
+    } else if res_ty == tr.t.v4u {
+        let x = e(tr.b.composite_extract(tr.t.u32, None, v, [k]))?;
+        e(tr.b.convert_u_to_f(f, None, x))?
+    } else {
+        e(tr.b.composite_extract(f, None, v, [k]))?
+    })
+}
+
+/// 1.0 or 0.0: `zref` compared with texel value `t` by the instruction's sampler's compare
+/// function (word 0 bits 12-14, as the hardware reads it: never, <, =, <=, >, !=, >=, always).
+fn compare_by_sampler(tr: &mut T, ins: &Inst, zref: Word, t: Word) -> R<Word> {
+    let f = tr.t.f32;
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let sb = ins.mimg_ssamp() as u32;
+    let w0 = tr.sreg(sb)?;
+    let k12 = tr.u(12);
+    let k7 = tr.u(7);
+    let func = e(tr.b.shift_right_logical(u, None, w0, k12))?;
+    let func = e(tr.b.bitwise_and(u, None, func, k7))?;
+    let lt = e(tr.b.f_ord_less_than(bt, None, zref, t))?;
+    let eq = e(tr.b.f_ord_equal(bt, None, zref, t))?;
+    let gt = e(tr.b.f_ord_greater_than(bt, None, zref, t))?;
+    let le = e(tr.b.logical_or(bt, None, lt, eq))?;
+    let ge = e(tr.b.logical_or(bt, None, gt, eq))?;
+    let ne = e(tr.b.f_unord_not_equal(bt, None, zref, t))?;
+    let t_true = tr.b.constant_true(bt);
+    let mut r = tr.b.constant_false(bt);
+    for (v, cond) in [(1u32, lt), (2, eq), (3, le), (4, gt), (5, ne), (6, ge), (7, t_true)] {
+        let kv = tr.u(v);
+        let is = e(tr.b.i_equal(bt, None, func, kv))?;
+        r = e(tr.b.select(bt, None, is, cond, r))?;
+    }
+    let (one, zero) = (tr.f(1.0), tr.f(0.0));
+    Ok(e(tr.b.select(f, None, r, one, zero))?)
+}
+
 fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, zref: Word, arrayed: bool, gather: bool, goff: Option<Operand>) -> R<Word> {
     let f = tr.t.f32;
     let u = tr.t.u32;

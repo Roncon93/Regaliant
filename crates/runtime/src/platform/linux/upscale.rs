@@ -1,4 +1,6 @@
 //! Optional vendor upscalers are disabled on Linux; the original TAA draw remains active.
+// (The Windows module's interface: much of it is never used here.)
+#![allow(dead_code)]
 use ash::vk;
 use std::ffi::CString;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

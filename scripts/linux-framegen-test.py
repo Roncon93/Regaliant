@@ -140,7 +140,7 @@ def main():
     steady.prepare.protect_output(output.parent,game,os.environ)
     plan=dict(output=str(output),game=str(game),save_seed=str(seed),shader_seed=str(shaders),environment=environment(True,True),
         sessions=['steady-fg-validation-uffd']+(['unmeasured route warm-up','steady-a1-fg-off-uffd','steady-b1-fg-on-uffd'] if args.steady else []),
-        build='matching runtime in this checkout target, nice10/-j4; ABI 2 adapter refreshed from existing SDK source',
+        build='matching runtime in this checkout target, nice10/-j4; ABI 3 adapter refreshed from existing SDK source',
         cpu='shared lock, 8 logical CPUs/nice10/workers2; cool <=70C each session, 105C/60s abort',
         window='visible fullscreen native4K; null audio; scripted save resume and walking; no input grab',
         timeout_s=630,diagnostic_route_s=10,steady_route_s=90,
@@ -166,7 +166,7 @@ def main():
     try:
         with linux_guard.cpu_heavy_lock():
             # The reviewer merges source from a worktree. Build the matching runtime
-            # here too: ABI 1 binaries must not silently run against an ABI 2 bridge.
+            # here too: binaries of one ABI must not silently run against a bridge of another.
             # Pin target to this checkout even if the shell exports CARGO_TARGET_DIR.
             build_env=os.environ.copy()
             cache=next((p/'.cargo-home' for p in (repo,*repo.parents) if (p/'.cargo-home').is_dir()),repo/'.cargo-home')

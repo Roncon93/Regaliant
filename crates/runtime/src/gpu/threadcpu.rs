@@ -96,9 +96,17 @@ pub fn idle_census() -> bool {
 }
 
 /// Time-stamp counter cycles per second (measured over 20 ms at first use).
+/// Linux: the rate the kernel time module measured at boot (over 100 ms), when it has, not
+/// another 20 ms sleep on the first caller's thread: a timeline's first span in play slept there
+/// on queue 0x20's command processor with the graphics one waiting behind this lock ~20 ms
+/// (rk-2, rk-6, P591, 2026-12-08).
 pub fn tsc_hz() -> f64 {
     static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *HZ.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Some(hz) = crate::hle::kernel::time::initialized_tsc_hz().filter(|&h| h > 0) {
+            return hz as f64;
+        }
         let (c0, t0) = (unsafe { core::arch::x86_64::_rdtsc() }, Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(20));
         let c1 = unsafe { core::arch::x86_64::_rdtsc() };

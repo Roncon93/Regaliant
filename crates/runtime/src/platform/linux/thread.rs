@@ -6,22 +6,106 @@ pub fn enter(t: &'static GuestThread) {
     crate::log::set_thread_name(&t.name());
     crate::platform::fpu::enter();
     t.host_tid.store(unsafe { libc::syscall(libc::SYS_gettid) } as u64, Ordering::SeqCst);
+    // `tune guest_cpus` (AUTO: `prio::auto_guest_cpus`) for the title's threads as they start, as
+    // Windows applies it. Until 2026-12-02 Linux never applied it: `DS_GUEST_CPUS` changed nothing.
+    let cpus = crate::gpu::tune::guest_cpus();
+    if cpus != 0 {
+        if let Some(set) = guest_set(cpus) {
+            if unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) } != 0 {
+                crate::warn!("guest thread affinity {cpus:#x}: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+    let nice = nice_for(&t.name());
+    if nice > 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
+        crate::warn!("guest thread '{}' nice {nice}: {}", t.name(), std::io::Error::last_os_error());
+    }
 }
 
-pub fn apply_guest_cpus(mask: u64) {
-    // The mask uses host logical CPU numbers, matching the development control on Windows.
-    let tids: Vec<_> = THREADS.lock().iter().filter(|t| t.exited.try_lock().is_some_and(|e| e.is_none()))
-        .map(|t| t.host_tid.load(Ordering::Relaxed) as libc::pid_t).filter(|&t| t != 0).collect();
+/// `DS_JOB_NICE=<0-19>` (Linux; default 12; 0 off): the title's job workers ("JobWorker" in the
+/// name) at that nice value, below the GPU front end's threads at 0. Job workers at 12,
+/// user spot, P116, 6 interleaved runs each (2026-12-04): 58.05 / low 42.9 against 57.77 / 41.5 at
+/// 0 (5 against 0 level there; 57.70 / 41.5, 3 runs). Windows runs the front end above
+/// normal (`tune cp_priority` 1, the default), so that the graphics command processor and its
+/// recording workers come first when the title's job workers and the front end oversubscribe the
+/// CPUs; `SetThreadPriority` does nothing here (no silent realtime elevation), and an unprivileged
+/// process can't raise a thread above nice 0 (RLIMIT_NICE 0 on Bazzite) or lower a raised nice
+/// again, so the title's threads go down instead. In the fight at the benchmark spot a worker's chunk
+/// the GPU waited for ran 4.9 ms for 2.5 ms of CPU (P538 timeline, 2026-12-04).
+fn nice_for(name: &str) -> i32 {
+    static N: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let jobs = *N.get_or_init(|| {
+        let v = std::env::var("DS_JOB_NICE").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(12).clamp(0, 19);
+        if v != 0 {
+            crate::info!("guest threads' nice: job workers {v} (DS_JOB_NICE)");
+        }
+        v
+    });
+    if jobs > 0 && name.contains("JobWorker") { jobs } else { 0 }
+}
+
+/// Whether any guest thread is lowered (`nice_for`): host threads are then spawned from one at
+/// nice 0 (`spawn_host`).
+fn niced() -> bool {
+    nice_for("JobWorker") > 0
+}
+
+/// The calling thread's nice value (0 when unknown).
+fn own_nice() -> i32 {
+    unsafe {
+        *libc::__errno_location() = 0;
+        let n = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if *libc::__errno_location() != 0 { 0 } else { n }
+    }
+}
+
+type SpawnJob = (String, usize, Box<dyn FnOnce() + Send>, std::sync::mpsc::Sender<std::io::Result<()>>);
+
+/// A host thread at nice 0 that spawns host threads for lowered guest threads (`spawn_host`): a
+/// Linux thread starts with its creator's nice, which it could never lower again, so a GPU
+/// front-end thread a guest thread starts (a queue's command processor, its workers) would
+/// otherwise run at the title's lowered priority.
+static SPAWNER: Mutex<Option<std::sync::mpsc::Sender<SpawnJob>>> = Mutex::new(None);
+
+/// Starts the spawner (`SPAWNER`) when guest threads are lowered; on a host thread at nice 0,
+/// before the title's first thread.
+pub fn start_spawner() {
+    if !niced() || SPAWNER.lock().is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<SpawnJob>();
+    let r = std::thread::Builder::new().name("host-spawner".into()).spawn(move || {
+        for (name, stack, f, done) in rx {
+            let _ = done.send(spawn_direct(&name, stack, f));
+        }
+    });
+    match r {
+        Ok(_) => *SPAWNER.lock() = Some(tx),
+        Err(e) => crate::warn!("host spawner thread: {e}"),
+    }
+}
+
+/// The CPU set of `mask` (host logical CPU numbers; 0: all) within the process's launch
+/// affinity, which is a ceiling, including for live guest_cpus overrides.
+fn guest_set(mask: u64) -> Option<libc::cpu_set_t> {
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // The launch affinity is a ceiling, including for live guest_cpus overrides.
     if unsafe { libc::sched_getaffinity(std::process::id() as _, std::mem::size_of_val(&set), &mut set) } != 0 {
-        crate::warn!("read process CPU affinity: {}", std::io::Error::last_os_error()); return;
+        crate::warn!("read process CPU affinity: {}", std::io::Error::last_os_error());
+        return None;
     }
     if mask != 0 {
         for cpu in 0..libc::CPU_SETSIZE as usize {
             if cpu >= 64 || mask & (1 << cpu) == 0 { unsafe { libc::CPU_CLR(cpu, &mut set) }; }
         }
     }
+    Some(set)
+}
+
+pub fn apply_guest_cpus(mask: u64) {
+    // The mask uses host logical CPU numbers, matching the development control on Windows.
+    let tids: Vec<_> = THREADS.lock().iter().filter(|t| t.exited.try_lock().is_some_and(|e| e.is_none()))
+        .map(|t| t.host_tid.load(Ordering::Relaxed) as libc::pid_t).filter(|&t| t != 0).collect();
+    let Some(set) = guest_set(mask) else { return };
     for tid in tids {
         if unsafe { libc::sched_setaffinity(tid, std::mem::size_of_val(&set), &set) } != 0 {
             crate::warn!("thread {tid} affinity {mask:#x}: {}", std::io::Error::last_os_error());
@@ -55,6 +139,21 @@ pub fn sleep_or_wake(d: std::time::Duration, waker: &Waker) -> bool {
 }
 
 pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    // (From a lowered thread: through the spawner at nice 0, `start_spawner`.)
+    if niced() && own_nice() > 0 {
+        let tx = SPAWNER.lock().clone();
+        if let Some(tx) = tx {
+            let (dtx, drx) = std::sync::mpsc::channel();
+            if tx.send((name.to_string(), stack_size, f, dtx)).is_ok() {
+                return drx.recv().unwrap_or_else(|_| Err(std::io::Error::other("host spawner gone")));
+            }
+            return Err(std::io::Error::other("host spawner gone"));
+        }
+    }
+    spawn_direct(name, stack_size, f)
+}
+
+fn spawn_direct(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     std::thread::Builder::new().name(name.into()).stack_size(stack_size).spawn(move || {
         let _signals = crate::platform::signals::SignalStack::new().expect("guest signal stack");
         f();

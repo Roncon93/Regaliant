@@ -5,13 +5,30 @@ use std::time::Instant;
 struct Row { kind: &'static str, id: u64, ns: u64, costs: [f64; 6], generated: bool, age: f64, compute: f64 }
 struct State { begin: u64, rows: Vec<Row>, submitted: std::collections::HashMap<u64,bool>, reuse: serde_json::Value }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-fn now() -> u64 {
-    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t); }
-    t.tv_sec as u64*1_000_000_000 + t.tv_nsec as u64
+/// Nanoseconds on a monotonic clock: Linux's CLOCK_MONOTONIC (as other tools read it), elsewhere
+/// since the first call (the samples are only compared with each other).
+pub(crate) fn now() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t); }
+        t.tv_sec as u64*1_000_000_000 + t.tv_nsec as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+}
+/// The pipeline store's reuse counts (Linux's; none elsewhere).
+fn reuse_report() -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    { crate::gpu::pcache::reuse_report() }
+    #[cfg(not(target_os = "linux"))]
+    { serde_json::Value::Null }
 }
 pub fn begin() {
-    let reuse = crate::gpu::pcache::reuse_report();
+    let reuse = reuse_report();
     *STATE.lock() = Some(State { begin: now(), rows: Vec::with_capacity(16000), submitted: std::collections::HashMap::with_capacity(4096), reuse });
 }
 fn record(kind: &'static str, id: u64, ns: u64, costs: [f64; 6]) {
@@ -20,7 +37,11 @@ fn record(kind: &'static str, id: u64, ns: u64, costs: [f64; 6]) {
         // after a capture or swapchain wait. Submission is recorded before the waiter
         // receives its present ID. Both series use the same KHR ID when supported.
         if ns >= s.begin && s.rows.len() < 100000 {
+            #[cfg(target_os = "linux")]
             let (generated, age, compute) = crate::gpu::framegen::timing();
+            // (Frame generation's timings exist on Linux only.)
+            #[cfg(not(target_os = "linux"))]
+            let (generated, age, compute) = (false, 0.0, 0.0);
             if kind == "submit" { s.submitted.insert(id, generated); }
             else if !s.submitted.contains_key(&id) { return; }
             s.rows.push(Row { kind, id, ns, costs, generated: s.submitted[&id], age: if kind=="submit" {age}else{0.0}, compute: if kind=="submit" {compute}else{0.0} });
@@ -36,8 +57,10 @@ pub fn completed(id: u64) { record("wait_complete", id, now(), [0.; 6]); }
 pub fn end(phase: &str) {
     let Some(s) = STATE.lock().take() else { return };
     let Some(dir) = crate::run_dir() else { return };
-    let reuse = serde_json::json!({"begin":s.reuse,"end":crate::gpu::pcache::reuse_report()});
-    if let Err(e) = std::fs::write(dir.join(format!("{phase}-pipeline-reuse.json")), reuse.to_string()) { crate::warn!("pipeline reuse interval: {e}"); }
+    if !s.reuse.is_null() {
+        let reuse = serde_json::json!({"begin":s.reuse,"end":reuse_report()});
+        if let Err(e) = std::fs::write(dir.join(format!("{phase}-pipeline-reuse.json")), reuse.to_string()) { crate::warn!("pipeline reuse interval: {e}"); }
+    }
     use std::io::Write;
     let path = dir.join(format!("{phase}-presentation.csv"));
     let result = (|| -> std::io::Result<()> {

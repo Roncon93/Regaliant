@@ -7,6 +7,14 @@ pub fn run_dir() -> Option<&'static std::path::Path> { RUN_DIR.get().map(|p| p.a
 
 fn utc_stamp() -> String { dsconfig::utc_stamp() }
 
+/// The host heap: mimalloc, as on Windows (`heap`). On glibc's, malloc, free and realloc took
+/// ~4% of the graphics command processor's samples at a Boletarian Palace save (P69,
+/// 2026-12-02). mimalloc's arenas are placed by the kernel, above the guest range (`mem::GUEST_BASE`..
+/// `GUEST_END`, reserved only once `run` has started): `.cargo/config.toml` builds it without the
+/// hint addresses it would otherwise give them inside that range (2-6 TiB).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const EXIT_CPU: u32 = 8;
 fn player_error(message: &str) { eprintln!("{message}"); }
 fn shutdown(code: i32) -> ! {
@@ -22,9 +30,20 @@ fn shutdown(code: i32) -> ! {
     gpu::pcache::clear_crash_suspects();
     ::native::store::clear_crash_suspects();
     gpu::precompile::exact_flush();
+    gpu::pipeuse::flush_on_exit();
     gpu::trcache::flush();
     if let Some(dir) = run_dir() { let _ = std::fs::write(dir.join("pipeline-reuse.json"), gpu::pcache::reuse_report().to_string()); }
     info!("Linux shutdown complete: status {code}; process-lifetime workers end together");
+    // A profile-instrumented build (`-Cprofile-generate` with `--cfg dsport_pgo_gen`) writes its
+    // counters here: `_exit` below skips the profile runtime's exit hook.
+    #[cfg(dsport_pgo_gen)]
+    unsafe {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        let r = __llvm_profile_write_file();
+        info!("profile counters written (status {r})");
+    }
     log::flush();
     // Guest, Vulkan and SDL workers have process lifetime. libc exit runs DSO finalizers
     // concurrently with those workers (the relay faulted on a worker during that teardown).
@@ -42,6 +61,112 @@ fn fatal_exit(code: u32, why: &str) -> ! {
 /// the kernel refused.
 static THP_DISABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// `DS_HUGE_TEXT` (default with AMD graphics only, `0` off; P721 hg21 set on the Steam machine,
+/// three rotated rounds, 2026-12-09: 59.53 fps / 1% low 52.57 against 59.37 / 50.87 without,
+/// flips 600-900 17.12 ms against 17.17; instruction-TLB misses at L1 2.03 -> 0.58 a thousand
+/// instructions, page walks for fetches 0.145 -> 0.082): the program's code (its executable mapping's whole 2 MiB pages,
+/// ~12 of its ~14 MiB) copied at startup into anonymous memory on 2 MiB pages and moved over
+/// the file's mapping at the same addresses (`mremap`), so instruction fetches walk one TLB
+/// entry per 2 MiB instead of per 4 KiB (THP is `madvise` on the Steam machine: the file's
+/// pages stay 4 KiB). `DS_HUGE_BSS` (default and measured with it; L1 data-TLB misses 3.59 ->
+/// 3.25 a thousand instructions, walks level): the zero-filled statics (the span tables the
+/// recorders look up per draw, `exec::INFLIGHT_SPAN` and the like) marked `MADV_HUGEPAGE`
+/// before first use.
+mod hugepages {
+    const HP: usize = 2 << 20;
+    const MADV_COLLAPSE: i32 = 25;
+
+    /// Whether the machine's graphics are AMD's only (a DRM card of vendor 0x1002, none of
+    /// NVIDIA's 0x10de), read before Vulkan is up: the switches' default.
+    pub fn amd_only() -> bool {
+        let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return false };
+        let (mut amd, mut nvidia) = (false, false);
+        for e in dir.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            match std::fs::read_to_string(e.path().join("device/vendor")).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Ok("0x1002") => amd = true,
+                Ok("0x10de") => nvidia = true,
+                _ => {}
+            }
+        }
+        amd && !nvidia
+    }
+
+    /// A switch's value: `1` on, `0` off, unset: `default`.
+    pub fn on(name: &str, default: bool) -> bool {
+        match std::env::var(name).as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => default,
+        }
+    }
+
+    /// The executable's path and the mappings in /proc/self/maps: (start, end, perms, path) of each.
+    fn exe_maps() -> Option<(String, Vec<(usize, usize, String, String)>)> {
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        let mut v = Vec::new();
+        for l in maps.lines() {
+            let mut f = l.split_whitespace();
+            let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
+            let path = l.split_whitespace().nth(5).unwrap_or("").to_string();
+            let Some((a, b)) = range.split_once('-') else { continue };
+            let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+            v.push((a, b, perms.to_string(), path));
+        }
+        let exe = std::fs::read_link("/proc/self/exe").ok()?;
+        Some((exe.to_string_lossy().into_owned(), v))
+    }
+
+    /// `DS_HUGE_TEXT`: see above. Nothing changes when a step fails.
+    pub fn text() {
+        let Some((exe, maps)) = exe_maps() else { return };
+        let Some((lo, hi)) = maps.iter().find(|m| m.2.starts_with("r-x") && m.3 == exe).map(|m| (m.0, m.1)) else { return };
+        let start = lo.next_multiple_of(HP);
+        let end = hi & !(HP - 1);
+        if end <= start {
+            return;
+        }
+        let len = end - start;
+        unsafe {
+            let raw = libc::mmap(std::ptr::null_mut(), len + HP, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            if raw == libc::MAP_FAILED {
+                return;
+            }
+            let r0 = raw as usize;
+            let a = r0.next_multiple_of(HP);
+            if a > r0 {
+                libc::munmap(raw, a - r0);
+            }
+            if r0 + len + HP > a + len {
+                libc::munmap((a + len) as *mut libc::c_void, r0 + len + HP - (a + len));
+            }
+            libc::madvise(a as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+            std::ptr::copy_nonoverlapping(start as *const u8, a as *mut u8, len);
+            libc::madvise(a as *mut libc::c_void, len, MADV_COLLAPSE);
+            if libc::mprotect(a as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_EXEC) != 0
+                || libc::mremap(a as *mut libc::c_void, len, len, libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED, start as *mut libc::c_void) == libc::MAP_FAILED {
+                libc::munmap(a as *mut libc::c_void, len);
+            }
+        }
+    }
+
+    /// `DS_HUGE_BSS`: the executable's zero-filled statics (the anonymous mapping right after
+    /// its last file mapping) marked `MADV_HUGEPAGE`.
+    pub fn bss() {
+        let Some((exe, maps)) = exe_maps() else { return };
+        let Some(k) = maps.iter().rposition(|m| m.3 == exe) else { return };
+        let Some((lo, hi, perms, path)) = maps.get(k + 1).map(|m| (m.0, m.1, m.2.as_str(), m.3.as_str())) else { return };
+        if !path.is_empty() || !perms.starts_with("rw") || lo != maps[k].1 {
+            return;
+        }
+        unsafe { libc::madvise(lo as *mut libc::c_void, hi - lo, libc::MADV_HUGEPAGE) };
+    }
+}
+
 /// The kernel's page migration and compaction counters (`/proc/vmstat`) and free memory, for
 /// the heartbeat: threads that wait on a page being migrated stall behind the mmap lock.
 fn vmstat_line() -> Option<String> {
@@ -56,6 +181,16 @@ fn vmstat_line() -> Option<String> {
 fn main() {
     // Before any thread is pinned: the process's CPUs (`os::launch_cpu_mask`).
     crate::platform::os::launch_cpu_mask();
+    // (The code and statics on 2 MiB pages: `hugepages`; default with AMD graphics.)
+    {
+        let amd = hugepages::amd_only();
+        if hugepages::on("DS_HUGE_TEXT", amd) {
+            hugepages::text();
+        }
+        if hugepages::on("DS_HUGE_BSS", amd) {
+            hugepages::bss();
+        }
+    }
     // `DS_THP_DISABLE=1`: no transparent huge pages for this process, so khugepaged does not
     // collapse (migrate) the title's pages under it while it runs (threads then wait on the
     // pages' migration entries behind the mmap lock).
@@ -70,10 +205,63 @@ fn main() {
     }
 }
 
+/// The settings the Linux build was measured with on AMD graphics: the steady 60 fps at 1080p
+/// with the Low preset (a Ryzen 5 9600X with a Radeon RX 9060 XT, RADV; docs/technical/switches.md
+/// says what each does, docs/technical/changes.md what it measured). `apply_linux_amd_defaults` sets each one the
+/// environment and the player's diagnostics.txt leave unset.
+const LINUX_AMD_DEFAULTS: &[(&str, &str)] = &[
+    // Translation: wave64 compute programs as native 64-lane subgroups.
+    ("DS_SG64", "1"),
+    // Draws whose indirect records GPU work still writes read them on the GPU (indexed and not),
+    // and a parallel run's planning leaves such records to the GPU instead of waiting for them.
+    ("DS_GPU_MDI", "1"),
+    ("DS_GPU_DI", "1"),
+    ("DS_GPU_DII", "1"),
+    // The graphics command processor's waits: a label an unfinished batch promises is taken from
+    // the promise; held batches bind storage images from the memo instead of stopping.
+    ("DS_PROMISE_FIRST", "1"),
+    ("DS_HELD_STORAGE", "1"),
+    // Parallel recording: chunk i to worker i, waiters woken directly, workers warmed at thread
+    // start, queue 0x20 recorded serially, batch recording deferred (`tune record_defer`).
+    ("DS_PAR_AFFINE", "1"),
+    ("DS_PAR_WAKE", "1"),
+    ("DS_WORKER_WARM", "1"),
+    ("DS_PAR_COMPUTE_SERIAL", "20"),
+    ("DS_RECORD_DEFER", "1"),
+    // Front end 2: the copy-kernel log in a lock-free ring, checks without shared cache lines.
+    ("DS_COPY_RING", "1"),
+    ("DS_FE2_LEAN", "15"),
+    // Scheduling: a 200 us time slice for the command processors. (The title's idle job workers
+    // woken by job starts, `DS_JOB_KICK`: `jobidle::set_kick_default`, from `gpu::vk`.)
+    ("DS_FE_SLICE_US", "200"),
+    // Memory: guest mapping pieces rejoined in 2 MiB blocks; image slabs' holes not counted used.
+    ("DS_VMA_REJOIN", "1"),
+    ("DS_SLAB_EVICT", "0"),
+    // Presentation: frames presented from a compute queue, paced by the display's refreshes while
+    // Detail Distance is Short (`displayclock`).
+    ("DS_PRESENT_COMPUTE", "1"),
+    ("DS_LINUX_VBLANK_CLOCK", "2"),
+];
+
+/// `LINUX_AMD_DEFAULTS` set where the environment (or the player's diagnostics.txt, applied
+/// before) has no value. What it set, for the log.
+fn apply_linux_amd_defaults() -> Vec<String> {
+    let mut set = Vec::new();
+    for &(k, v) in LINUX_AMD_DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: at the start of `run`, before any thread of ours, as `apply_diagnostics`.
+            unsafe { std::env::set_var(k, v) };
+            set.push(format!("{k}={v}"));
+        }
+    }
+    set
+}
+
 fn run() -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::path::PathBuf;
     let diagnostics = apply_diagnostics();
+    let amd_defaults = if hugepages::amd_only() { apply_linux_amd_defaults() } else { Vec::new() };
     let mut args = std::env::args_os().skip(1);
     let mut app = std::env::var_os("DS_GAME_DIR").map(PathBuf::from);
     let mut scatter_check = None;
@@ -215,7 +403,24 @@ fn run() -> Result<(), String> {
     let run_dir = platform::files::output_path(&run_dir, &[&game.app]).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     // Environment-backed setup must precede log::init, which starts a flush thread.
-    if std::env::var_os("DS_SECTIONS").is_none() { unsafe { std::env::set_var("DS_SECTIONS", "1"); } }
+    // Section-backed guest memory is memfd-shared, which only NVIDIA's driver imports as host
+    // memory; amdgpu userptr (RADV) takes anonymous private pages alone, and checks them again
+    // at every submission. Without an NVIDIA card sections are backed by driver-owned dma-buf
+    // memory instead (`platform::dmabuf`, imported without userptr); failing that, the mixed
+    // private range with the kernel write watch keeping it importable.
+    let nvidia = nvidia_present();
+    if !nvidia && std::env::var_os("DS_LINUX_DMABUF").is_none() { unsafe { std::env::set_var("DS_LINUX_DMABUF", "1"); } }
+    let dmabuf = std::env::var("DS_LINUX_DMABUF").ok().as_deref() == Some("1") && platform::dmabuf::ready().is_ok();
+    if !dmabuf { unsafe { std::env::set_var("DS_LINUX_DMABUF", "0"); } }
+    let sections_default = nvidia || dmabuf;
+    if std::env::var_os("DS_SECTIONS").is_none() { unsafe { std::env::set_var("DS_SECTIONS", if sections_default { "1" } else { "0" }); } }
+    // (The native renderer's imports of guest memory, `native_rt::imports`, are host-pointer
+    // imports of that memfd-shared memory: without an NVIDIA card the driver refuses every one,
+    // and RADV (Mesa 26.2.7, an RX 9060 XT, 2026-12-14) then ends the process in its own clean-up,
+    // a null read in radv_alloc_memory, in the first seconds of play. There they are refused before
+    // the driver is asked, as `DS_NATIVE_IMPORT_FAIL=1`: 17-19 fps where main's renderer holds 60
+    // on the same walk (P809 17.4); with the imports off altogether, `DS_NATIVE_ALONE_IMPORTS=0`, 8-9 fps.)
+    if !nvidia && std::env::var_os("DS_NATIVE_IMPORT_FAIL").is_none() { unsafe { std::env::set_var("DS_NATIVE_IMPORT_FAIL", "1"); } }
     // (The native renderer's preparation, `native_rt::libprep`: its own device, main's renderer
     // never started.)
     if native_prepare { headless = true; }
@@ -237,12 +442,21 @@ fn run() -> Result<(), String> {
     info!("Regaliant Linux native bootstrap; game {} {}; read-only {}", game.id, game.version, game.app.display());
     info!("output: {}; user data: {}", run_dir.display(), user.display());
     info!("Linux shared renderer: offscreen={offscreen} headless={headless} load_only={load_only}");
+    info!(
+        "guest memory: DS_SECTIONS={} (default {}: NVIDIA card {}); sections: {}; MEM_WRITE_WATCH: {}",
+        std::env::var("DS_SECTIONS").unwrap_or_default(),
+        if sections_default { 1 } else { 0 },
+        if nvidia { "present" } else { "absent" },
+        platform::dmabuf::describe(),
+        platform::kww::describe()
+    );
     std::panic::set_hook(Box::new(|p| {
         eprintln!("FATAL Linux runtime panic: {p}\n{}", std::backtrace::Backtrace::force_capture());
         // A panic in the fault service must not strand a faulting guest forever.
         unsafe { libc::_exit(101) };
     }));
     if !diagnostics.is_empty() { info!("diagnostics.txt: {}", diagnostics.join(", ")); }
+    if !amd_defaults.is_empty() { info!("AMD graphics: the measured Linux defaults {}", amd_defaults.join(" ")); }
     let hash = dsconfig::game::executable_hash(&game).map_err(|e| e.to_string())?;
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", hash == dsconfig::game::TESTED_EBOOT);
     cpucheck::check();
@@ -383,6 +597,8 @@ fn run() -> Result<(), String> {
             }
         }).map_err(|e| e.to_string())?;
     }
+    // (Before the title's first thread: host threads its lowered threads start come from here.)
+    thread::start_spawner();
     let (stack, name, priority) = boot::read_proc_param(&eboot);
     let stack = stack.max(16 << 20);
     let guest = thread::new_thread(&name, eboot.entry, 0, stack, priority);
@@ -420,6 +636,8 @@ fn run() -> Result<(), String> {
     let mut cpu_window: Option<(std::time::Instant, u64, u32)> = None;
     let mut cpu_draining: Option<(u64, u32)> = None;
     let mut cpu_windows = 0u32;
+    let live_stats = std::env::var("DS_LIVE_STATS").ok().as_deref() == Some("1");
+    let mut last_live = std::time::Instant::now();
     while !thread.is_finished() {
         if let Some(dir) = crate::run_dir() {
             let trigger = dir.join("cpu-profile-now");
@@ -456,6 +674,19 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        // Testing only (`DS_LIVE_STATS=1`, the test dashboard): `live.txt` in the run folder,
+        // rewritten every 0.25 s with "<ms since start> <flips> <draws>" (0.5 s before 2026-12-04).
+        if live_stats && last_live.elapsed() >= std::time::Duration::from_millis(250) {
+            last_live = std::time::Instant::now();
+            if let Some(dir) = crate::run_dir() {
+                use std::sync::atomic::Ordering::Relaxed;
+                let line = format!("{} {} {}\n", started.elapsed().as_millis(), gpu::FRAMES.load(Relaxed), gpu::cp::DRAWS.load(Relaxed));
+                let tmp = dir.join("live.txt.tmp");
+                if std::fs::write(&tmp, line).is_ok() {
+                    let _ = std::fs::rename(&tmp, dir.join("live.txt"));
+                }
+            }
+        }
         let seconds = started.elapsed().as_secs();
         if seconds / heartbeat_period > reported {
             reported = seconds / heartbeat_period;
@@ -485,15 +716,17 @@ fn run() -> Result<(), String> {
                 info!("Linux adaptive: {seconds}s fg_packets={fg_packets} fg_real_shown={fg_real_shown} fg_generated_shown={fg_generated_shown} fg_repeats={fg_repeats} fg_drops={fg_drops} fg_copy_ns={fg_copy_ns} fg_age_ns={fg_age_ns}");
                 info!("Linux play: {seconds}s {}", play_counters().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
             }
-            // (Every `DS_LINUX_SHOT_SECONDS`, 5 by default: short-lived artifacts show in more of
-            // them. ~18 MB each at 4K; the run directory's screenshots are diagnosis, cleaned up.)
+            // (`DS_LINUX_INTERVAL_SHOTS=1`, testing only: a screenshot every `DS_LINUX_SHOT_SECONDS`,
+            // 5 by default: short-lived artifacts show in more of them. ~18 MB each at 4K; the run
+            // directory's screenshots are diagnosis, cleaned up. Off in play: each took a core for
+            // ~0.5 s.)
             // (The vertex outlier census drains at presents; offscreen runs have none.)
             if offscreen && gpu::shaders::vs_outlier().is_some() {
                 gpu::exec::outlier_note(crate::log::elapsed_ms(), gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             }
             static SHOT_SECONDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
             let every = *SHOT_SECONDS.get_or_init(|| std::env::var("DS_LINUX_SHOT_SECONDS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(5));
-            if !headless && seconds % every == 0 && std::env::var("DS_LINUX_INTERVAL_SHOTS").ok().as_deref() != Some("0") {
+            if !headless && seconds % every == 0 && std::env::var("DS_LINUX_INTERVAL_SHOTS").ok().as_deref() == Some("1") {
                 let mut shot = hle::libs::videoout::SHOT_REQUEST.lock();
                 if shot.is_none() { *shot = Some(format!("elapsed-{seconds:04}s")); }
             }
@@ -522,6 +755,8 @@ fn run() -> Result<(), String> {
             shutdown(0);
         }
         if !headless && !gpu::vk::window::poll() { info!("SDL window-close received; flushing completed saves"); quit::wait_for_saves(); shutdown(0); }
+        // The title menu's Exit Game and the PC page's Save and Quit to Desktop (`quit`): until
+        // 2026-11-27 only the Windows loop read the request, and on Linux both did nothing.
         if quit::REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             info!("quit: the session ends (the player's Exit Game)");
             quit::wait_for_saves();
@@ -622,6 +857,15 @@ pub fn hung(why:&str,code:i32)->!{
     }
     gpu::pcache::clear_crash_suspects_keep_inflight();
     fatal_exit(code as u32,why)
+}
+
+/// Whether a DRM device of NVIDIA's (PCI vendor 0x10de) is present: the renderer prefers
+/// NVIDIA when several GPUs exist, and section-backed memory is importable there alone.
+fn nvidia_present() -> bool {
+    let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return false };
+    cards.flatten().any(|c| {
+        std::fs::read_to_string(c.path().join("device/vendor")).is_ok_and(|v| v.trim().eq_ignore_ascii_case("0x10de"))
+    })
 }
 
 #[cfg(test)]

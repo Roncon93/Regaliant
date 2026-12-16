@@ -57,9 +57,13 @@ struct Pool {
 static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
 
 /// Helper threads: the CPUs the process may use, at most 8 with the caller
-/// (as the scoped threads were).
+/// (as the scoped threads were). `DS_POOL_THREADS=<n>` (1-32): n with the caller.
 pub fn threads() -> usize {
-    super::prio::logical_cpus().unwrap_or(4).min(8)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let auto = super::prio::logical_cpus().unwrap_or(4).min(8);
+        std::env::var("DS_POOL_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1).map_or(auto, |n| n.min(32))
+    })
 }
 
 fn pool() -> &'static Pool {

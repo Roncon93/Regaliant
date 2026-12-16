@@ -214,6 +214,15 @@ fn note_slow(key: u64, world: u64) {
     }
 }
 
+/// The keys used since the last flush, written at the session's end (`shutdown`). The 10 s
+/// writer misses a session's last seconds: a measured walk's end holds the enemy's attack, whose
+/// pipelines were never "recent" so, and were made at their first use every session.
+pub(crate) fn flush_on_exit() {
+    if STATE.get().is_some() {
+        flush();
+    }
+}
+
 /// Appends the keys used since the last flush.
 fn flush() {
     let keys = std::mem::take(&mut *PENDING.lock());

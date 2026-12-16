@@ -193,6 +193,47 @@ fn next_flagged(c: &Chunk, p: u64, stop: u64) -> Option<u64> {
     None
 }
 
+/// Mapping changes begun plus ended (`remap_guard_at`, `RemapGuard::drop`): odd while one
+/// holds every take out (`quiet_begin`).
+#[cfg(target_os = "linux")]
+static REMAP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Begins a quiet take's look (`quiet_range`): None while a mapping change is in progress.
+#[cfg(target_os = "linux")]
+pub fn quiet_begin() -> Option<u64> {
+    let s = REMAP_SEQ.load(Ordering::Acquire);
+    (s & 1 == 0).then_some(s)
+}
+
+/// Whether no mapping change began since `quiet_begin` gave `s` (its flags were all seen).
+#[cfg(target_os = "linux")]
+pub fn quiet_end(s: u64) -> bool {
+    std::sync::atomic::fence(Ordering::Acquire);
+    REMAP_SEQ.load(Ordering::Relaxed) == s
+}
+
+/// Whether a take of [lo, hi) would find no page written (`precache::take_quiet`): tracking by
+/// protection alone (no write watch, host arming or `DS_TAKE_FULL`), every table chunk over it
+/// made and none of its pages flagged for attention (unarmable pages stay flagged). Flags a
+/// take in flight cleared are its caller's to check after this: a take publishes its range
+/// before it clears any (`precache::QUIET`).
+#[cfg(target_os = "linux")]
+pub fn quiet_range(lo: u64, hi: u64) -> bool {
+    if !crate::sections::on() || crate::platform::write_watch::enabled() || take_full() || via_host() || hi <= lo {
+        return false;
+    }
+    let (mut p, hi) = (lo & !(PAGE - 1), hi.next_multiple_of(PAGE));
+    while p < hi {
+        let chunk_end = (((p >> CHUNK_SHIFT) + 1) << CHUNK_SHIFT).min(hi);
+        let Some(c) = chunk(p, false) else { return false };
+        if next_flagged(c, p, chunk_end).is_some() {
+            return false;
+        }
+        p = chunk_end;
+    }
+    true
+}
+
 /// `DS_TAKE_FULL=1`: takes visit every page of their range, as before the
 /// attention bits (A/B).
 fn take_full() -> bool {
@@ -427,9 +468,17 @@ pub fn init_linux_faults() {
     let on = crate::sections::on() && !wanted() && !crate::platform::write_watch::enabled() && std::env::var("DS_LINUX_DIRECT_FAULT").ok().as_deref() != Some("0");
     let backoff = std::env::var("DS_LINUX_VOLATILE_BACKOFF").ok().as_deref() == Some("1");
     LINUX_VOLATILE_BACKOFF.store(backoff, Ordering::Release);
+    let gran = std::env::var("DS_ARM_GRANULE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|g| g.is_power_of_two() && *g <= 64).unwrap_or(16);
+    ARM_GRANULE.store(gran, Ordering::Release);
+    crate::info!("Linux write faults make {gran} page(s) writable at once (DS_ARM_GRANULE)");
     LINUX_FAULT_TIMING.store(std::env::var("DS_LINUX_FAULT_TIMING").ok().as_deref() == Some("1"), Ordering::Release);
     LINUX_DIRECT.store(on, Ordering::Release);
+    crate::platform::vma_rejoin::init();
     REMAP_RANGE_GATE.store(std::env::var("DS_REMAP_RANGE_GATE").ok().as_deref() != Some("0"), Ordering::Release);
+    let wfr = std::env::var("DS_WRITE_FAULT_RANGED").ok();
+    WRITE_FAULT_ENV.store(wfr.is_some(), Ordering::Release);
+    WRITE_FAULT_RANGED.store(wfr.as_deref().map_or(WRITE_FAULT_DEFAULT.load(Ordering::Acquire), |v| v == "1"), Ordering::Release);
+    crate::info!("Linux direct write faults during mapping changes: {}", if WRITE_FAULT_RANGED.load(Ordering::Relaxed) { "admitted outside the change's range, one atomic add to enter (DS_WRITE_FAULT_RANGED)" } else { "all through the fault service, as are entry collisions (DS_WRITE_FAULT_RANGED; AMD's default is on, set by the Vulkan device)" });
     RANGED_TAKES.store(std::env::var("DS_RANGED_TAKES").ok().as_deref() != Some("0"), Ordering::Release);
     crate::info!("Linux write-watch takes during mapping changes: {}", if RANGED_TAKES.load(Ordering::Relaxed) { "wait only for a change of their own range" } else { "wait for every change (DS_RANGED_TAKES=0)" });
     crate::info!("Linux signal readers during remaps: {}", if REMAP_RANGE_GATE.load(Ordering::Relaxed) { "admitted outside the remap's range" } else { "all wait (DS_REMAP_RANGE_GATE=0)" });
@@ -512,17 +561,20 @@ pub fn signal_leave() {
 pub fn linux_write_fault(addr: u64) -> bool {
     if !LINUX_DIRECT.load(Ordering::Acquire) { return false; }
     let Some(c) = chunk(addr, false) else { return false };
-    let gate = LINUX_REMAP.load(Ordering::Acquire);
-    if gate & LINUX_WRITER != 0 || LINUX_REMAP.compare_exchange(gate, gate + 1, Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    let gran = ARM_GRANULE.load(Ordering::Relaxed);
+    if !write_fault_admit(addr, gran) { return false; }
     let timed = LINUX_FAULT_TIMING.load(Ordering::Relaxed) && STATS[S_FAULTS].load(Ordering::Relaxed) % 256 == 0;
     let start = if timed { (linux_clock_ns(libc::CLOCK_MONOTONIC), linux_clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)) } else { (0, 0) };
     let i = idx(addr);
     let s = &c.pages[i];
     let cur = s.load(Ordering::Acquire);
     let mut ok = false;
-    if cur & (ST_ARMED | ST_BUSY) == ST_ARMED && s.compare_exchange(cur, cur | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if gran > 1 {
+        ok = linux_write_fault_granule(c, addr, gran);
+    } else if cur & (ST_ARMED | ST_BUSY) == ST_ARMED && s.compare_exchange(cur, cur | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         let page = addr & !(PAGE - 1);
         if unsafe { libc::syscall(libc::SYS_mprotect, page, PAGE, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
+            crate::platform::vma_rejoin::touched(page, PAGE);
             let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
             let volatile = note_write_fault(c, i, frame);
             // Publish dirty state before attention, as on_fault does. A take can clear
@@ -547,6 +599,147 @@ pub fn linux_write_fault(addr: u64) -> bool {
     ok
 }
 
+/// `DS_WRITE_FAULT_RANGED=1` (default with AMD on Linux, `set_write_fault_default`; 0 off): a
+/// direct write fault (`linux_write_fault`) enters by one atomic
+/// add, and during a mapping change it is turned away only when its granule overlaps the
+/// change's range, as `signal_admit_page` admits the other signal readers. Off (the old gate):
+/// every fault during any mapping change, and every fault whose compare-and-swap collided
+/// with another's, goes through the fault service thread, which answers one fault at a
+/// time and waits for the change to end (`arm_read`). The stretch's slow front end 2
+/// uploads (0.3-1.4 ms, the CP and three to five graphics workers at once) ended 12-125 us
+/// after the title's section commits released their guard (P574's timelines). The faults are
+/// the title's job workers': on P575's timeline walks their waits for the fault service fell
+/// from 1.55 to 0.02 ms a flip. Five interleaved pairs on the Steam machine (2026-12-07, um-wr):
+/// 59.26 fps / 1% low 47.2 / 1.2 frames over 33 ms against 58.84 / 45.9 / 2.0, walk flips
+/// 640-860 56.9 against 55.2; no pair lost more than 0.6 fps there.
+#[cfg(target_os = "linux")]
+static WRITE_FAULT_RANGED: AtomicBool = AtomicBool::new(false);
+/// `WRITE_FAULT_RANGED`'s default (`set_write_fault_default`), and whether the environment
+/// named it (then it holds whatever the default).
+#[cfg(target_os = "linux")]
+static WRITE_FAULT_DEFAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static WRITE_FAULT_ENV: AtomicBool = AtomicBool::new(false);
+
+/// AMD on Linux (`vk::init`): the ranged write-fault gate on unless `DS_WRITE_FAULT_RANGED`
+/// says otherwise (before or after `init_linux_faults`; a fault reads the gate's mode once).
+#[cfg(target_os = "linux")]
+pub fn set_write_fault_default() {
+    WRITE_FAULT_DEFAULT.store(true, Ordering::Release);
+    if !WRITE_FAULT_ENV.load(Ordering::Acquire) {
+        WRITE_FAULT_RANGED.store(true, Ordering::Release);
+        crate::info!("AMD GPU: Linux direct write faults admitted during mapping changes of other ranges (DS_WRITE_FAULT_RANGED=0 off)");
+    }
+}
+/// Admits a direct write fault at `addr` whose granule is `gran` pages (pair with
+/// `signal_leave`; async-signal-safe).
+#[cfg(target_os = "linux")]
+fn write_fault_admit(addr: u64, gran: u64) -> bool {
+    if WRITE_FAULT_RANGED.load(Ordering::Relaxed) {
+        let span = gran.max(1) * PAGE;
+        let g0 = addr & !(span - 1);
+        let gate = LINUX_REMAP.fetch_add(1, Ordering::AcqRel);
+        if gate & LINUX_WRITER == 0 {
+            return true;
+        }
+        // (The range is published before the writer bit: `remap_guard_at`.)
+        let (lo, hi) = (REMAP_LO.load(Ordering::Acquire), REMAP_HI.load(Ordering::Acquire));
+        if g0.saturating_add(span) > lo && g0 < hi {
+            LINUX_REMAP.fetch_sub(1, Ordering::Release);
+            return false;
+        }
+        return true;
+    }
+    let gate = LINUX_REMAP.load(Ordering::Acquire);
+    if gate & LINUX_WRITER != 0 {
+        return false;
+    }
+    LINUX_REMAP.compare_exchange(gate, gate + 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// Pages a Linux write fault makes writable at once (`DS_ARM_GRANULE`, a power of two up to 64;
+/// 1: the faulting page alone): the armed pages of the faulting page's aligned granule, so a
+/// buffer the title writes in order faults once per granule, and protections change in whole
+/// granules. Each write fault and each arming is an mprotect, which holds the process's memory
+/// map lock for writing and flushes every CPU's TLB: at the save ~68,000 faults a second with
+/// ~196,000 memory mappings stalled the title's and our threads together for up to ~100 ms
+/// while walking (2026-12-01). The granule's other pages count as written (uploaded again).
+/// Default 16 (64 KiB): the save at 1080p Low +3.2 fps standing, +2.2 walking (fast builds, 1 against
+/// 16; 4 walked alike), pictures unchanged; the walk's worst frames stayed (another cause).
+#[cfg(target_os = "linux")]
+static ARM_GRANULE: AtomicU64 = AtomicU64::new(16);
+
+/// `linux_write_fault` with `ARM_GRANULE` pages: the faulting page claimed first (else false,
+/// as one page alone), then the granule's other armed pages not busy; each run of claimed pages
+/// made writable with one call; the claimed pages written (`note_write_fault`, flagged). Atomics
+/// and mprotect only (signal context).
+#[cfg(target_os = "linux")]
+fn linux_write_fault_granule(c: &Chunk, addr: u64, gran: u64) -> bool {
+    let page = addr & !(PAGE - 1);
+    let i = idx(page);
+    let s = &c.pages[i];
+    let cur = s.load(Ordering::Acquire);
+    if cur & (ST_ARMED | ST_BUSY) != ST_ARMED || s.compare_exchange(cur, cur | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    let g0 = page & !(gran * PAGE - 1);
+    // The granule's pages: bit k is page g0 + k * PAGE, claimed (its prior state kept).
+    let mut claimed = 0u64;
+    let mut prior = [0u8; 64];
+    for k in 0..gran.min(64) {
+        let p = g0 + k * PAGE;
+        let j = idx(p);
+        if p == page {
+            claimed |= 1 << k;
+            prior[k as usize] = cur;
+            continue;
+        }
+        let sj = &c.pages[j];
+        let v = sj.load(Ordering::Acquire);
+        if v & (ST_ARMED | ST_BUSY) == ST_ARMED && sj.compare_exchange(v, v | ST_BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            claimed |= 1 << k;
+            prior[k as usize] = v;
+        }
+    }
+    // Runs of claimed pages made writable; a run that fails goes back as it was.
+    let mut ok_mask = 0u64;
+    let mut k = 0u64;
+    while k < gran.min(64) {
+        if claimed >> k & 1 == 0 {
+            k += 1;
+            continue;
+        }
+        let mut e = k;
+        while e < gran.min(64) && claimed >> e & 1 != 0 {
+            e += 1;
+        }
+        let (a, n) = (g0 + k * PAGE, (e - k) * PAGE);
+        if unsafe { libc::syscall(libc::SYS_mprotect, a, n, libc::PROT_READ | libc::PROT_WRITE) } == 0 {
+            crate::platform::vma_rejoin::touched(a, n);
+            ok_mask |= (if e - k >= 64 { u64::MAX } else { (1u64 << (e - k)) - 1 }) << k;
+        }
+        k = e;
+    }
+    let frame = super::FRAMES.load(Ordering::Relaxed) as u32 + 1;
+    for k in 0..gran.min(64) {
+        if claimed >> k & 1 == 0 {
+            continue;
+        }
+        let j = idx(g0 + k * PAGE);
+        let v = prior[k as usize];
+        if ok_mask >> k & 1 == 0 {
+            c.pages[j].store(v, Ordering::Release);
+            continue;
+        }
+        let volatile = note_write_fault(c, j, frame);
+        // (Dirty state before attention, as for one page.)
+        c.pages[j].store((v & !(ST_ARMED | ST_VALID | ST_BUSY | ST_CLEAN)) | if volatile { ST_VOLATILE } else { 0 }, Ordering::Release);
+        flag(c, j);
+        STATS[S_FAULTS].fetch_add(1, Ordering::Relaxed);
+    }
+    ok_mask >> ((page - g0) / PAGE) & 1 != 0
+}
+
 fn protect(a: u64, n: u64, prot: u32) -> bool {
     use crate::platform::os::Win32::System::Memory::{VirtualProtect, PAGE_READONLY};
     let t = std::time::Instant::now();
@@ -558,6 +751,8 @@ fn protect(a: u64, n: u64, prot: u32) -> bool {
         let native = if prot == PAGE_READONLY { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
         unsafe { libc::mprotect(a as _, n as usize, native) == 0 }
     } else { unsafe { VirtualProtect(a as _, n as usize, prot, &mut old) != 0 } };
+    #[cfg(target_os = "linux")]
+    crate::platform::vma_rejoin::touched(a, n);
     let k = if prot == PAGE_READONLY { 0 } else { S_UNPROTECTS - S_PROTECTS };
     STATS[S_PROTECTS + k].fetch_add(1, Ordering::Relaxed);
     STATS[S_PROTECT_NS + k].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1137,6 +1332,8 @@ pub struct RemapGuard {
 #[cfg(target_os = "linux")]
 impl Drop for RemapGuard {
     fn drop(&mut self) {
+        // (Even again: its `settled` flagged its pages, `quiet_end`.)
+        REMAP_SEQ.fetch_add(1, Ordering::SeqCst);
         // (Readers of pages outside the range may still be in: only the writer bit goes.)
         LINUX_REMAP.fetch_and(!LINUX_WRITER, Ordering::AcqRel);
         REMAP_WORD.store(0, Ordering::SeqCst);
@@ -1185,6 +1382,8 @@ pub fn remap_guard_for(_base: u64, _len: u64) -> parking_lot::RwLockWriteGuard<'
 fn remap_guard_at(lo: u64, hi: u64, at: &'static std::panic::Location<'static>) -> RemapGuard {
     let t = std::time::Instant::now();
     let lock = ARM_LOCK.write();
+    // (Odd until it ends: a quiet take that saw no flag meanwhile falls back, `quiet_end`.)
+    REMAP_SEQ.fetch_add(1, Ordering::SeqCst);
     // (Published before the writer bit: a reader that sees the bit reads this range or a
     // later remap's, `signal_admit_page`.)
     REMAP_LO.store(lo, Ordering::Release);
@@ -1311,6 +1510,30 @@ pub fn on_fault(addr: u64, write: bool) -> bool {
             return true;
         }
     }
+}
+
+/// The 4 KiB pages of [lo, hi) the CPU may have written since their last take, without taking
+/// them (`mem::written_pages` with section-backed memory): every page not clean and protected
+/// (armed, or one the guest cannot write), and every page without tracking (unknown: written).
+/// None when tracking by protection is off (`tracking`).
+pub fn maybe_written(lo: u64, hi: u64, out: &mut Vec<u64>) -> Option<()> {
+    if !tracking() {
+        return None;
+    }
+    let mut p = lo & !(PAGE - 1);
+    while p < hi {
+        match chunk(p, false) {
+            Some(c) => {
+                let s = c.pages[idx(p)].load(Ordering::Acquire);
+                if !(s & ST_CLEAN != 0 && s & (ST_ARMED | ST_GUEST_RO) != 0) {
+                    out.push(p);
+                }
+            }
+            None => out.push(p),
+        }
+        p += PAGE;
+    }
+    Some(())
 }
 
 /// Statistics of `take_written`: [calls, pages reported, pages armed, pages
@@ -1936,6 +2159,10 @@ struct Backing {
     mark_claimed: Vec<u64>,
     mark_pending: Vec<(usize, vk::SparseMemoryBind)>,
     mark_new: Vec<u64>,
+    /// `mark_block_zero`: per block of `mems`, how the maps' blocks are zeroed (`MZ_*`); the
+    /// blocks of the bit pages no bind has taken yet that were not zeroed whole when claimed.
+    mark_zeroed: Vec<u8>,
+    mark_new_blocks: Vec<usize>,
     /// Per block of `mems`: its pages bound now; a block of mirror pages
     /// left with none is freed (`unback_cold`).
     block_used: Vec<u32>,
@@ -1946,15 +2173,69 @@ struct Backing {
     /// Cold words whose backed bits a sweep cleared, still bound
     /// (`unback_cold`): their bits, their stamp then, the flip.
     draining: std::collections::HashMap<usize, (u64, u32, u32)>,
-    /// A block allocated outside this lock (`refill_spare`), which `take_page` takes before
+    /// Blocks allocated outside this lock (`refill_spare`), which `take_page` takes before
     /// allocating under it.
-    spare: Option<vk::DeviceMemory>,
+    spare: Vec<vk::DeviceMemory>,
 }
 
 /// The spare block's state (`Backing::spare`): none there, one thread making one, and the
 /// blocks taken from it and made for it (status).
 static SPARE_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static SPARE_FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The first refill was made.
+static SPARE_RESERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Fewer spare blocks than `spare_keep` (set and cleared under the backing's lock).
+static SPARE_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// `Backing::spare`'s length, read outside the backing's lock (`refill_spare`).
+static SPARE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `spare_keep`'s default on AMD with Linux (`vk::init`).
+static SPARE_KEEP_AMD_LINUX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The thread that keeps `spare_keep` blocks made (`spare_thread`), started at the first refill
+/// when that is more than one.
+static SPARE_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// Sets `spare_keep`'s AMD-on-Linux default (`vk::init`).
+#[cfg_attr(windows, allow(dead_code))]
+pub fn set_spare_defaults() {
+    SPARE_KEEP_AMD_LINUX.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// `DS_MIRROR_SPARES=n` (1-8): the spare blocks kept made. Past one, the `gpu-mirror-spare` thread
+/// tops them up as they are taken, and `back` makes one itself only when none is left, as it
+/// always did with one. 2 on AMD with Linux, else 1. There a 64 MiB block's allocation holds the
+/// driver's VM lock 10-25 ms (`DS_BIND_WATCH`, P578), and it was made on the command processor
+/// that took the last spare, at the start of its next `back`. Another thread's `back` slept until
+/// it was done. The walk's fight start made two at once on two compute queues (flips 2586-2603,
+/// P579 rs-2/3/6).
+fn spare_keep() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let set = std::env::var("DS_MIRROR_SPARES").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 8));
+        let amd = !cfg!(windows) && SPARE_KEEP_AMD_LINUX.load(std::sync::atomic::Ordering::Acquire);
+        let n = set.unwrap_or(if amd { 2 } else { 1 });
+        if n > 1 {
+            crate::info!("gpu: the mirror keeps {n} spare blocks, made on gpu-mirror-spare ({}`DS_MIRROR_SPARES`)", if set.is_some() { "" } else { "AMD on Linux's default; " });
+        }
+        n
+    })
+}
+
+/// Keeps `spare_keep` blocks made (`refill_spare`), woken as one is taken (`take_page`), on every
+/// CPU but the graphics command processor's own core (`prio::background_boosted_cpus`).
+fn spare_thread() {
+    use crate::platform::os::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    let mask = super::prio::background_boosted_cpus();
+    if mask != 0 {
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), mask as usize) };
+    }
+    loop {
+        std::thread::park();
+        if let Some(m) = MIRROR.get() {
+            refill_spare(m);
+        }
+    }
+}
+
 /// The refill is inside its vkAllocateMemory (not one the refusal window turns down at once):
 /// `take_page`'s busy answer and `back_in`'s wait. With `SPARE_FILLING` there, every refill
 /// attempt made pages busy, most of them refused in microseconds, and under pressure threads kept
@@ -1970,7 +2251,7 @@ pub fn mirror_bytes() -> Option<u64> {
     let Some(m) = MIRROR.get() else { return Some(0) };
     // (Not waited for: the reaper asks, which must not stand behind a page's allocation.)
     let g = m.blocks.try_lock()?;
-    Some((g.mems.iter().filter(|&&x| x != vk::DeviceMemory::null()).count() as u64 + g.spare.is_some() as u64) * BLOCK)
+    Some((g.mems.iter().filter(|&&x| x != vk::DeviceMemory::null()).count() as u64 + g.spare.len() as u64) * BLOCK)
 }
 
 /// `take_page`'s answer while another thread makes the spare block under pressure: `back_in` then
@@ -1998,14 +2279,28 @@ pub fn spare_line() -> String {
 /// card, 2026-11-21). An allocation that fails leaves `take_page` to try under the lock as before.
 fn refill_spare(m: &Mirror) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-    if !SPARE_EMPTY.load(Acquire) || SPARE_FILLING.swap(true, AcqRel) {
+    if !(SPARE_EMPTY.load(Acquire) || SPARE_LOW.load(Acquire)) || SPARE_FILLING.swap(true, AcqRel) {
         return;
     }
     let c = ctx();
-    // (Not inside the refusal window after a failure, `Ctx::refuse_alloc`: every placement over
-    // pages not yet backed comes here, and while memory was out each made a failing driver call.)
-    // (Nor past this process's budget, `Ctx::past_budget`: issue #27.)
-    if !c.refuse_alloc(m.mem_type, BLOCK) && !c.past_budget(m.mem_type, BLOCK) {
+    let keep = spare_keep();
+    let first = !SPARE_RESERVED.swap(true, AcqRel);
+    if first && keep > 1 {
+        if let Err(e) = std::thread::Builder::new().name("gpu-mirror-spare".into()).spawn(spare_thread).map(|h| SPARE_THREAD.set(h.thread().clone())) {
+            crate::warn!("gpu: no mirror spare thread ({e})");
+        }
+    }
+    for _ in 0..keep {
+        // (No more than the target: blocks taken meanwhile are the next wake's.)
+        if SPARE_COUNT.load(Acquire) >= keep {
+            break;
+        }
+        // (Not inside the refusal window after a failure, `Ctx::refuse_alloc`: every placement over
+        // pages not yet backed comes here, and while memory was out each made a failing driver
+        // call.) (Nor past this process's budget, `Ctx::past_budget`: issue #27.)
+        if c.refuse_alloc(m.mem_type, BLOCK) || c.past_budget(m.mem_type, BLOCK) {
+            break;
+        }
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(m.mem_type);
         let ai = if c.device_addresses { ai.push_next(&mut fl) } else { ai };
@@ -2013,20 +2308,25 @@ fn refill_spare(m: &Mirror) {
         SPARE_ALLOCATING.store(true, Release);
         let r = unsafe { c.device.allocate_memory(&ai, None) };
         SPARE_ALLOCATING.store(false, Release);
-        if let Ok(mem) = r {
-            super::vk::note_alloc("a spare mirror block", BLOCK, ta);
-            super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
-            let mut g = m.blocks.lock();
-            if g.spare.is_none() {
-                g.spare = Some(mem);
-                SPARE_EMPTY.store(false, Release);
-                SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
-            } else {
-                drop(g);
-                unsafe { c.device.free_tracked(mem, None) };
-            }
-        } else {
+        let Ok(mem) = r else {
             c.note_alloc_fail(m.mem_type, BLOCK);
+            break;
+        };
+        super::vk::note_alloc("a spare mirror block", BLOCK, ta);
+        super::vk::track_mem(mem, Some("the mirror"), std::panic::Location::caller(), BLOCK, c.is_local(m.mem_type));
+        let mut g = m.blocks.lock();
+        if g.spare.len() < keep {
+            g.spare.push(mem);
+            SPARE_COUNT.store(g.spare.len(), Release);
+            SPARE_EMPTY.store(false, Release);
+            if g.spare.len() >= keep {
+                SPARE_LOW.store(false, Release);
+            }
+            SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            drop(g);
+            unsafe { c.device.free_tracked(mem, None) };
+            break;
         }
     }
     SPARE_FILLING.store(false, Release);
@@ -2062,8 +2362,18 @@ fn take_page(g: &mut Backing, m: &Mirror, alloc_ns: &mut u64, marks: bool) -> Re
         Some((b, off)) if off + m.page <= BLOCK => (b, off),
         _ => {
             // (The spare block first, made outside this lock: `refill_spare`.)
-            let mem = if let Some(mem) = g.spare.take() {
-                SPARE_EMPTY.store(true, Ordering::Release);
+            let mem = if let Some(mem) = g.spare.pop() {
+                SPARE_COUNT.store(g.spare.len(), Ordering::Release);
+                if g.spare.is_empty() {
+                    SPARE_EMPTY.store(true, Ordering::Release);
+                }
+                // (`spare_keep` past one: the spare thread tops them up.)
+                if g.spare.len() < spare_keep() {
+                    SPARE_LOW.store(true, Ordering::Release);
+                    if let Some(t) = SPARE_THREAD.get() {
+                        t.unpark();
+                    }
+                }
                 SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
                 mem
             } else if SPARE_ALLOCATING.load(Ordering::Acquire) && super::images::under_pressure() {
@@ -2122,12 +2432,83 @@ fn claim_mark_page(g: &mut Backing, m: &Mirror, p: u64, alloc_ns: &mut u64) -> R
         return Ok(());
     }
     for i in 0..sm.bufs.len() {
-        let (mem, off, _) = take_page(g, m, alloc_ns, true)?;
+        let (mem, off, b) = take_page(g, m, alloc_ns, true)?;
         g.mark_pending.push((i, vk::SparseMemoryBind::default().resource_offset(k * sm.page).size(sm.page).memory(mem).memory_offset(off)));
+        // (`mark_block_zero`: its block zeroed whole after the bind, unless it was already.)
+        if mark_block_zero() && mark_state(g, b) != MZ_WHOLE && !g.mark_new_blocks.contains(&b) {
+            g.mark_new_blocks.push(b);
+        }
     }
     g.mark_claimed[w] |= bit;
     g.mark_new.push(k);
     Ok(())
+}
+
+/// `mark_block_zero`'s default: an AMD GPU on Linux (`vk::init`).
+pub static MARK_BLOCK_ZERO_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The write-mark maps' blocks of video memory zeroed whole, once, when their first bit page is
+/// bound (`claim_mark_page`; the first block when the maps are made, `make_marks`), rather than
+/// each bit page as it is bound: a new area's backing then waits for the main queue (RADV has no
+/// copy queue) once per block, ~1 GiB of mirror, instead of once per bind. Walking at the
+/// standard save it had waited 3-12 ms per backing, 18-25 ms a run (P531-P533 on
+/// linux/unified-memory, 2026-12-03: 1% lows +2). `DS_MARK_BLOCK_ZERO=0` / `1` forces it off /
+/// on; by default on with an AMD GPU on Linux. Read once, at the maps' making (a block zeroed
+/// whole while some of its pages were in use would lose their marks).
+fn mark_block_zero() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_MARK_BLOCK_ZERO").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => MARK_BLOCK_ZERO_DEFAULT.load(Ordering::Relaxed),
+    })
+}
+
+/// A block of the maps (`Backing::mark_zeroed`): not zeroed yet, none of its pages in use;
+/// zeroed whole (its pages bound since need nothing); zeroed page by page as they are bound
+/// (never whole: some of its pages are in use).
+const MZ_NONE: u8 = 0;
+const MZ_WHOLE: u8 = 1;
+const MZ_PAGES: u8 = 2;
+
+fn mark_state(g: &Backing, b: usize) -> u8 {
+    g.mark_zeroed.get(b).copied().unwrap_or(MZ_NONE)
+}
+
+fn set_mark_state(g: &mut Backing, b: usize, s: u8) {
+    if g.mark_zeroed.len() <= b {
+        g.mark_zeroed.resize(b + 1, MZ_NONE);
+    }
+    g.mark_zeroed[b] = s;
+}
+
+/// `mark_block_zero`: a transfer buffer over the whole of block memory `mem`, to zero it
+/// (`zero_mark_blocks`); destroyed once that is done.
+fn mark_block_buffer(mem: vk::DeviceMemory) -> Result<vk::Buffer, String> {
+    let c = ctx();
+    let mut bi = vk::BufferCreateInfo::default().size(BLOCK).usage(vk::BufferUsageFlags::TRANSFER_DST);
+    if c.families.len() > 1 {
+        bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&c.families);
+    }
+    unsafe {
+        let b = c.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer (a write-mark block's): {e}"))?;
+        if let Err(e) = c.device.bind_buffer_memory(b, mem, 0) {
+            c.device.destroy_buffer(b, None);
+            return Err(format!("binding a write-mark block's buffer: {e}"));
+        }
+        Ok(b)
+    }
+}
+
+/// `mark_block_zero`: zeroes the blocks behind `bufs` (`mark_block_buffer`) and waits. Their bit
+/// pages bound before that are zeroed with them, and every later bit page taken from them needs
+/// nothing: the maps' blocks hold only bit pages, each bound once (`take_page`).
+fn zero_mark_blocks(bufs: &[vk::Buffer]) -> Result<(), String> {
+    one_off_side(|cmd: vk::CommandBuffer| unsafe {
+        for &b in bufs {
+            ctx().device.cmd_fill_buffer(cmd, b, 0, BLOCK, 0);
+        }
+    })
 }
 
 /// Zeroes the maps' bit pages `pages` (just bound), on the copy queue when
@@ -2202,7 +2583,7 @@ fn make_mirror() -> Result<Mirror, String> {
         c.limits.sparse_address_space_size >> 30
     );
     let words = pages.div_ceil(64);
-    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: None });
+    let blocks = Mutex::new(Backing { mems: Vec::new(), cur: None, next: 0, mark_cur: None, claimed: vec![0; words], pending: Vec::new(), binding: false, mark_claimed: Vec::new(), mark_pending: Vec::new(), mark_new: Vec::new(), mark_zeroed: Vec::new(), mark_new_blocks: Vec::new(), block_used: Vec::new(), free: Vec::new(), page_mem: std::collections::HashMap::new(), draining: std::collections::HashMap::new(), spare: Vec::new() });
     Ok(Mirror { buf, page: req.alignment, mem_type, blocks, bound: parking_lot::Condvar::new(), backed: (0..words).map(|_| AtomicU64::new(0)).collect(), used: (0..words).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() })
 }
 
@@ -2210,12 +2591,16 @@ fn make_mirror() -> Result<Mirror, String> {
 /// that have none yet (synchronously: the bind completes before return).
 pub fn back(base: u64, len: u64) -> Result<(), String> {
     let m = MIRROR.get().ok_or("no mirror")?;
-    refill_spare(m);
-    // (Another thread making the spare: waited for here, outside the lock, at most 200 ms; a
-    // driver slower than that leaves `take_page` to go without a new block.)
+    // (With `spare_keep` past one the spare thread keeps them, and this thread makes one only
+    // when none is left, and at the first.)
+    if spare_keep() == 1 || SPARE_EMPTY.load(Ordering::Acquire) {
+        refill_spare(m);
+    }
+    // (Another thread making the spare: waited for here, outside the lock, at most 200 ms, until
+    // one is there; a driver slower than that leaves `take_page` to go without a new block.)
     if SPARE_EMPTY.load(Ordering::Acquire) && SPARE_FILLING.load(Ordering::Acquire) {
         let t = std::time::Instant::now();
-        while SPARE_FILLING.load(Ordering::Acquire) && t.elapsed() < std::time::Duration::from_millis(200) {
+        while SPARE_EMPTY.load(Ordering::Acquire) && SPARE_FILLING.load(Ordering::Acquire) && t.elapsed() < std::time::Duration::from_millis(200) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -2245,10 +2630,24 @@ pub fn backed_now(base: u64, len: u64) -> bool {
 
 /// Backing ahead: a recording thread's backing that bound granules right
 /// after a backed one (a region growing in order: ~40% of the walk's backing
-/// time) has the next `BACK_AHEAD` granules bound by a helper thread, so the
+/// time) has the next `back_ahead_granules` granules bound by a helper thread, so the
 /// next first use finds them bound (2026-11-12: the walk x1.015, ~100 MiB
 /// more of the mirror backed by its end).
 const BACK_AHEAD: u64 = 4;
+
+/// Granules bound ahead of in-order growth: `BACK_AHEAD`, or `DS_BACK_AHEAD` (1-256). The
+/// desktop's fresh range (um31p-t5): the graphics workers' first uses of one region came
+/// 0.6-1.5 ms a bind, ~12 MiB apart, past the 4 MiB the helper had bound after the one before.
+fn back_ahead_granules() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("DS_BACK_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(BACK_AHEAD, |n| n.clamp(1, 256));
+        if n != BACK_AHEAD {
+            crate::info!("gpu: {n} granules of the mirror bound ahead of in-order growth (`DS_BACK_AHEAD`)");
+        }
+        n
+    })
+}
 /// Ranges a recording thread's in-order backing queued for the helper:
 /// [granule ranges queued, backed by the helper, found backed already, the
 /// helper's ns].
@@ -2280,6 +2679,28 @@ fn back_ahead_queue(base: u64, len: u64) {
 static ROOMY: AtomicBool = AtomicBool::new(false);
 const ROOMY_BYTES: u64 = 16 << 30;
 
+/// The spare video memory that counts as room (`ROOMY`): `ROOMY_BYTES`, or `DS_ROOMY_MIB`.
+/// (A third of the budget on Windows, um-16p 2026-12-05: the 4090's walks kept their cold
+/// words bound and ran 54.6 fps in three of three against 55.2-56.0 swept in pieces; not kept.)
+fn roomy_bytes() -> u64 {
+    static MIB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    MIB.get_or_init(|| std::env::var("DS_ROOMY_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok())).map_or(ROOMY_BYTES, |m| m << 20)
+}
+
+/// A sweep's unbinds in pieces of this many words (`DS_UNBIND_PIECE`; 0: all in one call),
+/// `UNBIND_GAP_MS` apart: 16 on Windows (~50 MiB, 3-9 ms each on the 4090), 0 elsewhere (on
+/// RADV each unbind on the main queue waits behind its work). On Windows an unbind is NVIDIA's
+/// paging operation and stops the GPU: the desktop's 4090 (10 of 23.4 GB spare, under the 16 GiB
+/// line) swept 712-775 cold words (2.4-2.6 GB) in one unbind mid-walk, and the GPU stood
+/// 130-190 ms (um-15p: 6 of 10 walks; um-16p: 2 of 2, 160-165 ms frames). In pieces the walks'
+/// worst frames were 56 and 64 ms, the frame rate level (55.6 against 55.8).
+fn unbind_piece() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_UNBIND_PIECE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if cfg!(windows) { 16 } else { 0 }))
+}
+const UNBIND_GAP_MS: u64 = 20;
+const UNBIND_GAP_PRESSURE_MS: u64 = 4;
+
 /// Streamed data's mirror pages bound ahead (`fe2::host_write_end`: a file read into guest
 /// memory the mirror spans): what the title reads in is drawn soon after, and a first use that
 /// binds its pages waited 13-21 ms a bind on the recording thread, other threads waiting for
@@ -2288,6 +2709,30 @@ const ROOMY_BYTES: u64 = 16 << 30;
 pub fn back_ahead_for(base: u64, len: u64) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("DS_BACK_READS").ok().as_deref() != Some("0")) {
+        return;
+    }
+    back_ahead_for_any(base, len);
+}
+
+/// A new direct mapping of guest [base, base + len) (`mem::MemState::map`, under the memory
+/// lock): with `DS_BACK_MAPS=<MiB>`, one of that size or more has its mirror pages bound ahead
+/// by the helper. The title's 100-120 MiB 'batch' mappings were first used 75-290 ms after they
+/// were made, and that first use bound their pages on the graphics CP and the helper together:
+/// 58-73 ms of binds in the desktop walk's 428 ms frame (d3w2, 2026-12-05). Queued in one bind.
+/// 64 by default where `prio::own_core_defaults` holds on Windows, elsewhere 0 (off). The
+/// desktop's walk (um-29p, um-30p, 2026-12-05): the 'batch' range's first-use bind of 1,600-1,900
+/// pages (~9 ms, a 47-54 ms frame) in 0 of 4 normal walks with 64 against 10 of 22 without, the
+/// frame rate and 1% lows level (57.78 / 34.4 against 57.78 / 34.7 in six).
+pub fn back_ahead_map(base: u64, len: u64) {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        let mib = std::env::var("DS_BACK_MAPS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(if cfg!(windows) && super::prio::own_core_defaults() { 64 } else { 0 });
+        if mib != 0 {
+            crate::info!("gpu: new mappings of {mib} MiB or more have their mirror pages bound ahead (`DS_BACK_MAPS`)");
+        }
+        mib << 20
+    });
+    if min == 0 || len < min {
         return;
     }
     back_ahead_for_any(base, len);
@@ -2348,7 +2793,7 @@ pub fn back_ahead_line() -> String {
     if v[0] == 0 {
         return String::new();
     }
-    format!("    mirror backings ahead of in-order growth ({} granules): {} ranges queued, {} backed by the helper, {} found backed already, {:.0} ms of the helper; room to spare in video memory: {}\n", BACK_AHEAD, v[0], v[1], v[2], v[3] as f64 / 1e6, ROOMY.load(Ordering::Relaxed))
+    format!("    mirror backings ahead of in-order growth ({} granules): {} ranges queued, {} backed by the helper, {} found backed already, {:.0} ms of the helper; room to spare in video memory: {}\n", back_ahead_granules(), v[0], v[1], v[2], v[3] as f64 / 1e6, ROOMY.load(Ordering::Relaxed))
 }
 
 fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), String> {
@@ -2452,6 +2897,24 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
         let binds = std::mem::take(&mut g.pending);
         let mbinds = std::mem::take(&mut g.mark_pending);
         let mnew = std::mem::take(&mut g.mark_new);
+        // (`mark_block_zero`: the batch's bit pages' blocks not zeroed yet, zeroed whole instead
+        // of the pages; with a block zeroed page by page among them, the pages as before.)
+        let mut zblocks: Vec<(usize, vk::Buffer)> = Vec::new();
+        let mut by_page = !mark_block_zero();
+        for b in std::mem::take(&mut g.mark_new_blocks) {
+            match mark_state(&g, b) {
+                MZ_WHOLE => {}
+                MZ_PAGES => by_page = true,
+                _ => match mark_block_buffer(g.mems[b]) {
+                    Ok(buf) => zblocks.push((b, buf)),
+                    Err(e) => {
+                        crate::warn!("resident: a write-mark block not zeroed whole ({e}): its pages zeroed one by one");
+                        set_mark_state(&mut g, b, MZ_PAGES);
+                        by_page = true;
+                    }
+                },
+            }
+        }
         g.binding = true;
         // (Waited for: binds not waited for, every later submission waiting
         // for a timeline value instead, cost the arrival no less and stalled
@@ -2474,9 +2937,11 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
                 // (On the main family's second queue it cost the same:
                 // FINDINGS.md 2026-11-01; on the copy family's second queue
                 // too, the call's cost being the paging operation: TRIED.md
-                // `bind_queue`, 2026-11-16.)
+                // `bind_queue`, 2026-11-16. On RADV a sparse-only queue
+                // takes it in ~0.05 ms where the main queue made it wait
+                // behind its work: `Ctx::bind_queue`.)
                 let t0 = std::time::Instant::now();
-                let q = c.queue.lock();
+                let q = c.bind_queue.as_ref().unwrap_or(&c.queue).lock();
                 let t1 = std::time::Instant::now();
                 let r = unsafe { c.device.queue_bind_sparse(*q, &[info], fence) };
                 drop(q);
@@ -2494,7 +2959,11 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
             // The maps' new bit pages zeroed before their mirror pages count
             // as backed (no shader marks them before that).
             match (r, sm) {
-                (Ok(()), Some(sm)) if !mnew.is_empty() => zero_mark_pages(sm, &mnew),
+                (Ok(()), Some(sm)) if !mnew.is_empty() && (by_page || !zblocks.is_empty()) => {
+                    let r = if by_page { zero_mark_pages(sm, &mnew) } else { Ok(()) };
+                    let bufs: Vec<vk::Buffer> = zblocks.iter().map(|z| z.1).collect();
+                    r.and_then(|_| if bufs.is_empty() { Ok(()) } else { zero_mark_blocks(&bufs) })
+                }
                 (r, _) => r,
             }
         });
@@ -2515,6 +2984,12 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
                     g.free.push((blk, off));
                 }
             }
+        }
+        for &(b, buf) in &zblocks {
+            if r.is_ok() {
+                set_mark_state(&mut g, b, MZ_WHOLE);
+            }
+            unsafe { c.device.destroy_buffer(buf, None) };
         }
         if r.is_ok() {
             MARK_PAGES.fetch_add(mbinds.len() as u64, Ordering::Relaxed);
@@ -2538,7 +3013,7 @@ fn back_in(m: &Mirror, base: u64, len: u64, count: &AtomicU64) -> Result<(), Str
     // has the next granules bound ahead by the helper.)
     if binds_here > 0 && seq && !IN_AHEAD.with(|f| f.get()) && g1 + 1 < pages {
         let next = g1 + 1;
-        let n = (BACK_AHEAD * gran).min(pages - next);
+        let n = (back_ahead_granules() * gran).min(pages - next);
         back_ahead_queue(MIRROR_BASE + next * m.page, n * m.page);
     }
     let all_ns = t0.elapsed().as_nanos() as u64;
@@ -2726,16 +3201,28 @@ pub fn maybe_unback() {
                 // words stay bound unless `DS_MIRROR_COLD` asks otherwise: each one unbound and
                 // bound again later cost a 13-50 ms bind on a recording thread, 4.9 GB of them in a
                 // 13-minute session on a 96 GB card, 2026-12-01; `roomy`.)
-                let roomy = super::vk::try_ctx().and_then(|c| c.device_budget()).is_some_and(|(used, budget)| budget.saturating_sub(used) >= ROOMY_BYTES);
+                let roomy = super::vk::try_ctx().and_then(|c| c.device_budget()).is_some_and(|(used, budget)| budget.saturating_sub(used) >= roomy_bytes());
                 ROOMY.store(roomy, Ordering::Relaxed);
                 let cold = super::tune::mirror_cold().min(u32::MAX as u64) as u32;
                 if cold == 0 || (roomy && !pressure && std::env::var_os("DS_MIRROR_COLD").is_none()) {
                     continue;
                 }
                 let pressure_flips = ((rate * PRESSURE_COLD_SECS) as u32).max(PRESSURE_COLD_FLIPS);
-                let (flips, words) = if super::images::under_pressure() { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
-                if let Err(e) = unback_cold(flips, words) {
-                    crate::warn!("resident: cold mirror pages not unbound: {e}");
+                let under = super::images::under_pressure();
+                let (flips, words) = if under { (cold.min(pressure_flips), 2048) } else { (cold, 256) };
+                // (The drained words a piece at a time, `unbind_piece`; new words start
+                // draining on the first call only.)
+                let mut start = words;
+                loop {
+                    match unback_cold(flips, start) {
+                        Ok(true) => std::thread::sleep(std::time::Duration::from_millis(if under { UNBIND_GAP_PRESSURE_MS } else { UNBIND_GAP_MS })),
+                        Ok(false) => break,
+                        Err(e) => {
+                            crate::warn!("resident: cold mirror pages not unbound: {e}");
+                            break;
+                        }
+                    }
+                    start = 0;
                 }
             }
         });
@@ -2759,20 +3246,27 @@ pub fn maybe_unback() {
 /// holds its guest pages invalid (`fe2::invalidate`), so a later placement
 /// backs and uploads them again. No batch can read it then: every batch
 /// that placed it was recorded `flips` flips before.
-fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
+fn unback_cold(flips: u32, max_words: usize) -> Result<bool, String> {
     let m = MIRROR.get().ok_or("no mirror")?;
     let t0 = std::time::Instant::now();
     let now = super::FRAMES.load(Ordering::Relaxed) as u32;
     if now < flips {
-        return Ok(());
+        return Ok(false);
     }
     let mut g = m.blocks.lock();
     if g.binding || !g.pending.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    // Drained words: unbound unless placed since.
+    // Drained words: unbound unless placed since. (At most `unbind_piece` of them a call; the
+    // rest stay draining, where a placement still takes them back, for the next call.)
     let mut words: Vec<(usize, u64)> = Vec::new();
-    let ready: Vec<usize> = g.draining.iter().filter(|&(_, &(_, _, f))| now.wrapping_sub(f) >= DRAIN_FLIPS).map(|(&w, _)| w).collect();
+    let mut ready: Vec<usize> = g.draining.iter().filter(|&(_, &(_, _, f))| now.wrapping_sub(f) >= DRAIN_FLIPS).map(|(&w, _)| w).collect();
+    let piece = unbind_piece();
+    let more = piece != 0 && ready.len() > piece;
+    if more {
+        ready.sort_unstable();
+        ready.truncate(piece);
+    }
     // (Front end 4's held pages: the mirror holds their newest words, never
     // unbound.)
     let held = |w: usize| {
@@ -2807,7 +3301,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
         started += 1;
     }
     if words.is_empty() {
-        return Ok(());
+        return Ok(more);
     }
     let mut unbinds = Vec::new();
     for &(w, bits) in &words {
@@ -2878,7 +3372,7 @@ fn unback_cold(flips: u32, max_words: usize) -> Result<(), String> {
     if first || freed > 0 {
         crate::info!("resident: {} cold words of the mirror unbound ({} MiB; {} blocks of {} MiB freed) in {} ms", words.len(), (pages * m.page) >> 20, freed, BLOCK >> 20, t0.elapsed().as_millis());
     }
-    r
+    r.map(|_| more)
 }
 
 /// A placement reaching draining words (`unback_cold`) keeps them: their
@@ -4940,9 +5434,13 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
         }
     }
     let mut binds: Vec<Vec<vk::SparseMemoryBind>> = vec![Vec::new(); n];
+    let mut blocks: Vec<usize> = Vec::new();
     for &k in &list {
         for b in binds.iter_mut() {
-            let (mem, off, _) = take_page(&mut g, m, &mut alloc_ns, true)?;
+            let (mem, off, blk) = take_page(&mut g, m, &mut alloc_ns, true)?;
+            if !blocks.contains(&blk) {
+                blocks.push(blk);
+            }
             b.push(vk::SparseMemoryBind::default().resource_offset(k * page).size(page).memory(mem).memory_offset(off));
         }
         g.mark_claimed[(k / 64) as usize] |= 1u64 << (k % 64);
@@ -4961,15 +5459,41 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
         drop_all(&bufs);
         return Err(e);
     }
+    // (`mark_block_zero`: their blocks zeroed whole instead, so that the later bit pages taken
+    // from them need nothing; without a buffer over each, the pages as before and the blocks
+    // page by page from then on.)
+    let mut zbufs: Vec<vk::Buffer> = Vec::new();
+    if mark_block_zero() {
+        for &blk in &blocks {
+            match mark_block_buffer(g.mems[blk]) {
+                Ok(bb) => zbufs.push(bb),
+                Err(e) => {
+                    crate::warn!("resident: the write-mark maps' first block not zeroed whole ({e})");
+                    for &bb in &zbufs {
+                        unsafe { c.device.destroy_buffer(bb, None) };
+                    }
+                    zbufs.clear();
+                    break;
+                }
+            }
+        }
+    }
+    let whole = !zbufs.is_empty();
     // Zeroed; the touched-page list's header [count, 1, 1, 0] is the list
     // gather's indirect dispatch.
     let header: Vec<u8> = [0u32, 1, 1, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
     one_off(|cmd| unsafe {
         // (The last page reaches past the map's end: MARK_BYTES is not a
         // whole number of pages.)
-        for &b in &bufs {
-            for &k in &list {
-                c.device.cmd_fill_buffer(cmd, b, k * page, page.min(MARK_BYTES - k * page), 0);
+        if whole {
+            for &bb in &zbufs {
+                c.device.cmd_fill_buffer(cmd, bb, 0, BLOCK, 0);
+            }
+        } else {
+            for &b in &bufs {
+                for &k in &list {
+                    c.device.cmd_fill_buffer(cmd, b, k * page, page.min(MARK_BYTES - k * page), 0);
+                }
             }
         }
         let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
@@ -4978,7 +5502,15 @@ fn make_sparse_marks(m: &Mirror) -> Result<(), String> {
             c.device.cmd_update_buffer(cmd, b, rdna::kernels::MARK_LIST_AT as u64 * 4, &header);
         }
     })?;
+    for &bb in &zbufs {
+        unsafe { c.device.destroy_buffer(bb, None) };
+    }
     MARK_PAGES.fetch_add((list.len() * n) as u64, Ordering::Relaxed);
+    if mark_block_zero() {
+        for &blk in &blocks {
+            set_mark_state(&mut g, blk, if whole { MZ_WHOLE } else { MZ_PAGES });
+        }
+    }
     let _ = MARKS.set(bufs[0]);
     if n > 1 {
         let _ = MARKS_C.set(bufs[1]);

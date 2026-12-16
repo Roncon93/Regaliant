@@ -579,6 +579,9 @@ fn lock() -> Guard {
 /// Returns the lock, held, the query's result and the last take number
 /// given when it was applied (`wait_takes`).
 fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: usize) -> (Guard, Option<()>, u64) {
+    // (Published before the take clears any flag, gone once its marks are applied: a quiet
+    // take over its pages falls back meanwhile, `take_quiet`.)
+    let mark = quiet_publish(base, size);
     if !super::tune::marks_unlocked() {
         // Under the lock: no take is ever in flight.
         let mut g = lock();
@@ -587,6 +590,7 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, 
         let r = crate::mem::take_written(base, size, out, who);
         c.apply_marks(base, size, r, &out[first..], except, who != 2);
         let upto = c.take_seq;
+        quiet_unpublish(mark);
         return (g, r, upto);
     }
     let token = lock().get_or_insert_with(Cache::default).begin_take(base, size);
@@ -598,7 +602,120 @@ fn take_unlocked(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, 
     TAKES_ENDED.fetch_add(1, Ordering::AcqRel);
     c.apply_marks(base, size, r, &out[first..], except, who != 2);
     let upto = c.take_seq;
+    quiet_unpublish(mark);
     (g, r, upto)
+}
+
+/// `DS_QUIET_TAKES=1` (default with AMD on Linux, `set_quiet_default`; 0 off): front end 2's
+/// takes of ranges none of whose pages is flagged since its last take answer "nothing written"
+/// at once, without the copy cache's lock (`take_quiet`); every take publishes its range while
+/// in flight (`QUIET`) so one over its pages falls back. Off: every take as before. With write
+/// arming off on Linux each epoch takes its ranges again; in the backdrop stretch most of those
+/// takes find nothing, each 2-3 acquisitions of the lock whose waits were 0.9-1.5 ms a frame
+/// (P569/P570). P571, ten interleaved pairs on the Steam machine (2026-12-07): ~98% of takes
+/// quiet, the lock's long waits 1.93 -> 0.04 ms a frame, the CP's slow small checks halved;
+/// 59.20 fps / 1% low 47.4 / 1.1 frames over 33 ms against 59.11 / 47.0 / 1.4 (nine default
+/// walks without a whole-walk GPU-slow one).
+fn quiet_takes() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let env = std::env::var("DS_QUIET_TAKES").ok();
+        let on = cfg!(target_os = "linux") && env.as_deref().map_or(QUIET_DEFAULT.load(Ordering::Relaxed), |v| v == "1");
+        crate::info!("copy cache: quiet takes {} (DS_QUIET_TAKES{})", if on { "on" } else { "off" }, if env.is_none() && on { "; default with AMD on Linux" } else { "" });
+        on
+    })
+}
+
+/// `quiet_takes`' default (AMD on Linux: `vk::init`, before any take).
+static QUIET_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn set_quiet_default() {
+    QUIET_DEFAULT.store(true, Ordering::Relaxed);
+}
+
+/// In-flight takes' ranges, a slot per thread (`quiet_pack`; 0: none), while `quiet_takes`;
+/// threads past them (or a take inside a take) count in `QUIET_SHARED` instead.
+const QUIET_SLOTS: usize = 128;
+static QUIET: [AtomicU64; QUIET_SLOTS] = [const { AtomicU64::new(0) }; QUIET_SLOTS];
+static QUIET_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUIET_SHARED: AtomicU64 = AtomicU64::new(0);
+
+/// [base, base+size) as first page << 32 | end page (31 bits each, never 0; past them: clamped,
+/// overlapping more).
+fn quiet_pack(base: u64, size: u64) -> u64 {
+    const M: u64 = 0x7fff_ffff;
+    let a = (base >> 12).min(M - 1);
+    let e = base.saturating_add(size).div_ceil(4096).clamp(a + 1, M);
+    a << 32 | e
+}
+
+/// Where a take in flight published its range (`quiet_publish`).
+enum QuietMark {
+    Off,
+    Slot(&'static AtomicU64),
+    Shared,
+}
+
+fn quiet_publish(base: u64, size: u64) -> QuietMark {
+    if !quiet_takes() {
+        return QuietMark::Off;
+    }
+    thread_local! { static I: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
+    let i = I.with(|c| {
+        if c.get() == usize::MAX {
+            c.set(QUIET_NEXT.fetch_add(1, Ordering::SeqCst));
+        }
+        c.get()
+    });
+    match QUIET.get(i) {
+        Some(q) if q.load(Ordering::Relaxed) == 0 => {
+            q.store(quiet_pack(base, size), Ordering::SeqCst);
+            QuietMark::Slot(q)
+        }
+        _ => {
+            QUIET_SHARED.fetch_add(1, Ordering::SeqCst);
+            QuietMark::Shared
+        }
+    }
+}
+
+fn quiet_unpublish(m: QuietMark) {
+    match m {
+        QuietMark::Off => {}
+        QuietMark::Slot(q) => q.store(0, Ordering::Release),
+        QuietMark::Shared => {
+            QUIET_SHARED.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Whether a take of [base, base+size) can answer "nothing written" without taking: no mapping
+/// change began meanwhile, no page of it is flagged (`resident::quiet_range`), and then no take
+/// is in flight over it (one that cleared a flag published its range before; read after the
+/// flags, it is seen until its marks are applied, as `wait_takes` waits for it).
+#[cfg(target_os = "linux")]
+fn take_quiet(base: u64, size: u64) -> bool {
+    let Some(seq) = super::resident::quiet_begin() else {
+        return false;
+    };
+    if !super::resident::quiet_range(base, base.saturating_add(size)) {
+        return false;
+    }
+    let mine = quiet_pack(base, size);
+    let (a, e) = (mine >> 32, mine & 0x7fff_ffff);
+    let n = QUIET_NEXT.load(Ordering::Acquire).min(QUIET_SLOTS);
+    let busy = QUIET_SHARED.load(Ordering::Acquire) != 0
+        || QUIET[..n].iter().any(|q| {
+            let w = q.load(Ordering::Acquire);
+            w != 0 && (w >> 32) < e && a < (w & 0x7fff_ffff)
+        });
+    !busy && super::resident::quiet_end(seq)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_quiet(_base: u64, _size: u64) -> bool {
+    false
 }
 
 /// Waits, with the lock released, until no take numbered up to `upto` is
@@ -813,6 +930,12 @@ pub fn submitted(made: &[(u64, u64, u64, bool)], seq: u64) {
 /// texture regions on them other than `except` (the caller's) are told.
 /// `who`: the caller (`mem::WW_WHO_NAMES`; statistics).
 pub fn take_written_for(base: u64, size: u64, out: &mut Vec<u64>, except: Option<u32>, who: usize) -> Option<()> {
+    use crate::gpu::cpu_profile::{Part, scope};
+    let _cpu = scope(if who == crate::mem::WW_WHO_FE2 { Part::Fe2Take } else { Part::OtherTake });
+    // (Front end 2's alone: nothing of theirs waits for the cache's entries to drop.)
+    if who == crate::mem::WW_WHO_FE2 && quiet_takes() && take_quiet(base, size) {
+        return Some(());
+    }
     let first = out.len();
     let (mut g, r, upto) = take_unlocked(base, size, out, except, who);
     g.get_or_insert_with(Cache::default).dropped_by_take(base, size, r, &out[first..]);

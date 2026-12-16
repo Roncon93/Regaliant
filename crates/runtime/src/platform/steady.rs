@@ -1,10 +1,16 @@
 //! Boundary-only accounting for the native-resolution relay. No GPU queries, readbacks,
-//! per-draw counters or /proc reads in its timed loop.
+//! per-draw counters or /proc reads in its timed loop. (`Phase` is Linux's alone, as its steady
+//! route is; `ResumeWait`, the saved game's resume, serves the relay on every platform.)
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering::Relaxed;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 
+#[cfg(target_os = "linux")]
 fn counters() -> BTreeMap<&'static str, u64> {
     let [upload, writeback, runs] = crate::gpu::fe2::traffic_counters();
     let ww = super::write_watch::counters();
@@ -22,6 +28,7 @@ fn counters() -> BTreeMap<&'static str, u64> {
     ])
 }
 
+#[cfg(target_os = "linux")]
 fn threads() -> BTreeMap<String, Value> {
     let mut result = BTreeMap::new();
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
@@ -41,12 +48,14 @@ fn threads() -> BTreeMap<String, Value> {
     result
 }
 
+#[cfg(target_os = "linux")]
 fn monotonic_ns() -> u64 {
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t); }
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
+#[cfg(target_os = "linux")]
 pub struct Phase {
     start: Instant,
     begin_ns: u64,
@@ -54,6 +63,7 @@ pub struct Phase {
     threads: BTreeMap<String, Value>,
     jobs: Value,
 }
+#[cfg(target_os = "linux")]
 impl Phase {
     pub fn begin() -> Self {
         let threads = threads();

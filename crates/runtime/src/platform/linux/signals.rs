@@ -214,6 +214,10 @@ unsafe extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *
             line.write(fd);
         }
         report::fatal(rip, g[libc::REG_RSI as usize] as u64, &words[..n.max(0) as usize / 8], fd);
+        // (A pipeline compile this thread was in: on the crash list, so later sessions leave it
+        // out instead of crashing on it again, as Windows' fault report does. After the report:
+        // it allocates and writes a file.)
+        crate::gpu::pcache::note_crash();
         libc::_exit(128 + signal);
     }
 }

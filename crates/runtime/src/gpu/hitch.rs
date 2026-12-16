@@ -120,6 +120,8 @@ struct Pending {
     end: u64,
     median: u64,
     hitch: bool,
+    /// A late frame (`late_us`): its GPU line too, tagged so.
+    late: bool,
 }
 
 struct Event {
@@ -291,7 +293,7 @@ fn take_pending(s: &mut State) {
         }
         // The kinds that took longest above their running mean (before this
         // frame joins it).
-        let grew: Vec<String> = if p.hitch {
+        let grew: Vec<String> = if p.hitch || p.late {
             let means = s.kind_mean.as_ref();
             let mut d: Vec<((u8, u64), u64, f64)> = kinds.iter().map(|(&k, &t)| (k, t, means.and_then(|m| m.get(&k)).copied().unwrap_or(0.0))).filter(|x| x.1 as f64 > x.2 + 500.0).collect();
             d.sort_by(|x, y| (y.1 as f64 - y.2).total_cmp(&(x.1 as f64 - x.2)));
@@ -326,7 +328,7 @@ fn take_pending(s: &mut State) {
         for (k, t) in kinds {
             means.entry(k).or_insert(KIND_ALPHA * t as f64);
         }
-        if p.hitch {
+        if p.hitch || p.late {
             let typical = median_of(s.gpu_recent.iter().copied());
             // The longest batches overlapping the frame and the median before it.
             let lo = p.start.saturating_sub(p.median);
@@ -338,7 +340,8 @@ fn take_pending(s: &mut State) {
                 .map(|g| format!("{} #{} {:.1} ms ({} commands{})", s.queues.get(g.queue as usize).map_or("?", |q| q.as_str()), g.seq, (g.end - g.start) as f64 / 1e3, g.cmds, g.what.as_deref().unwrap_or("")))
                 .collect();
             crate::info!(
-                "hitch GPU: flip {} took {:.0} ms: GPU busy {:.1} ms of it{} (median frame {:.0} ms, GPU busy {:.1}); above their usual GPU time per frame: {}; longest batches: {}",
+                "{} GPU: flip {} took {:.0} ms: GPU busy {:.1} ms of it{} (median frame {:.0} ms, GPU busy {:.1}); above their usual GPU time per frame: {}; longest batches: {}",
+                if p.hitch { "hitch" } else { "late frame" },
                 p.n,
                 (p.end - p.start) as f64 / 1e3,
                 busy as f64 / 1e3,
@@ -439,9 +442,22 @@ fn shown_top() -> usize {
     *N.get_or_init(|| std::env::var("DS_HITCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 200))
 }
 
+/// `DS_HITCH_LATE_MS=<n>` (diagnosis): a frame at least `n` ms long that is not a hitch is logged
+/// too, as a "late frame" line with a hitch's breakdown, and kept out of the hitch counts. Walking
+/// at 1080p Low the 1% lows are frames of 20-30 ms, under the hitch rule's ~33 (2026-12-03).
+fn late_us() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_HITCH_LATE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1000)
+}
+
 /// `note` for work that started at `t0` and ends now.
 pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> String) {
-    let us = t0.elapsed().as_micros() as u64;
+    note_us(kind, t0.elapsed().as_micros() as u64, what);
+}
+
+/// `note` for work `us` long that ends now (its caller timed it: one clock read for its
+/// statistics and this).
+pub fn note_us(kind: Kind, us: u64, what: impl FnOnce() -> String) {
     // (While the timeline records, parts of 100 us or more show on the
     // thread's track: what a recording thread was doing inside a command.)
     let tl = us >= 100 && super::timeline::on();
@@ -490,11 +506,13 @@ pub fn flip(n: u64, us: u64) {
     #[cfg(target_os = "linux")]
     let hitch = hitch || d >= 250_000;
     // Its GPU time once its batches are in (`take_pending`).
-    s.pending.push_back(Pending { n, start: prev, end: us, median, hitch });
+    let late = !hitch && late_us() != 0 && d >= late_us() && s.recent.len() >= 9;
+    s.pending.push_back(Pending { n, start: prev, end: us, median, hitch, late });
     take_pending(&mut s);
-    if !hitch {
+    if !hitch && !late {
         return;
     }
+    let tag = if hitch { "hitch" } else { "late frame" };
     let lo = prev.saturating_sub(median);
     // Per kind the time any of its work ran (concurrent work on several
     // threads counted once), clipped to the frame and the median before it.
@@ -519,7 +537,7 @@ pub fn flip(n: u64, us: u64) {
     }
     over.sort_by(|a, b| b.0.cmp(&a.0));
     #[cfg(target_os = "linux")]
-    if d >= 250_000 && crate::platform::stalls::enabled() {
+    if hitch && d >= 250_000 && crate::platform::stalls::enabled() {
         crate::platform::stalls::record(n, prev, us, median, over.iter().map(|(_, e)| serde_json::json!({
             "start_us":e.start,"end_us":e.end,"kind":NAMES[e.kind as usize],"thread":e.thread,"reason":e.what
         })), over.len());
@@ -538,7 +556,7 @@ pub fn flip(n: u64, us: u64) {
     }
     let longest: Vec<String> = shown.iter().map(|(o, e)| format!("{} {:.0} ms on {} ({})", NAMES[e.kind as usize], *o as f64 / 1e3, e.thread, e.what)).collect();
     crate::info!(
-        "hitch: flip {n} took {:.0} ms (median {:.0}): {}; {}",
+        "{tag}: flip {n} took {:.0} ms (median {:.0}): {}; {}",
         d as f64 / 1e3,
         median as f64 / 1e3,
         if kinds.is_empty() { "no long work noted meanwhile".to_string() } else { kinds.join(", ") },
@@ -556,7 +574,7 @@ pub fn flip(n: u64, us: u64) {
     }
     // The title's main thread meanwhile (`DS_HITCH_TRACE=1`).
     if let Some(t) = crate::guestprof::explain(prev, us) {
-        crate::info!("hitch title: flip {n}: {t}");
+        crate::info!("{tag} title: flip {n}: {t}");
     }
     if let Some(t) = crate::guestprof::explain_busy(prev, us) {
         crate::info!("hitch workers: flip {n}: {t}");
@@ -565,13 +583,16 @@ pub fn flip(n: u64, us: u64) {
         crate::info!("hitch reads: flip {n}: {t}");
     }
     if let Some(t) = crate::guestprof::explain_cp(prev, us) {
-        crate::info!("hitch CP: flip {n}: {t}");
+        crate::info!("{tag} CP: flip {n}: {t}");
     }
     if let Some(t) = crate::guestprof::explain_par(prev, us) {
-        crate::info!("hitch par: flip {n}: {t}");
+        crate::info!("{tag} par: flip {n}: {t}");
     }
     if let Some(t) = crate::guestprof::explain_submit(prev, us) {
-        crate::info!("hitch submit: flip {n}: {t}");
+        crate::info!("{tag} submit: flip {n}: {t}");
+    }
+    if !hitch {
+        return;
     }
     s.hitches += 1;
     s.excess += excess;

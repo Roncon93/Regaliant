@@ -67,7 +67,9 @@ pub fn play_telemetry() -> bool {
 pub fn enabled() -> bool { WATCH.get().is_some_and(Option::is_some) }
 pub fn initialize() {
     WATCH.get_or_init(|| {
-        let policy = std::env::var("DS_LINUX_WRITE_WATCH").unwrap_or_else(|_| "uffd".into());
+        // (Default uffd, but mprotect over driver-owned dma-buf chunks: their mappings refuse
+        // UFFDIO_REGISTER WP, so every take failed and read as written, AMD 2026-11-26.)
+        let policy = std::env::var("DS_LINUX_WRITE_WATCH").unwrap_or_else(|_| if super::dmabuf::on() { "mprotect".into() } else { "uffd".into() });
         if !matches!(policy.as_str(), "uffd" | "auto") { return None; }
         if !crate::sections::on() || crate::gpu::resident::wanted() {
             crate::warn!("Linux async write watch unavailable outside section tracking; using mprotect");

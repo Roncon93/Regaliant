@@ -1,0 +1,10 @@
+#version 450
+// The picture at half its size: one bilinear sample in the middle of each four pixels.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D full;
+layout(binding=1, rgba16f) uniform writeonly image2D result;
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=imageSize(result);
+    if (any(greaterThanEqual(p,size))) return;
+    imageStore(result,p,textureLod(full,(vec2(p)+0.5)/vec2(size),0));
+}

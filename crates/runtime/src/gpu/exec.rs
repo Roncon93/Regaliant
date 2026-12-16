@@ -738,6 +738,172 @@ struct Span {
     /// batch dropped past a label wait) was settled by age alone.
     first_use: AtomicU64,
     used_at: AtomicU64,
+    /// The index (`spans_over`): the furthest end of this entry and every entry before it in the
+    /// list, and of the entries of its block of `SPAN_BLOCK` from the block's first to it.
+    reach: u64,
+    bmax: u64,
+}
+
+/// The import list (`SPANS`) is kept sorted by start (`span_insert`, `span_reindex`), each entry
+/// with its `reach` and `bmax`, so that lookups walk back from the last entry starting inside the
+/// range and stop where no earlier entry reaches it, skipping blocks none of whose entries does.
+/// Until 2026-12-05 every lookup walked the whole list: in mirror mode imports are made page by
+/// page and the list grew over a session (~1,000 live imports after 4 minutes, 35,000 after 20),
+/// the lookups (`span`, ~1 us a page check at first) took 30 times as long by minute 11 and play
+/// slowed from 57 to ~35 fps until the game was restarted (the Steam machine, P602's samples).
+/// (The order carried no meaning before: entries left by `swap_remove`.)
+const SPAN_BLOCK: usize = 64;
+
+/// Sets `reach` and `bmax` from entry `from` (its block's first entry, in fact) to the end.
+fn span_fix_from(g: &mut [Span], from: usize) {
+    let from = from & !(SPAN_BLOCK - 1);
+    let mut reach = if from > 0 { g[from - 1].reach } else { 0 };
+    let mut bmax = 0;
+    for (k, s) in g.iter_mut().enumerate().skip(from) {
+        bmax = if k % SPAN_BLOCK == 0 { s.end } else { bmax.max(s.end) };
+        reach = reach.max(s.end);
+        s.reach = reach;
+        s.bmax = bmax;
+    }
+}
+
+/// The list sorted again and its index rebuilt (after entries were taken out).
+fn span_reindex(g: &mut [Span]) {
+    g.sort_unstable_by_key(|s| s.start);
+    span_fix_from(g, 0);
+}
+
+/// Lists `s` in its place by start.
+fn span_insert(g: &mut Vec<Span>, s: Span) {
+    let p = g.partition_point(|x| x.start <= s.start);
+    g.insert(p, s);
+    span_fix_from(g, p);
+}
+
+/// The first listed entry, valid or not, overlapping guest [a, b) for which `f` is true (from the
+/// highest start down; `f` sees only overlapping entries). A point `x` is [x, x + 1).
+fn spans_over<'a>(g: &'a [Span], a: u64, b: u64, mut f: impl FnMut(&'a Span) -> bool) -> Option<&'a Span> {
+    let mut j = g.partition_point(|s| s.start < b);
+    while j > 0 {
+        let k = j - 1;
+        let s = &g[k];
+        if s.reach <= a {
+            break;
+        }
+        if s.bmax <= a {
+            j = k & !(SPAN_BLOCK - 1);
+            continue;
+        }
+        if s.end > a && f(s) {
+            return Some(s);
+        }
+        j = k;
+    }
+    None
+}
+
+/// Every listed entry overlapping guest [a, b), by its index (from the highest start down), as
+/// `spans_over` walks them. (`revalidate_spans` and `reimport_dropped` walked the whole list for
+/// each mapping change or dropped window until 2026-12-07: a play session's list grows to tens of
+/// thousands of entries, and the walks of one revalidation of a few hundred changes took up to
+/// 0.9 s late in an hour of play, P626's run 20261207-193712.)
+fn spans_each_over(g: &[Span], a: u64, b: u64, mut f: impl FnMut(usize, &Span)) {
+    let mut j = g.partition_point(|s| s.start < b);
+    while j > 0 {
+        let k = j - 1;
+        let s = &g[k];
+        if s.reach <= a {
+            break;
+        }
+        if s.bmax <= a {
+            j = k & !(SPAN_BLOCK - 1);
+            continue;
+        }
+        if s.end > a {
+            f(k, s);
+        }
+        j = k;
+    }
+}
+
+#[cfg(test)]
+mod span_index_tests {
+    use super::*;
+
+    fn span(start: u64, end: u64, valid: bool) -> Span {
+        Span {
+            start,
+            end,
+            buffer: vk::Buffer::null(),
+            mem: vk::DeviceMemory::null(),
+            valid,
+            born: 0,
+            first_use: AtomicU64::new(u64::MAX),
+            used_at: AtomicU64::new(u64::MAX),
+            reach: 0,
+            bmax: 0,
+        }
+    }
+
+    /// Every entry `spans_over` visits, against a walk of the whole list.
+    fn check(g: &[Span], a: u64, b: u64) {
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        spans_over(g, a, b, |s| {
+            seen.push((s.start, s.end));
+            false
+        });
+        let mut want: Vec<(u64, u64)> = g.iter().filter(|s| s.start < b && a < s.end).map(|s| (s.start, s.end)).collect();
+        seen.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(seen, want, "overlaps of {a:#x}..{b:#x}");
+        let first_valid = spans_over(g, a, b, |s| s.valid).map(|s| (s.start, s.end));
+        assert_eq!(first_valid.is_some(), g.iter().any(|s| s.valid && s.start < b && a < s.end));
+        let mut each: Vec<(u64, u64)> = Vec::new();
+        spans_each_over(g, a, b, |k, s| {
+            assert_eq!((g[k].start, g[k].end), (s.start, s.end));
+            each.push((s.start, s.end));
+        });
+        each.sort_unstable();
+        assert_eq!(each, want, "every overlap of {a:#x}..{b:#x}");
+    }
+
+    #[test]
+    fn lookups_match_a_walk_of_the_whole_list() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut g: Vec<Span> = Vec::new();
+        for round in 0..3000u64 {
+            // Mostly pages, now and then a long window (an upload's): the long ones keep `reach`
+            // high, which `bmax` must skip past.
+            let start = rnd(1 << 16) * 4096;
+            let len = if rnd(50) == 0 { (1 + rnd(4096)) * 4096 } else { (1 + rnd(4)) * 4096 };
+            span_insert(&mut g, span(start, start + len, rnd(8) != 0));
+            if round % 97 == 0 {
+                // Taken out as the list's writers do (`swap_remove`), then indexed again.
+                for _ in 0..rnd(40) {
+                    if !g.is_empty() {
+                        let i = rnd(g.len() as u64) as usize;
+                        g.swap_remove(i);
+                    }
+                }
+                span_reindex(&mut g);
+            }
+            if round % 13 == 0 {
+                for _ in 0..20 {
+                    let a = rnd(1 << 16) * 4096 + rnd(4096);
+                    check(&g, a, a + 1);
+                    check(&g, a, a + 1 + rnd(1 << 22));
+                }
+            }
+        }
+        assert!(g.windows(2).all(|w| w[0].start <= w[1].start));
+        check(&g, 0, u64::MAX);
+    }
 }
 
 /// Imports whose guest pages were remapped (`revalidate_spans`), freed once
@@ -944,7 +1110,7 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
         }
     }
     let Some(g) = SPANS.try_read() else { return true };
-    if g.iter().any(|s| s.start < end && base < s.end) {
+    if spans_over(&g, base, end, |_| true).is_some() {
         return true;
     }
     drop(g);
@@ -1038,6 +1204,10 @@ struct DeadImage {
     img: super::images::Evicted,
     generation: u64,
     seq: Option<u64>,
+    /// Main-queue batched uploads were open or in flight when it was buried
+    /// (`images::main_uploads_live`): one may copy into it, and is submitted ahead of a batch
+    /// handed over later, so it waits for one batch more.
+    after_next: bool,
 }
 
 static IMAGE_GRAVE: Mutex<Vec<DeadImage>> = Mutex::new(Vec::new());
@@ -1055,8 +1225,9 @@ pub(crate) fn bury_images(v: Vec<super::images::Evicted>) {
         return;
     }
     let generation = SPAN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let after_next = super::images::main_uploads_live();
     let mut g = IMAGE_GRAVE.lock();
-    g.extend(v.into_iter().map(|img| DeadImage { img, generation, seq: None }));
+    g.extend(v.into_iter().map(|img| DeadImage { img, generation, seq: None, after_next }));
     IMAGE_GRAVE_LEN.store(g.len() as u64, Ordering::Release);
 }
 
@@ -1078,7 +1249,9 @@ fn reap_dead_images() {
         while i < g.len() {
             let d = &mut g[i];
             if d.seq.is_none() && oldest_open >= d.generation {
-                d.seq = Some(next - 1);
+                // (A batched upload buffer live at burial goes ahead of the next batch submitted
+                // after it, which may be later than `next - 1`, not of `next - 1` itself.)
+                d.seq = Some(next - 1 + d.after_next as u64);
             }
             if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES && !super::images::native_pinned_at(&d.img.mem, "freed") {
                 let d = g.swap_remove(i);
@@ -1157,6 +1330,8 @@ fn reap_dead_spans() {
             ctx().device.destroy_buffer(span.buffer, None);
             ctx().device.free_tracked(span.mem, None);
         }
+        #[cfg(target_os = "linux")]
+        crate::platform::kww::note_import(span.start as usize, span.end as usize, false);
         if import_log() {
             crate::info!("gpu: freed import {:#x}..{:#x} ({} MiB) in {} us", span.start, span.end, (span.end - span.start) >> 20, t.elapsed().as_micros());
         }
@@ -1507,13 +1682,6 @@ const PIPE_VRAM_EACH: u64 = 180_000;
 
 /// Windows' commit left to this process (MEMORYSTATUSEX's available page file: the commit limit
 /// less every process's commit), and the limit.
-/// (Linux has no commit limit to run out of: the kernel overcommits, and its free memory leaves
-/// out the page cache, so a guard on it would let pipelines go for nothing. None there.)
-#[cfg(target_os = "linux")]
-fn commit_left() -> Option<(u64, u64)> {
-    None
-}
-
 #[cfg(windows)]
 fn commit_left() -> Option<(u64, u64)> {
     let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -1525,6 +1693,13 @@ fn commit_left() -> Option<(u64, u64)> {
         return Some((g << 30, st.ullTotalPageFile));
     }
     ok.then_some((st.ullAvailPageFile, st.ullTotalPageFile))
+}
+
+/// Linux overcommits: no commit limit to run short of (free RAM alone, the page cache aside, would
+/// set the guard off with plenty left).
+#[cfg(not(windows))]
+fn commit_left() -> Option<(u64, u64)> {
+    None
 }
 
 /// The commit guard: below this much of Windows' commit left, pipelines idle for a minute or more
@@ -1897,6 +2072,11 @@ pub(crate) fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usiz
     use crate::mem::VmaKind;
     // (The mixed range's view windows and private memory apart.)
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
+    if import_run_cached() {
+        if let Some(r) = mapping_run_cached(addr, lo, hi) {
+            return Some(r);
+        }
+    }
     let st = crate::mem::MEM.lock();
     let v = st.find(addr)?;
     if v.kind == VmaKind::Reserved {
@@ -1924,6 +2104,82 @@ pub(crate) fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usiz
     }
     Some((start.max(lo), end.min(hi), n))
 }
+
+/// `mapping_run` from the readable-run caches (`mem::readable_span`: this thread's, then the
+/// shared one, both carried over mapping changes of other ranges) instead of the mapping table
+/// (`DS_IMPORT_RUN_CACHED=1`). A mapping change holds the table's lock through its whole commit
+/// (the alias mapping, its views), and every import lookup elsewhere waited for it: P575's slow
+/// uploads, the CP and several graphics workers at once in their lookup. A cache miss still
+/// takes the lock. None when the answer is not the table's for sure (a mapping without access
+/// at `addr`, a run longer than the lookups follow): the table then.
+fn mapping_run_cached(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, usize)> {
+    let (mut s, mut e) = crate::mem::readable_span(addr)?;
+    let mut n = 1;
+    // (A cached run stops at 64 mappings either side as well as at a gap: a readable page just
+    // past its end is the next mapping, adjacent and usable, and the run goes on there.)
+    let mut back = false;
+    for _ in 0..16 {
+        if s <= lo {
+            back = true;
+            break;
+        }
+        match crate::mem::readable_span(s - 1) {
+            Some((s2, _)) if s2 < s => {
+                s = s2;
+                n += 1;
+            }
+            _ => {
+                back = true;
+                break;
+            }
+        }
+    }
+    let mut fwd = false;
+    for _ in 0..16 {
+        if e >= hi {
+            fwd = true;
+            break;
+        }
+        match crate::mem::readable_span(e) {
+            Some((_, e2)) if e2 > e => {
+                e = e2;
+                n += 1;
+            }
+            _ => {
+                fwd = true;
+                break;
+            }
+        }
+    }
+    if !(back && fwd) {
+        return None;
+    }
+    Some((s.max(lo), e.min(hi), n))
+}
+
+/// `mapping_run_cached` on: `DS_IMPORT_RUN_CACHED=1`, or AMD on Linux unless it is `0`
+/// (`set_import_lookup_defaults`).
+fn import_run_cached() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_IMPORT_RUN_CACHED").ok().map_or(IMPORT_LOOKUP_DEFAULT.load(Ordering::Acquire), |v| v.trim() == "1");
+        if on {
+            crate::info!("gpu: import lookups take mapping runs from the readable-run caches (DS_IMPORT_RUN_CACHED; 0 off)");
+        }
+        on
+    })
+}
+
+/// AMD on Linux (`vk::init`, before any import): `DS_FAILED_RANGED` and `DS_IMPORT_RUN_CACHED`
+/// on unless the environment says `0`. Both keep import lookups out of the title's mapping
+/// changes, which hold the memory table through the whole commit. Three interleaved pairs on
+/// the Steam machine (P577, 2026-12-07, um-fr): 59.47 fps / 1% low 49.6 / no frame over 33 ms
+/// against 59.23 / 47.8 / 0.67 a walk, walk flips 640-860 57.7 against 56.7; the waits for the
+/// memory table in the measured 20 s 622-798 (28-45 ms) against 2,203-3,012 (164-210 ms).
+pub fn set_import_lookup_defaults() {
+    IMPORT_LOOKUP_DEFAULT.store(true, Ordering::Release);
+}
+static IMPORT_LOOKUP_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Why guest [base, base+size) cannot be imported (diagnostics).
 fn unmapped_reason(base: u64, size: u64) -> String {
@@ -1956,7 +2212,7 @@ pub(super) fn note_remap_over_imports(base: u64, len: u64, op: u8) {
     }
     let Some(g) = SPANS.try_read() else { return };
     let end = base.saturating_add(len);
-    let hit = g.iter().find(|s| s.valid && s.start < end && base < s.end).map(|s| (s.start, s.end));
+    let hit = spans_over(&g, base, end, |s| s.valid).map(|s| (s.start, s.end));
     drop(g);
     let Some((s, e)) = hit else { return };
     REMAPS_OVER_IMPORTS[(op as usize).min(2)].fetch_add(1, Ordering::Relaxed);
@@ -2000,7 +2256,8 @@ pub(super) fn window_of(a: u64) -> Option<(u64, u64, u64)> {
 /// The valid import window over guest address `a`: (start, end, device
 /// address, buffer, the flip it was imported at), without importing.
 pub(super) fn window_buffer_of(a: u64) -> Option<(u64, u64, u64, vk::Buffer, u64)> {
-    spans_read().iter().find(|s| s.valid && s.start <= a && a < s.end).map(|s| (s.start, s.end, ctx().buffer_address(s.buffer), s.buffer, s.born))
+    let g = spans_read();
+    spans_over(&g, a, a + 1, |s| s.valid).map(|s| (s.start, s.end, ctx().buffer_address(s.buffer), s.buffer, s.born))
 }
 
 /// Maps every import window into the guest page table (when it is made).
@@ -2039,36 +2296,58 @@ fn revalidate_spans() {
     // The list is written only when an import in it is met: most mapping
     // changes are outside imports, and a writer waiting made every lookup
     // wait behind it.
-    if !spans_read().iter().any(|s| s.valid && changed.iter().any(|&(a, b)| a < s.end && s.start < b)) {
+    if !{
+        let g = spans_read();
+        changed.iter().any(|&(a, b)| spans_over(&g, a, b, |s| s.valid).is_some())
+    } {
         return;
     }
     let mut g = SPANS.write();
-    let mut dead = Vec::new();
-    let mut i = 0;
-    while i < g.len() {
-        let s = &g[i];
-        if s.valid && changed.iter().any(|&(a, b)| a < s.end && s.start < b) {
-            if IMPORTS_STALE.fetch_add(1, Ordering::Relaxed) < 20 {
-                crate::info!("gpu: guest range {:#x}..{:#x} imported for the GPU was remapped (imported again on its next use)", s.start, s.end);
+    // (Each change's overlaps through the index, `spans_each_over`; taken out from the highest
+    // index down, so that `swap_remove` moves only entries that stay.)
+    let mut hit: Vec<usize> = Vec::new();
+    for &(a, b) in changed.iter() {
+        spans_each_over(&g, a, b, |k, s| {
+            if s.valid {
+                hit.push(k);
             }
-            // Freed once no batch can use it (recorded work may). Only its
-            // changed pages left the guest page table (above): its other
-            // pages keep this window's entries until the windows imported
-            // again replace them. Cleared whole first, a batch submitted
-            // before those imports were listed found no entry for pages still
-            // mapped, and its write-back stored nothing there (GPU writes that
-            // never reached guest memory: FINDINGS.md 2026-11-07).
-            dead.push(g.swap_remove(i));
-        } else {
-            i += 1;
+        });
+    }
+    hit.sort_unstable();
+    hit.dedup();
+    let mut dead = Vec::with_capacity(hit.len());
+    for &k in hit.iter().rev() {
+        let s = &g[k];
+        if IMPORTS_STALE.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::info!("gpu: guest range {:#x}..{:#x} imported for the GPU was remapped (imported again on its next use)", s.start, s.end);
         }
+        // Freed once no batch can use it (recorded work may). Only its
+        // changed pages left the guest page table (above): its other
+        // pages keep this window's entries until the windows imported
+        // again replace them. Cleared whole first, a batch submitted
+        // before those imports were listed found no entry for pages still
+        // mapped, and its write-back stored nothing there (GPU writes that
+        // never reached guest memory: FINDINGS.md 2026-11-07).
+        dead.push(g.swap_remove(k));
+    }
+    if !dead.is_empty() {
+        span_reindex(&mut g);
     }
     // Windows still valid over a dropped one's pages map them again (two
     // windows may cover the same pages); they cover those pages from now on.
+    // (In the list's order, as when the whole list was walked: of overlapping windows the one
+    // starting highest maps last.)
     let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
     for d in &dead {
-        let mut c = Vec::new();
-        for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
+        let mut over: Vec<usize> = Vec::new();
+        spans_each_over(&g, d.start, d.end, |k, v| {
+            if v.valid {
+                over.push(k);
+            }
+        });
+        let mut c = Vec::with_capacity(over.len());
+        for &k in over.iter().rev() {
+            let v = &g[k];
             super::pagetable::map(v.start, v.end - v.start, ctx().buffer_address(v.buffer));
             c.push((v.start, v.end));
         }
@@ -2158,7 +2437,13 @@ fn reimport_dropped(mut ranges_dead: Vec<Reimport>, cold_flips: u32, remapped: b
         // other thread's case).
         let listed = spans_read();
         let mut all: Vec<(u64, u64)> = ranges_dead.iter().flat_map(|r| r.covered.iter().copied()).collect();
-        all.extend(listed.iter().filter(|v| v.valid && ranges_dead.iter().any(|r| v.start < r.end && r.start < v.end)).map(|v| (v.start, v.end)));
+        for r in &ranges_dead {
+            spans_each_over(&listed, r.start, r.end, |_, v| {
+                if v.valid {
+                    all.push((v.start, v.end));
+                }
+            });
+        }
         all.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(all.len());
         for (s, e) in all {
@@ -3024,6 +3309,57 @@ fn pt_audit_scan(bad: &mut std::collections::BTreeSet<(u64, &'static str)>) -> S
     out
 }
 
+/// `DS_FE2_XQ=<MiB>`: front end 2's uploads into the mirror of at least that many MiB (one call
+/// of `fe2_upload`, a check's run), by a batch the command processor submits itself, on the copy
+/// queue rather than in the batch's prologue on the main queue, when no unfinished batch writes
+/// the run: the copy starts at the batch's submission, beside the main queue's earlier work, at
+/// the copy queue's speed (~22 GiB/s against ~13 on the desktop's main queue), and the batch waits
+/// for it (the copy timeline). The source is the import of the guest memory, read when the copy
+/// runs, as the prologue's would be; an earlier batch's prologue copy of the same pages runs later
+/// and reads the guest's words then, never older ones. Bad texture-streaming bursts were one batch
+/// whose prologue copied 81-111 MiB into the mirror on the main queue, 7-10 ms of GPU time (the
+/// title's 22nd 'batch' mapping, written whole; 14 of 15 bad walks, none of 15 good ones, desktop,
+/// 2026-12-08). Default on Windows with the own core (`prio::own_core_defaults`): 8:1, with
+/// `DS_WRITTEN_PIECES` (`fe2_xq_default`); else off. `DS_FE2_XQ=0` turns it off.
+fn fe2_xq_min() -> u64 {
+    static C: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        let mib = match std::env::var("DS_FE2_XQ") {
+            Ok(v) => v.trim().split(':').next().and_then(|m| m.trim().parse::<u64>().ok()).unwrap_or(0).min(4096),
+            Err(_) => if fe2_xq_default() { 8 } else { 0 },
+        };
+        if mib > 0 {
+            crate::info!("gpu: front end 2's uploads of runs of {mib} MiB or more on the copy queue (`DS_FE2_XQ`)");
+        }
+        mib << 20
+    })
+}
+
+/// `DS_FE2_XQ=<MiB>:1`: parallel runs' chunks too: a chunk's copy-queue part goes to the command
+/// processor with the closed batch (`Closed::xpre`), submitted with it. A chunk's run, as any
+/// copy-queue part, starts at the batch's submission, maybe before an earlier chunk's commands
+/// ran: those see the mirror's newer words, as the guest holds them. (The bad bursts' other big
+/// uploads were parallel chunks' prologues, 81-88 MiB on queue 0x50's workers.)
+fn fe2_xq_par() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        let on = fe2_xq_min() > 0 && std::env::var("DS_FE2_XQ").map_or(fe2_xq_default(), |v| v.trim().ends_with(":1"));
+        if on {
+            crate::info!("gpu: front end 2's big uploads on the copy queue in parallel runs' chunks too (`DS_FE2_XQ=<MiB>:1`)");
+        }
+        on
+    })
+}
+
+/// Windows with the own core: `DS_FE2_XQ=8:1` and `DS_WRITTEN_PIECES=1` unless set. Together
+/// against neither, same-time walks (desktop, 2026-12-08): 7 of 8 walks without a death against
+/// 4 of 8, normal walks 59.67 fps / 1% low 51.93 against 59.55 / 48.73; the one walk with the
+/// title's 22nd 'batch' mapping lost 77 ms to late frames in the burst (+560..+760) against
+/// 111-149 in the four without them (all four died). Never measured elsewhere: off there.
+fn fe2_xq_default() -> bool {
+    cfg!(windows) && super::prio::own_core_defaults()
+}
+
 /// Imported buffer covering guest [base, base+size): (buffer, window start, window end).
 #[track_caller]
 fn span(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
@@ -3035,7 +3371,10 @@ fn span(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
         note_window_use(st, e);
         return hit;
     }
-    let found = spans_read().iter().find(|s| s.valid && s.start <= base && end <= s.end).map(|s| (s.buffer, s.start, s.end));
+    let found = {
+        let g = spans_read();
+        spans_over(&g, base, base + 1, |s| s.valid && end <= s.end).map(|s| (s.buffer, s.start, s.end))
+    };
     let site = std::panic::Location::caller();
     // Mirror mode: memory of the mirror's span is never imported (its pages
     // may be GPU-owned, no-access, which the driver cannot pin; an import
@@ -3062,6 +3401,184 @@ fn span(base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
         note_window_use(st, e);
     }
     r
+}
+
+/// `DS_IMPORT_AHEAD=<MiB>` (0: off; the default where `prio::own_core_defaults` holds on
+/// Windows is 64, elsewhere 0): a direct mapping of at least that size is imported
+/// by a helper thread (`gpu-importahead`) as it is made (`mem::MemState::map`), window by window
+/// as front end 2's uploads ask for it (`span` over each `window_bytes` piece), so that its first
+/// use finds the imports made. The desktop's walk (Windows, RTX 4090, 2026-12-05, um-13 with
+/// `DS_HITCH_TOP=40 DS_IMPORT_LOG=1`): the title maps a fresh 120 MiB 'batch' range 75-290 ms
+/// before the GPU first reads it; that first use checks and uploads ~110 MB on the graphics
+/// command processor, 25-32 ms of it seven or eight imports of 16 MiB at 4-5 ms each (3-4 ms in
+/// the driver), the walk's worst frames (75-86 ms). On four helpers (um-15p, four walks against
+/// two) that frame took 49-61 ms against 79-91, the frame rate level.
+pub fn import_ahead(base: u64, len: u64) {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        let mib = std::env::var("DS_IMPORT_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(if cfg!(windows) && super::prio::own_core_defaults() { 64 } else { 0 });
+        if mib != 0 {
+            crate::info!("gpu: direct mappings of {mib} MiB or more imported ahead by {} threads (`DS_IMPORT_AHEAD`, `DS_IMPORT_AHEAD_THREADS`)", import_ahead_threads());
+        }
+        mib << 20
+    });
+    if min == 0 || len < min {
+        return;
+    }
+    IMPORT_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+    import_ahead_windows(base, len);
+}
+
+/// Queues `base..base+len` to the import helpers, a window piece at a time.
+fn import_ahead_windows(base: u64, len: u64) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for k in 0..import_ahead_threads() {
+            let _ = std::thread::Builder::new().name(format!("gpu-importahead{k}")).spawn(import_ahead_thread);
+        }
+    });
+    // (Its window pieces, lowest first, as `fe2_upload` asks for them: each thread takes the
+    // next, so a mapping's imports run side by side. In um14-a1 one helper importing a fresh
+    // 120 MiB range one window after another was still at it when the first use came 44 ms
+    // after the mapping.)
+    let (w, end) = (window_bytes(), base.saturating_add(len));
+    let mut q = IMPORT_AHEAD_Q.lock();
+    let mut x = base;
+    while x < end {
+        let e = ((x & !(w - 1)) + w).min(end);
+        q.push_back((x, e));
+        x = e;
+    }
+    drop(q);
+    IMPORT_AHEAD_CV.notify_all();
+}
+
+/// Helper threads (`DS_IMPORT_AHEAD_THREADS`, 1-16; 4).
+fn import_ahead_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_IMPORT_AHEAD_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4).clamp(1, 16))
+}
+
+static IMPORT_AHEAD_Q: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+static IMPORT_AHEAD_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+/// [mappings queued, windows imported by the helpers, windows found imported already, windows
+/// not imported (refused, failed or unmapped), the helpers' ns].
+static IMPORT_AHEAD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A helper (`import_ahead`): front-end placement (off the graphics command processor's own
+/// core, `prio::apply`).
+fn import_ahead_thread() {
+    super::prio::apply();
+    loop {
+        let (x, e) = {
+            let mut q = IMPORT_AHEAD_Q.lock();
+            loop {
+                if let Some(w) = q.pop_front() {
+                    break w;
+                }
+                IMPORT_AHEAD_CV.wait_for(&mut q, std::time::Duration::from_millis(100));
+            }
+        };
+        if super::shutting_down() || DEVICE_LOST.load(Ordering::Relaxed) || !super::pagetable::made() {
+            continue;
+        }
+        let t = std::time::Instant::now();
+        let listed = spans_over(&spans_read(), x, x + 1, |s| s.valid && s.start <= x && e <= s.end).is_some();
+        if !listed && import_prefault() {
+            prefault_window(x, e);
+        }
+        let k = if listed {
+            2
+        } else if span(x, e - x).is_some() {
+            1
+        } else {
+            3
+        };
+        IMPORT_AHEAD[k].fetch_add(1, Ordering::Relaxed);
+        IMPORT_AHEAD[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// `DS_IMPORT_PREFAULT=3` (Windows; the default where `DS_IMPORT_AHEAD` is on by default, Windows
+/// with `prio::own_core_defaults`; `0` off). The helpers import a mapping ahead as the title
+/// makes it (`import_ahead`), most likely before it has touched the pages: an import then faults
+/// each page in (zero-filled) inside the driver's call, which holds what other threads' driver
+/// calls wait for (4-5 ms for 16 MiB, 4096 pages). With it, before each import ahead, the helper
+/// faults the window's pages not in the working set (`K32QueryWorkingSetEx`) in itself, outside
+/// the driver, by reading them (`ReadProcessMemory` of this process, 256 KiB at a time: no
+/// working set quota, and a page it cannot read ends the copy without an exception; the rest of
+/// the piece goes on after it). Imports of windows with no page in the working set took 18.3 ms
+/// each, 2.0-2.2 ms after the reads (~5 ms a window reading; desktop, 4 helpers, um28p). Normal
+/// walks with it against without: the late fresh-range stall (a frame of 50 ms or more 605-650
+/// flips into the window) in 0 of 4 against 2 of 6, the hitch at +139 (the graphics CP waiting
+/// for a worker in `vkCreateImageView` in the driver) in 1 of 4 against 6 of 6, frame rate level
+/// (57.70 against 57.80, 1% lows 35.0 against 34.6).
+fn import_prefault() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let on = match std::env::var("DS_IMPORT_PREFAULT").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("3") => true,
+            _ => cfg!(windows) && super::prio::own_core_defaults(),
+        };
+        if on {
+            crate::info!("gpu: imports ahead fault their windows' pages in first (`DS_IMPORT_PREFAULT=3`, ReadProcessMemory)");
+        }
+        on
+    })
+}
+
+/// Faults the pages of [x, e) not in the working set in by reading them (`import_prefault`).
+#[cfg(windows)]
+fn prefault_window(x: u64, e: u64) {
+    use crate::platform::os::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use crate::platform::os::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use crate::platform::os::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: u64 = 4096;
+    const PIECE: u64 = 256 << 10;
+    let (x, e) = (x & !(PAGE - 1), (e + PAGE - 1) & !(PAGE - 1));
+    let n = ((e - x) / PAGE) as usize;
+    if n == 0 {
+        return;
+    }
+    let _w = super::timeline::section("import ahead: prefault");
+    let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..n).map(|i| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: (x + i as u64 * PAGE) as *mut core::ffi::c_void, ..Default::default() }).collect();
+    let bytes = (n * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+    let known = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr() as *mut core::ffi::c_void, bytes) } != 0;
+    // (Bit 0 of the attributes: Valid, the page in the working set.)
+    let valid = |i: &PSAPI_WORKING_SET_EX_INFORMATION| unsafe { i.VirtualAttributes.Flags } & 1 != 0;
+    let mut buf = vec![0u8; PIECE as usize];
+    let mut p = x;
+    while p < e {
+        let q = (p + PIECE).min(e);
+        let (i0, i1) = (((p - x) / PAGE) as usize, ((q - x) / PAGE) as usize);
+        // (Skipped when all in the working set already.)
+        if !(known && info[i0..i1].iter().all(valid)) {
+            let mut a = p;
+            while a < q {
+                let mut n = 0usize;
+                if unsafe { ReadProcessMemory(GetCurrentProcess(), a as *const core::ffi::c_void, buf.as_mut_ptr() as *mut core::ffi::c_void, (q - a) as usize, &mut n) } != 0 {
+                    break;
+                }
+                // (Past the page that stopped it.)
+                a = ((a + n as u64) & !(PAGE - 1)).max(a) + PAGE;
+            }
+        }
+        p = q;
+    }
+}
+
+#[cfg(not(windows))]
+fn prefault_window(_x: u64, _e: u64) {}
+
+/// `DS_IMPORT_AHEAD`'s status line ("" before any mapping was queued).
+pub(super) fn import_ahead_line() -> String {
+    let v: Vec<u64> = IMPORT_AHEAD.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    if v[0] == 0 {
+        return String::new();
+    }
+    format!("    mappings imported ahead (`DS_IMPORT_AHEAD`): {} queued, {} windows imported by the helpers, {} found imported, {} not imported, {} ms of the helpers
+", v[0], v[1], v[2], v[3], v[4] / 1_000_000)
 }
 
 /// Each import window's last use, the flip (`span`, which uploads, bindings without the mirror and
@@ -3160,6 +3677,17 @@ const HOST_ROOM: u64 = 1 << 30;
 const HOST_TARGET: u64 = 1536 << 20;
 const HOST_URGENT: u64 = 512 << 20;
 
+/// Whether dropping import `s` gives memory back: not a buffer bound into a guest-memory chunk's
+/// dma-buf (`Ctx::import_host` with driver-owned guest memory, no memory of its own: the chunk's
+/// is kept for the session). On the Steam machine (2026-12-05) every import was one, the host
+/// heap read ~27.9 GB of its 15.6 GB budget all session (the chunks), so `evict_cold_imports` ran
+/// every second, freed nothing and dropped 100-300 imports a second late in a session, each made
+/// again at its next use: the checks waiting on those imports were most of the hitches that grew
+/// over a session (~0.7 s of them a 5 minutes at first, ~18.6 s after 15 minutes).
+fn frees_memory(s: &Span) -> bool {
+    s.mem != vk::DeviceMemory::null()
+}
+
 /// `DS_EVICT_COLD=0` turns `evict_cold_imports` off.
 fn evict_cold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3209,7 +3737,8 @@ fn evict_cold_imports() {
     SPAN_GEN.fetch_add(1, Ordering::AcqRel);
     let oldest_open = oldest_open_gen();
     // (Looked for under the read lock first: the list's write lock stops every lookup.)
-    if !spans_read().iter().any(|s| s.valid && window_cold(s.start, s.end, flips, oldest_open)) {
+    // Only imports with memory of their own free any (`frees_memory`).
+    if !spans_read().iter().any(|s| s.valid && frees_memory(s) && window_cold(s.start, s.end, flips, oldest_open)) {
         return;
     }
     let importing: Vec<(u64, u64)> = IMPORTING.lock().iter().map(|m| (m.start, m.end)).collect();
@@ -3219,7 +3748,7 @@ fn evict_cold_imports() {
     let mut cand: Vec<(u32, usize)> = g
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.valid && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b))
+        .filter(|(_, s)| s.valid && frees_memory(s) && window_cold(s.start, s.end, flips, oldest_open) && !importing.iter().any(|&(a, b)| a < s.end && s.start < b))
         .map(|(i, s)| (window_idle(s.start, s.end), i))
         .collect();
     cand.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -3237,11 +3766,20 @@ fn evict_cold_imports() {
     if dead.is_empty() {
         return;
     }
+    span_reindex(&mut g);
     // Windows still listed over a dropped one's pages map them again (as at a remap).
     let mut covers: Vec<Vec<(u64, u64)>> = Vec::with_capacity(dead.len());
     for d in &dead {
-        let mut c = Vec::new();
-        for v in g.iter().filter(|v| v.valid && v.start < d.end && d.start < v.end) {
+        // (Through the index, in the list's order: `revalidate_spans`.)
+        let mut over: Vec<usize> = Vec::new();
+        spans_each_over(&g, d.start, d.end, |k, v| {
+            if v.valid {
+                over.push(k);
+            }
+        });
+        let mut c = Vec::with_capacity(over.len());
+        for &k in over.iter().rev() {
+            let v = &g[k];
             super::pagetable::map(v.start, v.end - v.start, ctx().buffer_address(v.buffer));
             c.push((v.start, v.end));
         }
@@ -3275,7 +3813,7 @@ fn evict_cold_imports() {
 /// Whether a listed (not dropped) import covers guest page `addr` (None: the list busy).
 pub(super) fn listed_over(addr: u64) -> Option<bool> {
     let g = SPANS.try_read()?;
-    Some(g.iter().any(|s| s.valid && s.start <= addr && addr < s.end))
+    Some(spans_over(&g, addr, addr + 1, |s| s.valid).is_some())
 }
 
 /// Flips since the import window over `addr` was last used (`WIN_USE`; None: never stamped or
@@ -3358,7 +3896,6 @@ fn import_age_census() {
 /// of both, `mem::same_backing`). Its write-back stores through the guest
 /// page table, which every import fills, so a range across such a boundary
 /// needs no one import of it all.
-#[track_caller]
 fn import_written(lo: u64, hi: u64) -> bool {
     // (Tried each time, refused windows too: `REFUSED`.)
     let was = WRITTEN_IMPORT.with(|c| c.replace(true));
@@ -3366,6 +3903,10 @@ fn import_written(lo: u64, hi: u64) -> bool {
     let mut a = lo;
     let force = fallback_force();
     let pool = super::dmempool::on() && !force;
+    let pieces = written_pieces();
+    if pieces {
+        revalidate_spans();
+    }
     while a < hi {
         if pool {
             // (A window this thread knows over it: other memory, or direct memory it led to.)
@@ -3377,7 +3918,18 @@ fn import_written(lo: u64, hi: u64) -> bool {
             }
         }
         let (_, e) = crate::mem::same_backing(a, a, hi);
-        if e <= a || (force && e - a <= FORCE_MAX && !listed_over_any(a, e) && force_unmapped(a, e)) || (span(a, e - a).is_none() && !import_narrow(a, e - a)) {
+        // (`DS_WRITTEN_PIECES`: a run listed imports cover in pieces needs no one import of it all;
+        // a gap is imported up to the next listed import.)
+        let e = if pieces && e > a {
+            if let Some(x) = listed_cover_end(a) {
+                a = x.min(e);
+                continue;
+            }
+            listed_next_start(a, e)
+        } else {
+            e
+        };
+        if e <= a || (force && e - a <= FORCE_MAX && !listed_over_any(a, e) && force_unmapped(a, e)) || (span(a, e - a).is_none() && !import_narrow(a, e - a) && !map_chunks(a, e)) {
             ok = false;
             break;
         }
@@ -3385,6 +3937,103 @@ fn import_written(lo: u64, hi: u64) -> bool {
     }
     WRITTEN_IMPORT.with(|c| c.set(was));
     ok
+}
+
+/// `DS_WRITTEN_PIECES=1` (default on Windows with the own core, else off): `import_written` takes
+/// a run that listed imports cover together as imported, and imports a gap only up to the next
+/// listed import. Its write-back stores through the guest page table, which every import fills,
+/// yet it asked one import to cover each run of like backing. In a bad walk's burst (2026-12-07)
+/// the compute queues' written ranges made 32 MiB imports over ranges the import-ahead's 16 MiB
+/// pieces had imported (0x14b6..0x14b8, 0x14b9..0x14bb, and 0x147c..0x147e over 0x147d..0x147f),
+/// each ~5 ms of driver time with the GPU idle (Windows holds NVIDIA's queues for it). Default on
+/// with `DS_FE2_XQ`'s (`fe2_xq_default`); `DS_WRITTEN_PIECES=0` turns it off.
+fn written_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_WRITTEN_PIECES").map_or(fe2_xq_default(), |v| v.trim() == "1");
+        if on {
+            crate::info!("gpu: written ranges covered by imports in pieces need no one import of them (`DS_WRITTEN_PIECES`)");
+        }
+        on
+    })
+}
+
+/// The end of the listed valid import covering guest `a`, its use noted (`DS_WRITTEN_PIECES`).
+fn listed_cover_end(a: u64) -> Option<u64> {
+    let (st, e, b) = {
+        let g = spans_read();
+        let s = spans_over(&g, a, a + 1, |s| s.valid)?;
+        (s.start, s.end, s.buffer)
+    };
+    span_cache_put(CACHE_GEN.load(Ordering::Acquire), st, e, b);
+    note_window_use(st, e);
+    Some(e)
+}
+
+/// The start of the first listed valid import inside guest (a, e), else `e` (`DS_WRITTEN_PIECES`).
+fn listed_next_start(a: u64, e: u64) -> u64 {
+    let g = spans_read();
+    let mut m = e;
+    spans_over(&g, a, e, |s| {
+        if s.valid && s.start > a && s.start < m {
+            m = s.start;
+        }
+        false
+    });
+    m
+}
+
+/// Driver-owned guest [a, e) no import covers (its pages across mappings of other offsets or
+/// chunks): its pages enter the guest page table at their whole chunks' buffers
+/// (`vk::Ctx::dmabuf_chunk`), so the write-back stores the GPU's writes there itself, as through an
+/// import, instead of the CPU after the batch (`fe2::record_fallback`; ~2.3 ms of GPU time a flip
+/// copying one compute pass's results out in the tutorial, 2026-11-26). False: a page is not such
+/// memory (nothing mapped then).
+#[cfg(target_os = "linux")]
+fn map_chunks(a: u64, e: u64) -> bool {
+    use super::resident::PAGE;
+    // (Mapped already, no mapping change or dropped window since: those can take entries away.)
+    static MAPPED: Mutex<(super::ranges::Ranges, u64, u64)> = Mutex::new((super::ranges::Ranges::new(), 0, 0));
+    let key = (crate::mem::repage_seq(), DROP_GEN.load(Ordering::Acquire));
+    {
+        let mut g = MAPPED.lock();
+        if (g.1, g.2) != key {
+            g.0.clear();
+            (g.1, g.2) = key;
+        } else if g.0.contains(a, e - a) {
+            return true;
+        }
+    }
+    let c = ctx();
+    let mut runs: Vec<(u64, u64, u64)> = Vec::new();
+    let mut x = a & !(PAGE - 1);
+    while x < e {
+        let Some((_, off, va)) = c.dmabuf_chunk(x, PAGE) else { return false };
+        if va == 0 {
+            return false;
+        }
+        let d = va + off;
+        match runs.last_mut() {
+            Some(l) if l.0 + l.1 == x && l.2 + l.1 == d => l.1 += PAGE,
+            _ => runs.push((x, PAGE, d)),
+        }
+        x += PAGE;
+    }
+    for &(g, n, d) in &runs {
+        super::pagetable::map(g, n, d);
+    }
+    {
+        let mut g = MAPPED.lock();
+        if (g.1, g.2) == key {
+            g.0.insert(a, e - a);
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn map_chunks(_a: u64, _e: u64) -> bool {
+    false
 }
 
 thread_local! {
@@ -3404,7 +4053,8 @@ const FORCE_MAX: u64 = 4 << 20;
 
 /// Whether a listed import overlaps guest [a, e).
 fn listed_over_any(a: u64, e: u64) -> bool {
-    spans_read().iter().any(|s| s.valid && s.start < e && a < s.end)
+    let g = spans_read();
+    spans_over(&g, a, e, |s| s.valid).is_some()
 }
 
 /// `DS_FB_FORCE`: [a, e)'s pages leave the guest page table (entries into dropped imports held for
@@ -3427,6 +4077,85 @@ static REFUSED: Mutex<Vec<(u64, u64, std::time::Instant)>> = Mutex::new(Vec::new
 const REFUSED_HOLD: std::time::Duration = std::time::Duration::from_millis(250);
 /// Imports failed at once by `REFUSED`.
 static REFUSED_FAST: AtomicU64 = AtomicU64::new(0);
+
+/// Driver-owned guest memory (`platform::dmabuf`, AMD Linux): import windows [lo, hi) whose import
+/// failed, with the mapping generation then (`mem::repage_seq`) and when. Another try of one
+/// under the same mappings within FAILED_WINDOW_HOLD fails at once, before the import's
+/// registration, mapping lookups and alias slot (callers fall back as on a refusal: uploads
+/// copy from the chunks' buffers, written ranges' write-back stores into their chunks): in
+/// walking runs such windows were asked for ~31,000 times a second (P521, 2026-12-03).
+/// `DS_FAILED_WINDOWS=0`: off.
+static FAILED_WINDOWS: Mutex<Option<HashMap<(u64, u64), (u64, std::time::Instant)>>> = Mutex::new(None);
+const FAILED_WINDOW_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn failed_windows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::dmabuf::on() && std::env::var("DS_FAILED_WINDOWS").ok().as_deref() != Some("0")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    })
+}
+
+/// `DS_FAILED_RANGED=1` (default with AMD on Linux, `set_import_lookup_defaults`; 0 off): a failed window stays failed until a mapping change of its own range
+/// (`mem::repaged_since`), not of any range. Off: every mapping change anywhere sends the next
+/// lookup of each failed window back to an import try, whose mapping lookup (`mapping_run`)
+/// waits for the memory lock the title holds through its whole mapping change. In the stretch
+/// that was the slow uploads (P575's timelines: 0.3-1.6 ms, the CP and several graphics
+/// workers at once, 88-100% of it in the import lookup, ending as the title's section commit
+/// ended; ~1.4-2.3 ms a flip together).
+fn failed_ranged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_FAILED_RANGED").ok().map_or(IMPORT_LOOKUP_DEFAULT.load(Ordering::Acquire), |v| v.trim() == "1");
+        if on {
+            crate::info!("gpu: a failed import window stays failed until its own range is remapped (DS_FAILED_RANGED; 0 off)");
+        }
+        on
+    })
+}
+
+fn failed_window(lo: u64, hi: u64) -> bool {
+    if !failed_windows_on() {
+        return false;
+    }
+    let Some((seq, t)) = FAILED_WINDOWS.lock().as_ref().and_then(|m| m.get(&(lo, hi)).copied()) else { return false };
+    if t.elapsed() >= FAILED_WINDOW_HOLD {
+        return false;
+    }
+    // (Read before the ring is: every change up to it is in the ring, `mem::repaged`.)
+    let now = crate::mem::repage_seq();
+    if seq == now {
+        return true;
+    }
+    if !failed_ranged() || crate::mem::repaged_since(lo, hi, seq) {
+        return false;
+    }
+    // (Still failed under its own mappings: dated now, so the next lookups compare equal.)
+    if let Some(e) = FAILED_WINDOWS.lock().as_mut().and_then(|m| m.get_mut(&(lo, hi))) {
+        if e.0 == seq {
+            e.0 = now;
+        }
+    }
+    true
+}
+
+fn note_failed_window(lo: u64, hi: u64) {
+    if !failed_windows_on() {
+        return;
+    }
+    let mut g = FAILED_WINDOWS.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= 4096 {
+        m.clear();
+    }
+    m.insert((lo, hi), (crate::mem::repage_seq(), std::time::Instant::now()));
+}
 
 /// Whether the driver refused an import of a window holding [start, end)
 /// within `REFUSED_HOLD` (expired entries dropped).
@@ -3452,6 +4181,45 @@ fn note_refused(start: u64, end: u64) {
 
 /// Narrow imports of written ranges: [made, failed too].
 static NARROW_IMPORTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A CP write's target whose window no import covers: its 16 KiB alone. The title keeps its
+/// queues' fence labels in flexible memory, whose commits are pieces at other offsets of the
+/// anonymous section: a 16 MiB window over several is no one range of a dma-buf, and the driver
+/// refuses its host import (ERROR_INVALID_EXTERNAL_HANDLE). Each such write was then the CPU's
+/// after its batch, and every GPU-performed CP write after it on that queue waited on the GPU
+/// for it (`Exec::order_after_cpu`): ~10 batches a frame, the GPU idle ~0.45 ms a frame before
+/// them at a Boletarian Palace save (P81, 2026-12-02). A piece alone is one range: imported, the
+/// GPU writes the label in order itself. (A narrow import refused is not tried again for a
+/// second.)
+fn cp_write_import(a: u64, bytes: u64) -> Option<(vk::Buffer, u64, u64)> {
+    let window = (16u64 << 10).max(fixed().import_align);
+    let lo = a & !(window - 1);
+    if (a + bytes).next_multiple_of(window) - lo != window {
+        return None;
+    }
+    static FAILED: Mutex<Vec<(u64, std::time::Instant)>> = Mutex::new(Vec::new());
+    {
+        let mut f = FAILED.lock();
+        f.retain(|e| e.1.elapsed() < std::time::Duration::from_secs(1));
+        if f.iter().any(|e| e.0 == lo) {
+            return None;
+        }
+    }
+    let was = WRITTEN_IMPORT.with(|c| c.replace(true));
+    let r = import_span_win(a, bytes, window);
+    WRITTEN_IMPORT.with(|c| c.set(was));
+    CP_WRITE_IMPORTS[r.is_none() as usize].fetch_add(1, Ordering::Relaxed);
+    if r.is_none() {
+        let mut f = FAILED.lock();
+        if f.len() < 256 {
+            f.push((lo, std::time::Instant::now()));
+        }
+    }
+    r
+}
+
+/// `cp_write_import`'s imports: [made, failed].
+pub static CP_WRITE_IMPORTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Front end 2: written guest [base, base+size) whose window's import failed
 /// (the driver refuses a 16 MiB window now and then at level loads, its GPU
@@ -3507,13 +4275,22 @@ fn settled_parts(a: u64, b: u64) -> Option<Vec<(u64, u64)>> {
         false
     };
     let g = SPANS.try_read()?;
-    let mut young: Vec<(u64, u64)> = g.iter().filter(|s| s.start < b && a < s.end && !(settled(s.born) && used(s))).map(|s| (s.start, s.end)).collect();
+    let mut young: Vec<(u64, u64)> = Vec::new();
+    let mut live: Vec<(u64, u64)> = Vec::new();
+    spans_over(&g, a, b, |s| {
+        if !(settled(s.born) && used(s)) {
+            young.push((s.start, s.end));
+        }
+        if s.valid {
+            live.push((s.start.max(a), s.end.min(b)));
+        }
+        false
+    });
     {
         let gy = GRAVEYARD.try_lock()?;
         young.extend(gy.iter().filter(|d| d.span.start < b && a < d.span.end && !settled(d.span.born)).map(|d| (d.span.start, d.span.end)));
     }
     young.sort_unstable();
-    let mut live: Vec<(u64, u64)> = g.iter().filter(|s| s.valid && s.start < b && a < s.end).map(|s| (s.start.max(a), s.end.min(b))).collect();
     drop(g);
     live.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(live.len());
@@ -3555,7 +4332,7 @@ pub(super) fn fe2_settled_over(a: u64, b: u64) -> Option<bool> {
 fn note_span_uses(used: &[(u64, vk::Buffer)], seq: u64) {
     let g = SPANS.read();
     for &(start, buf) in used {
-        if let Some(s) = g.iter().find(|s| s.start == start && s.buffer == buf) {
+        if let Some(s) = spans_over(&g, start, start + 1, |s| s.start == start && s.buffer == buf) {
             s.first_use.fetch_min(seq, Ordering::AcqRel);
         }
     }
@@ -3721,8 +4498,15 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
     };
     let (lo, hi) = (base & !(window - 1), (base + size).next_multiple_of(window));
     let me = loop {
-        if let Some(s) = spans_read().iter().find(|s| s.valid && s.start <= base && base + size <= s.end) {
-            return Some(Some((s.buffer, s.start, s.end)));
+        let hit = {
+            let g = spans_read();
+            spans_over(&g, base, base + 1, |s| s.valid && base + size <= s.end).map(|s| (s.buffer, s.start, s.end))
+        };
+        if let Some(h) = hit {
+            return Some(Some(h));
+        }
+        if failed_window(lo, hi) {
+            return Some(None);
         }
         // Registered over the windows it may take, unless an import there is
         // in progress: then its end is waited for and the list looked at
@@ -3748,7 +4532,9 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
     if super::resident::enabled() && !crate::sections::on() {
         super::resident::mark_host(vs, ve - vs);
     }
-    {
+    // (Only when it is logged: the global memory lock at every attempt, ~31,000 a second refused
+    // at once in walking runs, for a line nobody saw.)
+    if import_log() || crate::log::enabled(crate::log::Level::Debug) {
         // Diagnostics: how the title mapped memory the GPU uses
         // (`DS_IMPORT_LOG=1`: every import at info level, for a census of
         // the order of first uses).
@@ -3784,16 +4570,26 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
         };
         alias = crate::sections::alias_of(0, slot);
     }
-    // A window the driver refused lately fails at once (`REFUSED`).
+    // A window the driver refused lately fails at once (`REFUSED`), written ranges' excepted.
     if !WRITTEN_IMPORT.with(|c| c.get()) && refused_lately(start, end) {
         REFUSED_FAST.fetch_add(1, Ordering::Relaxed);
+        note_failed_window(lo, hi);
         return Some(None);
     }
     let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
     // The driver pins the pages for writing: write-tracked (read-only)
     // pages must be writable while importing (their regions turn dirty
-    // and are re-armed on their next use).
-    let _w = super::track::protected().then(|| super::track::host_write(start, end - start));
+    // and are re-armed on their next use). Not with driver-owned guest
+    // memory (`platform::dmabuf`, AMD Linux): an import binds a buffer into the
+    // chunk's dma-buf and pins no page (others are refused, `Ctx::import_host`).
+    // There each import's host write disarmed its whole window (mprotect, up to
+    // 16 MiB) and announced it written (uploads again): checks and uploads that
+    // waited for one stalled 30-70 ms in walking runs (P518).
+    #[cfg(target_os = "linux")]
+    let pins = !crate::platform::dmabuf::on();
+    #[cfg(not(target_os = "linux"))]
+    let pins = true;
+    let _w = (pins && super::track::protected()).then(|| super::track::host_write(start, end - start));
     // (A long one, its disarm included, is a hitch cause: `gpu::hitch`.)
     let tw = std::time::Instant::now();
     // Front end 2 arms none of its pages until it is listed (young then).
@@ -3826,6 +4622,9 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
                 return None;
             }
             super::vk::note_gpu_range(buffer, va, end - start, || format!("guest import {start:#x}..{end:#x}"));
+            // (Its pages are no longer re-protected by the write watch: `platform::kww`.)
+            #[cfg(target_os = "linux")]
+            crate::platform::kww::note_import(start as usize, end as usize, true);
             let ms = ns / 1_000_000;
             if import_log() {
                 crate::info!("gpu: imported {start:#x}..{end:#x} ({} MiB) in {} us", (end - start) >> 20, ns / 1000);
@@ -3842,16 +4641,21 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
             IMPORT_WIN[1].fetch_add(end - start, Ordering::Relaxed);
             IMPORT_WIN[2].fetch_add(ns, Ordering::Relaxed);
             IMPORT_WIN[3].fetch_max(ns, Ordering::Relaxed);
-            g.push(Span {
-                start,
-                end,
-                buffer,
-                mem,
-                valid: true,
-                born: super::FRAMES.load(Ordering::Relaxed),
-                first_use: AtomicU64::new(u64::MAX),
-                used_at: AtomicU64::new(u64::MAX),
-            });
+            span_insert(
+                &mut g,
+                Span {
+                    start,
+                    end,
+                    buffer,
+                    mem,
+                    valid: true,
+                    born: super::FRAMES.load(Ordering::Relaxed),
+                    first_use: AtomicU64::new(u64::MAX),
+                    used_at: AtomicU64::new(u64::MAX),
+                    reach: 0,
+                    bmax: 0,
+                },
+            );
             super::pagetable::map(start, end - start, va);
             drop(g);
             if let Some(p) = super::fe2::traced(start, end) {
@@ -3884,8 +4688,16 @@ fn import_once(base: u64, size: u64, window: u64) -> Option<Option<(vk::Buffer, 
             if first {
                 crate::warn!("gpu: import of {start:#x}..{end:#x} failed over: {}; {}", crate::mem::os_regions(start, end - start, 12), import_overlaps(start, end));
             }
-            crate::warn!("gpu: importing guest {start:#x}..{end:#x} failed: {e}{heaps}");
+            // (The first 200, then every 1000th: memory the driver can never import, as an
+            // AMD card's memfd sections, failed ~70,000 times in a boot and pushed the lines
+            // the self-play waits for out of the log tap, `log::TAP_KEEP`.)
+            static FAILS: AtomicU64 = AtomicU64::new(0);
+            let n = FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 200 || n % 1000 == 0 {
+                crate::warn!("gpu: importing guest {start:#x}..{end:#x} failed: {e}{heaps} (failure {n})");
+            }
             note_refused(start, end);
+            note_failed_window(lo, hi);
             Some(None)
         }
     }
@@ -4126,6 +4938,20 @@ static AHEAD_SPECS: Mutex<Option<HashMap<u64, Vec<(u64, u64, rdna::translate::Sp
 /// except for an `ImageDim::D3OrD2` resource, whose 3D variable (`Image`)
 /// takes a 3D texture and whose 2D one (`ImageAlt`) any other (the shader
 /// reads only the one the T#'s type names; the other is bound null).
+/// The view type an image binding takes when it is not the T#'s own (`Images::view_as`): a cube's
+/// faces as a 2D array; a translation keyed by its instructions' dimension
+/// (`shaders::d2_resources`), a 2D texture as a 1-layer 2D array and a 2D array's base slice as 2D.
+fn bound_view_type(spec: &rdna::translate::Spec, b: &rdna::translate::Binding, t: &super::desc::Tsharp) -> Option<vk::ImageViewType> {
+    if matches!(b.kind, BindingKind::CubeFaces(_)) {
+        return Some(vk::ImageViewType::TYPE_2D_ARRAY);
+    }
+    match b.kind_resource().and_then(|i| spec.resources.get(i)) {
+        Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2Array, .. }) if t.ty == 9 => Some(vk::ImageViewType::TYPE_2D_ARRAY),
+        Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, .. }) if t.ty == 13 => Some(vk::ImageViewType::TYPE_2D),
+        _ => None,
+    }
+}
+
 fn d3or2d_bound(spec: &rdna::translate::Spec, kind: BindingKind, i: usize, t: &super::desc::Tsharp) -> bool {
     if !matches!(spec.resources.get(i), Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D3OrD2, .. })) {
         return true;
@@ -4304,7 +5130,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     created.set(true);
     let t0 = std::time::Instant::now();
     let temporary = std::cell::Cell::new(None);
-    let pipe = build_compute_pipeline(&tr.out, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
+    let pipe = build_compute_pipeline(&tr.full()?, push_mode, Some(key), Some(tr.program_hash), fastpipe::enabled().then_some(&temporary))?;
     let foreground = t0.elapsed();
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
@@ -4317,7 +5143,7 @@ fn compute_pipe_create(tr: &std::sync::Arc<super::shaders::Translated>, addr: u6
     super::hitch::note_since(super::hitch::Kind::Pipeline, t0, || format!("cs {addr:#x}"));
     let ms = t0.elapsed().as_millis();
     if ms >= 200 {
-        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.out.spirv.len());
+        crate::info!("gpu: compute pipeline for cs {:#x} ({} SPIR-V words) took {ms} ms", addr, tr.spirv.len());
     }
     if let Some(first) = temporary.get() {
         let ticket = fastpipe::made();
@@ -4629,7 +5455,7 @@ pub(super) static FORCE_NONCE: std::sync::atomic::AtomicBool = std::sync::atomic
 /// pipeline cache (`--compile-bench`): how long its creation took.
 pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, push_fits_tr(tr), None, Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.full()?, push_fits_tr(tr), None, Some(tr.program_hash))?;
     let d = t.elapsed();
     super::pstats::report(pipe.pipeline, &format!("compile bench {:#018x}", tr.key));
     unsafe {
@@ -4646,7 +5472,7 @@ pub(super) fn bench_compute_pipeline(tr: &super::shaders::Translated) -> Result<
 /// `DS_CB_MEMTEST`): pipeline, layout and set layout.
 pub(super) fn store_compute_pipeline_parts(tr: &super::shaders::Translated) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout), String> {
     let push_mode = push_fits_tr(tr);
-    let pipe = compute_pipeline(&tr.out, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.full()?, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     Ok((pipe.pipeline, pipe.layout, pipe.set_layout))
 }
 
@@ -4667,7 +5493,7 @@ pub(super) fn destroy_pipeline_parts(p: (vk::Pipeline, vk::PipelineLayout, vk::D
 pub(super) fn store_compute_pipeline(tr: &super::shaders::Translated) -> Result<std::time::Duration, String> {
     let push_mode = push_fits_tr(tr);
     let t = std::time::Instant::now();
-    let pipe = compute_pipeline(&tr.out, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
+    let pipe = compute_pipeline(&tr.full()?, push_mode, Some(push_key(tr.key, push_mode)), Some(tr.program_hash))?;
     let d = t.elapsed();
     unsafe {
         let dev = &ctx().device;
@@ -4718,8 +5544,12 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
             let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("shader module: {e}"))?;
             super::pcache::note_module(tm.elapsed().as_nanos() as u64);
             let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+            let mut req64 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(64);
             let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
+            // (Native waves, `rdna::translate::sg64`: subgroups of 64 lanes, full, each a guest wave.)
+            if out.sg_waves && rdna::translate::sg64() {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut req64);
+            } else if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
                 stage = stage.push_next(&mut req32);
             }
             let extra = vk::PipelineCreateFlags::from_raw(EXTRA_PIPE_FLAGS.load(Ordering::Relaxed) as u32);
@@ -4729,9 +5559,6 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
             let compile_required = std::cell::Cell::new(false);
             let make = |via: super::pcache::Via, mode: CreateMode| -> Result<vk::Pipeline, String> {
                 let mut ci = ci;
-                // (A source creation probed for the driver's cache, `CreateMode::Probe`, or the
-                // store's cheaper live form first, `Via::fail_on_compile`: only from the driver's
-                // own cache.)
                 if via.fail_on_compile || (mode == CreateMode::Probe && via.binaries.is_none()) {
                     ci.flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
                 }
@@ -4748,11 +5575,14 @@ fn build_compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_
                 let _permit = crate::gpu::compile::driver_permit();
                 match c.device.create_compute_pipelines(via.cache, &[ci], None) {
                     Ok(v) => Ok(v[0]),
-                    Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
-                        compile_required.set(mode == CreateMode::Probe && via.binaries.is_none());
-                        Err(super::pcache::COMPILE_REQUIRED.to_string())
+                    Err((_, e)) => {
+                        compile_required.set(mode == CreateMode::Probe && via.binaries.is_none() && e == vk::Result::PIPELINE_COMPILE_REQUIRED);
+                        if e == vk::Result::PIPELINE_COMPILE_REQUIRED && via.fail_on_compile {
+                            Err(super::pcache::COMPILE_REQUIRED.to_string())
+                        } else {
+                            Err(format!("compute pipeline: {e}"))
+                        }
                     }
-                    Err((_, e)) => Err(format!("compute pipeline: {e}")),
                 }
             };
             // (The module as the driver gets it: `module_code`'s declaration included.)
@@ -5379,7 +6209,13 @@ fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffe
         let (src, dst, _) = copies[i];
         regions.clear();
         while i < copies.len() && copies[i].0 == src && copies[i].1 == dst {
-            regions.push(copies[i].2);
+            let r = copies[i].2;
+            // (Runs copied page by page through the CPU's staging, contiguous in both
+            // buffers: one region.)
+            match regions.last_mut() {
+                Some(l) if l.src_offset + l.size == r.src_offset && l.dst_offset + l.size == r.dst_offset => l.size += r.size,
+                _ => regions.push(r),
+            }
             i += 1;
         }
         PRE_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -5419,6 +6255,39 @@ fn note_copy_waits(own: bool, wait: u64) {
     }
 }
 
+/// `runs` (in their order) without the ranges of `minus` (sorted by start; they may overlap),
+/// split where those cut them (`Exec::fe2_dedup`).
+fn runs_minus(runs: &[(u64, u64)], minus: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    // (Merged: then sorted by their ends too.)
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(minus.len());
+    for &(s, e) in minus {
+        match merged.last_mut() {
+            Some(l) if s <= l.1 => l.1 = l.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    for &(a, b) in runs {
+        let mut x = a;
+        for &(s, e) in &merged[merged.partition_point(|&(_, e)| e <= a)..] {
+            if s >= b {
+                break;
+            }
+            if s > x {
+                out.push((x, s));
+            }
+            x = e;
+            if x >= b {
+                break;
+            }
+        }
+        if x < b {
+            out.push((x, b));
+        }
+    }
+    out
+}
+
 /// Submits batch `seq`: its copies on the copy queue (`xpre`; they signal
 /// the copy timeline with `seq`), then its prologue and commands on the main
 /// queue once its own copies there and those it binds that earlier batches
@@ -5429,13 +6298,14 @@ fn note_copy_waits(own: bool, wait: u64) {
 /// there after all the main queue's work so far. Called in sequence order
 /// (`push_batch`): the timelines' signals increase.
 #[allow(clippy::too_many_arguments)]
-fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64) -> Result<(), String> {
+fn submit_batch(seq: u64, xpre: Option<vk::CommandBuffer>, pre: Option<vk::CommandBuffer>, cmd: vk::CommandBuffer, wait: u64, on_c: bool, pre_on_c: bool, xwait: u64, cpu_wait: u64, upload_ticket: u64) -> Result<(), String> {
     let c = ctx();
     // Guest page table updates queued before this batch, ahead of it (after
     // the compute family's queue's batches, which read the old entries),
-    // and texture uploads recorded batched (`tune upload_batch`).
+    // and texture uploads recorded batched (`tune upload_batch`; the upload
+    // helpers' jobs handed before it closed, `images::upload_ticket`).
     super::pagetable::submit_pending(c, XQ_SUBMITTED.load(Ordering::Acquire))?;
-    super::images::flush_uploads();
+    super::images::flush_uploads_for(upload_ticket);
     SUBMIT_KIND.with(|k| k.set(if xpre.is_some() { 1 } else if wait > 0 { 2 } else { 0 }));
     let mut wait = wait;
     if let Some(x) = xpre {
@@ -5520,6 +6390,12 @@ pub(super) struct SubmitSpec {
     /// `Exec::order_after_cpu`).
     cpu_wait: u64,
     name: String,
+    /// The CPU acts on its completion (`submit_urgent`): no hold for it, and its fused group
+    /// ends with it.
+    urgent: bool,
+    /// The upload helpers' jobs handed before it closed (`images::upload_ticket`): its
+    /// submission waits for those (`DS_UPLOAD_WAIT=2`).
+    upload_ticket: u64,
 }
 
 /// Batches submitted in one vkQueueSubmit2 with others (`tune
@@ -5624,6 +6500,11 @@ fn seamless_replay(mut lists: Vec<super::vk::defer::Lists>, first_cmd: vk::Comma
         }
         if seams[k].has[SEAM_TAIL] && (seam[k] || (seams[k].pure_run != 0 && !seams[k].has[SEAM_WB])) {
             cuts.push(Cut { kind: SEAM_TAIL, light: false });
+        } else if seams[k].has[SEAM_TAIL] && k + 1 < n && group_host() {
+            // (`DS_GROUP_HOST=1`: the group signals its last batch only, and that one's host
+            // barrier covers every earlier command's writes; the next batch's own leading
+            // barrier orders the device side, as before.)
+            cuts.push(Cut { kind: SEAM_TAIL, light: false });
         }
         if k > 0 && seam[k - 1] {
             cuts.push(Cut { kind: SEAM_LEAD, light });
@@ -5666,6 +6547,17 @@ pub static SEAM_APART: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub static SEAM_ORDER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last main-queue batch handed over: (run, pure, its write-back marked).
 static LAST_RUN: Mutex<(u64, bool, bool)> = Mutex::new((0, false, false));
+
+/// `DS_GROUP_HOST=1` (default off but on with `fusion_defaults`): in a fused group (`seamless_replay`) only the last batch
+/// keeps its closing barrier to the host. The group's submission signals the last batch's
+/// sequence alone, so the host sees no earlier batch complete before that barrier ran, and a
+/// barrier's first scope holds every command before it. NVIDIA spends ~22 us on each such
+/// barrier (the desktop's 4090, 2026-12-05: ~27 us between batches against ~1 us at a seam);
+/// RADV had nothing to win even with them all gone (P552).
+fn group_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch("DS_GROUP_HOST", fusion_defaults()))
+}
 
 /// Seamless chunks across submissions: whether the
 /// batch handed over first in its submission meets its run's previous part
@@ -5771,8 +6663,33 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         let mut j = i + 1;
         if plain(&specs[i].1) {
-            while j < specs.len() && j - i < max && plain(&specs[j].1) {
+            // (`submit_urgent`: the group ends with a batch the CPU acts on, whose signal then
+            // comes right after it instead of after the later ones.)
+            while j < specs.len() && j - i < max && plain(&specs[j].1) && !specs[j - 1].1.urgent {
                 j += 1;
+            }
+        }
+        // (`DS_FUSE_SEGMENTS`: the group ends before its first batch that fusion below would
+        // refuse, which begins the next group.)
+        if j - i > 1 && fuse_segments() && super::tune::submit_fuse() {
+            let cdone_now = if ctx().compute.is_some() { ctx().batch_value_c() } else { 0 };
+            let copied_now = ctx().copy.as_ref().map_or(u64::MAX, |q| unsafe { ctx().device.get_semaphore_counter_value(q.copied) }.unwrap_or(0));
+            let has_main = |s: &SubmitSpec| s.lists.as_ref().is_some_and(|l| l.has_main());
+            let k = if has_main(&specs[i].1) { (i + 1..j).find(|&k| !(has_main(&specs[k].1) && specs[k].1.xwait <= cdone_now && specs[k].1.wait <= copied_now)).unwrap_or(j) } else { i + 1 };
+            if k < j {
+                j = k;
+            }
+        }
+        // (`DS_FUSE_SLICE`: the GPU nearly out of work, the group's first part goes once it is
+        // replayed, not after the whole group's replay.)
+        if j - i > 1 && super::tune::submit_fuse() && let Some((cap, depth)) = fuse_slice() && main_submissions_in_flight() <= depth {
+            let (mut ops, mut k) = (0u64, i);
+            while k < j && ops < cap {
+                ops += specs[k].1.lists.as_ref().map_or(0, |l| l.ops());
+                k += 1;
+            }
+            if k < j {
+                j = k;
             }
         }
         if j - i == 1 {
@@ -5784,11 +6701,12 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 }
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.upload_ticket) {
                 fail(e, &s.name);
             }
             if !s.on_c {
                 LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+                note_main_submission(*seq);
             }
             i = j;
             continue;
@@ -5800,10 +6718,11 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 replay_main(l, specs[i].1.pre.is_some());
             }
             let (seq, s) = &specs[i];
-            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait) {
+            if let Err(e) = submit_batch(*seq, s.xpre, s.pre, s.cmd, s.wait, s.on_c, s.pre_on_c, s.xwait, s.cpu_wait, s.upload_ticket) {
                 fail(e, &s.name);
             }
             LAST_MAIN_SUBMITTED.fetch_max(*seq, Ordering::Relaxed);
+            note_main_submission(*seq);
             FUSED[2].fetch_add(1, Ordering::Relaxed);
             i += 1;
             if j - i < 2 {
@@ -5831,7 +6750,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 fail(e, &specs[i].1.name);
                 return;
             }
-            super::images::flush_uploads();
+            super::images::flush_uploads_for(specs[i..j].iter().map(|(_, s)| s.upload_ticket).max().unwrap_or(0));
             let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
             let cmds: Vec<vk::CommandBuffer> = match group_pre {
                 Some(p) => p.into_iter().chain([first_cmd]).collect(),
@@ -5847,6 +6766,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
                 return;
             }
             LAST_MAIN_SUBMITTED.fetch_max(last, Ordering::Relaxed);
+            note_main_submission(last);
             i = j;
             continue;
         }
@@ -5863,7 +6783,7 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
         }
         // (Texture uploads recorded batched ahead of them, as `submit_batch`
         // has them: the batches may use those images.)
-        super::images::flush_uploads();
+        super::images::flush_uploads_for(specs[i..j].iter().map(|(_, s)| s.upload_ticket).max().unwrap_or(0));
         let cmds: Vec<Vec<vk::CommandBuffer>> = specs[i..j].iter().map(|(_, s)| s.pre.into_iter().chain([s.cmd]).collect()).collect();
         let cdone = if c.compute.is_some() { c.batch_value_c() } else { 0 };
         let list: Vec<(&[vk::CommandBuffer], u64, u64, u64)> = specs[i..j].iter().zip(&cmds).map(|((seq, s), c)| (c.as_slice(), s.wait, *seq, if s.xwait > cdone { s.xwait } else { 0 })).collect();
@@ -5875,6 +6795,9 @@ fn submit_specs(mut specs: Vec<(u64, SubmitSpec)>) {
             return;
         }
         LAST_MAIN_SUBMITTED.fetch_max(specs[j - 1].0, Ordering::Relaxed);
+        for (seq, _) in &specs[i..j] {
+            note_main_submission(*seq);
+        }
         i = j;
     }
 }
@@ -6848,7 +7771,8 @@ const STAGE_SEG: u64 = 16 << 20;
 /// The part of guest [lo, hi) a live import covers, if any (residency:
 /// such pages are host class).
 fn imported_overlap(lo: u64, hi: u64) -> Option<(u64, u64)> {
-    SPANS.read().iter().find(|s| s.valid && s.start < hi && lo < s.end).map(|s| (s.start.max(lo), s.end.min(hi)))
+    let g = SPANS.read();
+    spans_over(&g, lo, hi, |s| s.valid).map(|s| (s.start.max(lo), s.end.min(hi)))
 }
 static SCRATCH: std::sync::OnceLock<Option<vk::Buffer>> = std::sync::OnceLock::new();
 
@@ -7394,7 +8318,7 @@ fn cpw_fences(k: usize) -> String {
 }
 /// Copies in from shared copies counted for DS_SHADOW_SHARE_CHECK sampling.
 static SHARE_CHECKED: AtomicU64 = AtomicU64::new(0);
-static RESIDENT_READS: AtomicU64 = AtomicU64::new(0);
+static RESIDENT_READS: crate::gpu::stat::Sharded = crate::gpu::stat::Sharded::new();
 static MERGES: AtomicU64 = AtomicU64::new(0);
 static EARLY_MERGES: AtomicU64 = AtomicU64::new(0);
 /// The title's barriers before dispatches (a partial flush, cache action or
@@ -7464,8 +8388,8 @@ fn snap_count(bytes: u64, anew: bool) {
 }
 
 /// Index buffers drawn from snapshots (draws, bytes; reuses included).
-pub(super) static INDEX_SNAPS: AtomicU64 = AtomicU64::new(0);
-pub(super) static INDEX_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(super) static INDEX_SNAPS: crate::gpu::stat::Sharded = crate::gpu::stat::Sharded::new();
+pub(super) static INDEX_SNAP_BYTES: crate::gpu::stat::Sharded = crate::gpu::stat::Sharded::new();
 /// Snapshot space per slot (`snap_segment`). 16 MiB a slot in the CPU-visible
 /// video heap (the PCIe BAR window, ~214 MiB here, shared with the driver and
 /// every process) filled it after 13 slots in every boot: each executor's
@@ -7484,6 +8408,67 @@ const BAR_RESERVE: u64 = 64 << 20;
 /// Snapshot space this process holds in the CPU-visible video heap.
 static BAR_SNAP_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Host buffers made ahead at their first use (`take_reserved`): (buffer, memory, address).
+type Reserved = Mutex<Option<Vec<(vk::Buffer, vk::DeviceMemory, usize)>>>;
+/// Slots' SGPR rings (`DS_RING_RESERVE`) and snapshot segments in system memory
+/// (`DS_SNAP_RESERVE`).
+static RING_RESERVE: Reserved = Mutex::new(None);
+static SNAP_RESERVE: Reserved = Mutex::new(None);
+static RING_RESERVE_N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static SNAP_RESERVE_N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// Slots' lists for front end 2's copy kernel (`DS_UPK_RESERVE`, 512 KiB each; 128 with AMD on
+/// Linux, none on Windows): ~100 made in the boot, 9 in a walk's measured 20 s (al578-1).
+static UPK_RESERVE: Reserved = Mutex::new(None);
+static UPK_RESERVE_N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// `DS_RING_RESERVE=n`, `DS_SNAP_RESERVE=n` (`windows`: the count by default on Windows, 0
+/// elsewhere; 0 makes none ahead): the first of a kind of host buffer makes n more ahead, in the
+/// title's boot, which later needs take before making one. On Windows each new allocation's
+/// paging work holds NVIDIA's queues (`slab::reserve`); a walk made 12 rings (new batch slots)
+/// and 4-7 snapshot segments in its measured 20 s (2026-12-06, um67p-alog), and a session ~130
+/// rings and ~66 segments, nearly all in boot and load: the defaults (160 and 80, 4 MiB each)
+/// cover a session.
+/// With AMD on Linux (`set_reserve_defaults`) `amd_linux` by default: there every buffer the
+/// driver makes holds the VM's reservation lock through its creation (the system memory's pages
+/// allocated, compacted for), and mirror binds, submissions and presents waited 10-25 ms behind
+/// it (P578, `DS_BIND_WATCH`). A walk made 13 rings and 2-6 snapshot segments in its measured
+/// 20 s, ~121 and ~55 in a session (al578-1, rb-1..6).
+fn reserve_count(n: &'static std::sync::OnceLock<usize>, var: &str, windows: usize, amd_linux: usize) -> usize {
+    *n.get_or_init(|| {
+        let set = std::env::var(var).ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let amd = !cfg!(windows) && RESERVE_AMD_LINUX.load(Ordering::Acquire);
+        let n = set.unwrap_or(if cfg!(windows) { windows } else if amd { amd_linux } else { 0 }).min(256);
+        if n > 0 {
+            crate::info!("gpu: {n} host buffers made ahead at the first ({}`{var}`)", if set.is_some() { "" } else if amd { "AMD on Linux's default; " } else { "Windows' default; " });
+        }
+        n
+    })
+}
+
+/// AMD on Linux (`vk::init`, before the first batch slot): the slots' rings and snapshot
+/// segments made ahead (`reserve_count`: 128 and 64, 4 MiB each; `DS_RING_RESERVE=0` /
+/// `DS_SNAP_RESERVE=0` off), and their copy kernel's lists (128 of 512 KiB, `DS_UPK_RESERVE=0`
+/// off; not in the measured set below). Three ABBA rounds on the Steam machine (P636, 2026-12-08, with the
+/// image slabs' reserve, `slab::set_reserve_default`): 59.37 fps / 1% low 51.40 / 0.67 frames
+/// over 33 ms a walk against 59.40 / 49.50 / 1.00; frames of 20 ms or more in the measured
+/// 20 s 4.3 against 8.3, device allocations there 20 against 43.
+pub fn set_reserve_defaults() {
+    RESERVE_AMD_LINUX.store(true, Ordering::Release);
+}
+static RESERVE_AMD_LINUX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A host buffer from `pool`, whose first take makes `n` ahead (`reserve_count`), else `make`'s.
+fn take_reserved(pool: &Reserved, n: usize, make: impl Fn() -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String>) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
+    if n > 0 {
+        let mut g = pool.lock();
+        let v = g.get_or_insert_with(|| (0..n).map_while(|_| make().ok()).map(|(b, m, p)| (b, m, p as usize)).collect());
+        if let Some((b, m, p)) = v.pop() {
+            return Ok((b, m, p as *mut u8));
+        }
+    }
+    make()
+}
+
 /// A slot's snapshot segment (SNAP_SEG): video memory the CPU writes while
 /// this process holds at most BAR_SNAP_CAP there and the heap keeps
 /// BAR_RESERVE free, else system memory the GPU reads across PCIe. None
@@ -7499,7 +8484,7 @@ fn snap_segment(name: &str) -> Option<(vk::Buffer, *mut u8)> {
         }
     }
     BAR_SNAP_BYTES.fetch_sub(SNAP_SEG, Ordering::Relaxed);
-    match c.upload_buffer(SNAP_SEG, usage) {
+    match take_reserved(&SNAP_RESERVE, reserve_count(&SNAP_RESERVE_N, "DS_SNAP_RESERVE", 80, 64), || c.upload_buffer(SNAP_SEG, usage)) {
         Ok((b, _m, p)) => {
             SLOT_MEM[6].fetch_add(SNAP_SEG, Ordering::Relaxed);
             Some((b, p))
@@ -7725,20 +8710,40 @@ fn texture_bytes(t: &super::desc::Tsharp) -> u64 {
 /// Ordinary rotation limit outside the main graphics CP (`tune slots`, default 4): one batch recording
 /// while the batches of the others execute. A queue reuses a slot only after
 /// its batch completed, so more slots let a command processor run further
-/// ahead of the GPU. Slots are created when first used.
-pub const MAX_SLOTS: usize = 8;
+/// ahead of the GPU. Slots are created when first used. (32: `tune slots_gfx` above 8 was
+/// clamped here, so it could not be tried, 2026-12-01.)
+pub const MAX_SLOTS: usize = 32;
 
-/// Graphics can opt into the same depth its held recording already supports.
+/// The main graphics CP's rotation limit (`tune slots_gfx` is clamped to it). It was
+/// HELD_SLOTS (12) until 2026-12-07: on the Steam machine the backdrop stretch waited 1.46 ms a
+/// flip for a free slot at 8, and 12 ran it at 56.7 fps against 55.4 (um-sg, P620), so deeper
+/// rings are to be tried.
+const GFX_SLOTS: usize = 24;
+
+/// Graphics can opt into a deeper ring than the others' default (`tune slots_gfx`).
 fn rotation_limit(name: &str) -> usize {
-    if name == "gpu-gfx" { HELD_SLOTS } else { MAX_SLOTS }
+    if name == "gpu-gfx" { GFX_SLOTS } else { MAX_SLOTS }
 }
 
 #[cfg(test)]
 #[test]
-fn only_main_graphics_can_rotate_through_twelve_slots() {
-    assert_eq!(rotation_limit("gpu-gfx"), 12);
-    assert_eq!(rotation_limit("gpu-gfx-par0"), 8);
-    assert_eq!(rotation_limit("gpu-acb0x50"), 8);
+fn main_graphics_rotates_through_its_held_slots() {
+    // (The others' cap went from 8 to 32 on 2026-12-01, `MAX_SLOTS`; the graphics CP's from 12
+    // to 24 on 2026-12-07, `GFX_SLOTS`.)
+    assert_eq!(rotation_limit("gpu-gfx"), 24);
+    assert_eq!(rotation_limit("gpu-gfx-par0"), 32);
+    assert_eq!(rotation_limit("gpu-acb0x50"), 32);
+}
+
+#[cfg(test)]
+#[test]
+fn runs_minus_splits_and_keeps_order() {
+    // (Overlapping and unsorted-by-end ranges to take out, merged first.)
+    let minus = [(0x2000, 0x3000), (0x2800, 0x5000), (0x8000, 0x9000), (0xa000, 0xa000 + 0x1000)];
+    assert_eq!(runs_minus(&[(0x6000, 0xb000), (0x1000, 0x6000)], &minus), vec![(0x6000, 0x8000), (0x9000, 0xa000), (0x1000, 0x2000), (0x5000, 0x6000)]);
+    assert_eq!(runs_minus(&[(0x2000, 0x5000)], &minus), vec![]);
+    assert_eq!(runs_minus(&[(0xc000, 0xd000)], &minus), vec![(0xc000, 0xd000)]);
+    assert_eq!(runs_minus(&[(0x1000, 0x2000)], &[]), vec![(0x1000, 0x2000)]);
 }
 
 /// Largest read-only binding of memory the driver cannot import that is
@@ -8138,7 +9143,7 @@ struct RangeLog {
 }
 
 /// Regions of `RangeLog::regions`.
-const NOTE_REGIONS: usize = 256;
+const NOTE_REGIONS: usize = 4096;
 
 /// An atomic counter on a cache line of its own.
 #[repr(align(64))]
@@ -9224,6 +10229,22 @@ pub fn done_now() -> u64 {
 /// (`inflight_latest` misses none) and none is pushed.
 pub static NOTE_GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
+/// `NOTE_GATE`'s read side for a batch's push (None with front end 4 off), the time waited while a
+/// release held its write side noted (`gpu::hitch`, the timeline).
+fn note_gate_read() -> Option<parking_lot::RwLockReadGuard<'static, ()>> {
+    if !super::fe2::c4_on() {
+        return None;
+    }
+    if let Some(g) = NOTE_GATE.try_read_recursive() {
+        return Some(g);
+    }
+    let _trace = super::timeline::section("wait: note gate (a front end 4 release)");
+    let t = std::time::Instant::now();
+    let g = NOTE_GATE.read_recursive();
+    super::hitch::note_since(super::hitch::Kind::Mirror, t, || "a batch's push waiting for a front end 4 release (the note gate)".into());
+    Some(g)
+}
+
 /// The latest unfinished batch noted as writing into `ranges` (None: none).
 pub fn inflight_latest(ranges: &[(u64, u64)]) -> Option<u64> {
     INFLIGHT.latest(ranges)
@@ -9232,7 +10253,7 @@ pub fn inflight_latest(ranges: &[(u64, u64)]) -> Option<u64> {
 /// The import windows held still (front end 4's releases): none leaves the
 /// list or the graveyard, so none is freed, until the guard drops (the
 /// graveyard's lock first, as the audit takes them).
-pub struct SpansGuard(parking_lot::MutexGuard<'static, Vec<Dead>>, parking_lot::RwLockReadGuard<'static, Vec<Span>>);
+pub struct SpansGuard(parking_lot::MutexGuard<'static, Vec<Dead>>, Option<parking_lot::RwLockReadGuard<'static, Vec<Span>>>);
 
 impl SpansGuard {
     /// The window holding guest page `p` (its buffer and the page's offset
@@ -9243,7 +10264,7 @@ impl SpansGuard {
     /// still pins its memory after a change elsewhere in its range dropped
     /// it; no window made since covers the page (an import releases it).
     pub fn window(&self, p: u64) -> Option<(vk::Buffer, u64)> {
-        if let Some(s) = self.1.iter().find(|s| s.valid && s.start <= p && p + 4096 <= s.end) {
+        if let Some(s) = self.1.as_ref().and_then(|g| spans_over(g, p, p + 1, |s| s.valid && s.start <= p && p + 4096 <= s.end)) {
             return Some((s.buffer, p - s.start));
         }
         self.0.iter().filter(|d| d.span.start <= p && p + 4096 <= d.span.end).max_by_key(|d| d.span.born).map(|d| (d.span.buffer, p - d.span.start))
@@ -9253,7 +10274,7 @@ impl SpansGuard {
 /// Holds the import windows still (`SpansGuard`).
 pub fn spans_guard() -> SpansGuard {
     let gy = GRAVEYARD.lock();
-    SpansGuard(gy, spans_read())
+    SpansGuard(gy, Some(spans_read()))
 }
 
 /// Blocks until batch `seq` and all earlier ones completed (with their actions).
@@ -9293,9 +10314,11 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         r.state.store(seq, Ordering::Release);
     }
     let xwait = xq.map_or(0, |x| xq_queued(seq, x, name));
+    let urgent = submit_urgent() && !on_c && (!actions.is_empty() || !gpu_labels.is_empty());
     let submit = move |seq| {
         submit(seq).map(|mut s| {
             s.xwait = xwait;
+            s.urgent = urgent;
             s
         })
     };
@@ -9303,7 +10326,7 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
     // nothing is queued for it (the order holds when the switch changes).
     let mut sq = SUBMIT_Q.lock();
     if super::tune::submit_thread() || !sq.is_empty() {
-        sq.push_back((seq, Box::new(submit)));
+        sq.push_back((seq, urgent, Box::new(submit)));
         drop(sq);
         SUBMIT_CV.notify_one();
     } else {
@@ -9335,7 +10358,7 @@ thread_local! {
 /// processors (~7% of the graphics command processor's busy samples, ~220
 /// batches per courtyard frame; profile run 20261012-001629).
 type SubmitJob = Box<dyn FnOnce(u64) -> Option<SubmitSpec> + Send>;
-static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, SubmitJob)>> = Mutex::new(std::collections::VecDeque::new());
+static SUBMIT_Q: Mutex<std::collections::VecDeque<(u64, bool, SubmitJob)>> = Mutex::new(std::collections::VecDeque::new());
 static SUBMIT_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 /// Highest batch sequence submitted to Vulkan (the completion thread waits
 /// for a fence only once its batch was submitted).
@@ -9357,11 +10380,17 @@ fn submitter_thread() {
         super::prio::apply();
         // The jobs queued (up to `tune submit_coalesce`): their batches are
         // finished first, then submitted together where they can be.
-        let jobs: Vec<(u64, SubmitJob)> = {
+        let jobs: Vec<(u64, bool, SubmitJob)> = {
             let mut q = SUBMIT_Q.lock();
             loop {
                 if !q.is_empty() {
-                    let n = q.len().min((super::tune::submit_coalesce() as usize).max(1));
+                    let max = (super::tune::submit_coalesce() as usize).max(1);
+                    if q.len() < max {
+                        if let Some((depth, hold, subs)) = submit_hold() {
+                            hold_for_group(&mut q, max, depth, hold, subs);
+                        }
+                    }
+                    let n = q.len().min(max);
                     break q.drain(..n).collect();
                 }
                 SUBMIT_CV.wait(&mut q);
@@ -9373,7 +10402,7 @@ fn submitter_thread() {
         let mut last = 0;
         let first = jobs[0].0;
         let prepare_mark = super::timeline::mark();
-        for (seq, job) in jobs {
+        for (seq, _, job) in jobs {
             last = seq;
             if let Some(s) = job(seq) {
                 specs.push((seq, s));
@@ -9386,6 +10415,203 @@ fn submitter_thread() {
         super::timeline::end("vk submit", tl, || if last == first { format!("#{first}{}", ["", " own copies", " earlier copies"][SUBMIT_KIND.with(|k| k.get()) as usize]) } else { format!("#{first}-#{last}") });
         note_submitted(last);
     }
+}
+
+/// `DS_SUBMIT_HOLD=<depth>:<us>` (default off): while the main queue has at least `depth`
+/// batches submitted and not completed, the submission thread holds the batches queued for it
+/// (fewer than `tune submit_coalesce`) for up to `us` microseconds, so that the ones that follow
+/// are fused with them into one submission (`submit_specs`, `tune submit_fuse`) instead of each
+/// starting after a submission boundary of its own. In the fight at the benchmark save spot ~87
+/// batches a flip reached Vulkan as submissions of their own while the GPU still had a median 17
+/// batches (1-4.5 ms of work) ahead of them, the next batch arriving a median 60 us later (p90
+/// ~500 us); the GPU then idled ~8 us (median) at each of those boundaries, 1.6 ms a flip, against
+/// 1-2 us between batches of one submission (P538 timelines, 2026-12-04). The hold ends once the
+/// queue is shorter than `depth` (the GPU is then far from the held batches still), at the
+/// deadline, or with a full group.
+/// `<depth>:<us>:s`: `depth` counts the main queue's submissions in flight, not its batches (a
+/// fused group of eight is one submission the GPU may already be running: holding on eight
+/// batches starved the desktop's GPU 1.2-1.4 ms a flip, um-19p f1/g1).
+fn submit_hold() -> Option<(u64, std::time::Duration, bool)> {
+    static V: std::sync::OnceLock<Option<(u64, std::time::Duration, bool)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        // (Default `3:300:s` with `fusion_defaults`; `DS_SUBMIT_HOLD=0:0` turns it off.)
+        let v = match std::env::var("DS_SUBMIT_HOLD") {
+            Ok(v) => v,
+            Err(_) if fusion_defaults() => "3:300:s".to_string(),
+            Err(_) => return None,
+        };
+        let mut it = v.split(':');
+        let (d, us) = (it.next()?, it.next()?);
+        let subs = it.next().is_some_and(|m| m.trim() == "s");
+        let (d, us): (u64, u64) = (d.trim().parse().ok()?, us.trim().parse().ok()?);
+        let on = d > 0 && us > 0;
+        if on {
+            crate::info!("submission hold: while {d} {} or more are in flight, for up to {us} us (DS_SUBMIT_HOLD)", if subs { "submissions" } else { "batches" });
+        }
+        on.then(|| (d, std::time::Duration::from_micros(us), subs))
+    })
+}
+
+/// The main queue's submissions by the sequence each signals (`submit_hold` by submissions).
+static MAIN_SUBMISSIONS: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Notes a main-queue submission signalling `seq` (only for a hold by submissions or
+/// `fuse_slice`).
+fn note_main_submission(seq: u64) {
+    if submit_hold().is_some_and(|h| h.2) || fuse_slice().is_some() {
+        let mut g = MAIN_SUBMISSIONS.lock();
+        let done = ctx().batch_value();
+        while g.front().is_some_and(|&s| s <= done) || g.len() > 4096 {
+            g.pop_front();
+        }
+        g.push_back(seq);
+    }
+}
+
+/// The main queue's submissions not completed yet.
+fn main_submissions_in_flight() -> u64 {
+    let mut g = MAIN_SUBMISSIONS.lock();
+    let done = ctx().batch_value();
+    while g.front().is_some_and(|&s| s <= done) {
+        g.pop_front();
+    }
+    g.len() as u64
+}
+
+/// `DS_SUBMIT_URGENT=1` (default off but on with `fusion_defaults`): a main-queue batch with completion actions or GPU label
+/// writes (what CP waits and the title's waits act on) is urgent: the submission thread does not
+/// hold for it (`submit_hold`), and its fused group ends with it, so later batches do not hold
+/// back its signal. On the desktop's walk the fusion switches cut the GPU's backlog ahead of queue
+/// 0x40's end-of-frame batch from 1.19 to 0.22-0.40 ms, but held that batch ~400 us and signalled
+/// it ~130 us late at its group's end (um-19p timelines, 2026-12-05).
+fn submit_urgent() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch("DS_SUBMIT_URGENT", fusion_defaults()))
+}
+
+/// Holds the submission thread on `q` (the queued jobs, fewer than `max`) while the main queue
+/// has `depth` batches or more in flight, for up to `hold` (`submit_hold`).
+fn hold_for_group(q: &mut parking_lot::MutexGuard<'_, std::collections::VecDeque<(u64, bool, SubmitJob)>>, max: usize, depth: u64, hold: std::time::Duration, subs: bool) {
+    if !super::tune::submit_fuse() || DEVICE_LOST.load(Ordering::Relaxed) {
+        return;
+    }
+    // (`submit_urgent`: a batch the CPU acts on goes now.)
+    let urgent_in = |q: &std::collections::VecDeque<(u64, bool, SubmitJob)>| q.iter().any(|e| e.1);
+    if urgent_in(q) {
+        return;
+    }
+    let deep = || if subs { main_submissions_in_flight() >= depth } else { LAST_MAIN_SUBMITTED.load(Ordering::Relaxed).saturating_sub(ctx().batch_value()) >= depth };
+    if !deep() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    loop {
+        let el = t0.elapsed();
+        if el >= hold || super::shutting_down() {
+            break;
+        }
+        SUBMIT_CV.wait_for(q, (hold - el).min(std::time::Duration::from_micros(50)));
+        if q.len() >= max || !deep() || urgent_in(q) {
+            break;
+        }
+    }
+}
+
+/// `DS_FUSE_SEGMENTS=1` (default off but on Windows with the own core, `fusion_defaults`): a group of batches the submission thread took together
+/// (`submit_specs`) is fused up to its first batch that fusion refuses (one without deferred
+/// lists, or a later one waiting for copy-queue or compute work not done yet), and that batch
+/// begins the next group, as its first, whose wait the group's submission takes; before, one
+/// such batch sent the whole group to Vulkan as submissions of their own. Holding submissions
+/// for bigger groups (`DS_SUBMIT_HOLD=2:200`, P111) coalesced 121,000 batches against 20,000
+/// but fused 14,000 against 23,000 at the benchmark save spot (2026-12-03).
+fn fuse_segments() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch("DS_FUSE_SEGMENTS", fusion_defaults()))
+}
+
+/// `DS_DEFER_HELD` (on with `fusion_defaults`, `=0` off): held batches (the graphics CP's past a
+/// label wait or a parallel run, and a held run's chunks) record into deferred lists too, as other
+/// batches do under `tune record_defer`, instead of through the driver. Without lists such a batch
+/// ends its fused group and goes as a submission of its own (`fuse_segments`: ~23,000 cuts a
+/// desktop walk, ~7 a flip, each a ~27 us gap on the GPU's one queue when it has work queued), and
+/// the graphics CP pays the driver's cost of its commands itself. With it the walk cut no group at
+/// a batch without lists and measured 58.90 fps (58.8-59.0, seven runs, 1% low 41.5) against
+/// 58.72 (58.7-58.8, six, 39.6) on the i9-14900KF and RTX 4090 at base clocks (um-43p,
+/// 2026-12-06). (Left out when the workers' lists came, ad1d7ea, with the long runs' sealed work,
+/// since removed.)
+fn defer_held() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_switch("DS_DEFER_HELD", fusion_defaults());
+        if on {
+            crate::info!("held batches record into deferred lists (DS_DEFER_HELD)");
+        }
+        on
+    })
+}
+
+/// A switch read from its variable: "1" on, "0" off, anything else (or unset) `default`.
+fn env_switch(name: &str, default: bool) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
+/// Fusion's switches on by default: `DS_FUSE_SEGMENTS`, `DS_GROUP_HOST`, `DS_SUBMIT_URGENT`,
+/// `DS_SUBMIT_HOLD=3:300:s` here and `tune record_defer` 15 (`tune::machine_default`), on Windows
+/// with the graphics CP's own core (`prio::own_core_defaults`). Each separate submission costs
+/// NVIDIA's GPU ~25 us there, ~107 a flip of the walk; together they fuse ~310,000 batches a run
+/// against ~97,000, and the walk measured 57.34 fps (57.1-57.6, five runs, 1% low 32.9) against
+/// 56.10 (55.9-56.7, six, 31.1) on the i9-14900KF and RTX 4090 at base clocks, 1080p Low, 60 FPS
+/// limit (um-20p, 2026-12-05). With ordered async compute as well (`DS_ASYNC_COMPUTE=2`) one boot
+/// of six lost the device. On RADV the fight was level with them (P540, P541): off on Linux.
+/// `DS_DEFER_HELD` (`defer_held`) joined them in um-44p, `DS_GPU_DII` (`cp::gpu_dii`, with
+/// `DS_GPU_MDI=1`) in um-51p.
+pub(super) fn fusion_defaults() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(windows) && super::prio::own_core_defaults())
+}
+
+/// `DS_FUSE_SLICE=<commands>[:<in flight>]` (default off, 64:2 with AMD on Linux:
+/// `set_fuse_slice_default`; `0` off): while the main queue has at most
+/// `<in flight>` submissions in flight (default 1), a fused group whose lists hold more than
+/// `<commands>` commands is cut after the
+/// batch that reaches them, and the rest goes as the next group (cut again while the queue is
+/// still that short). The submission thread replays a whole group before it submits any of it
+/// (~300 ns a command): in the desktop's w600 timeline (t36tt, 2026-12-06) the GPU idled
+/// 2.2 ms a flip at fused groups' first batches whose replay had begun while it was still busy,
+/// and queue 0x50 waited for the graphics queue's labels 8.8 ms a flip with the GPU idle 4.0 ms
+/// of it, 1.3 ms while the submission thread replayed (one group: queue 0x50's 7 worker chunks,
+/// 0.8 ms of replay, the GPU idle 0.5 ms of it). Counting submissions in flight needs
+/// `note_main_submission`'s list, kept for this too.
+fn fuse_slice() -> Option<(u64, u64)> {
+    static V: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let (cap, depth) = match std::env::var("DS_FUSE_SLICE") {
+            Ok(s) => {
+                let mut it = s.split(':').map(|x| x.trim().parse::<u64>().ok());
+                let cap = it.next().flatten().filter(|&v| v > 0)?;
+                (cap, it.next().flatten().unwrap_or(1))
+            }
+            Err(_) => {
+                let d = FUSE_SLICE_DEFAULT.load(Ordering::Relaxed);
+                (d > 0).then_some((d >> 16, d & 0xffff))?
+            }
+        };
+        crate::info!("fused groups cut after {cap} commands while the main queue has {depth} submissions or fewer in flight (DS_FUSE_SLICE)");
+        Some((cap, depth))
+    })
+}
+
+/// `fuse_slice`'s default (commands << 16 | in flight; 0: off).
+static FUSE_SLICE_DEFAULT: AtomicU64 = AtomicU64::new(0);
+
+/// Fused groups cut by default (AMD on Linux: `vk::Ctx::new`), unless `DS_FUSE_SLICE` says.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn set_fuse_slice_default(cap: u64, depth: u64) {
+    FUSE_SLICE_DEFAULT.store(cap.min(0xffff_ffff) << 16 | depth.min(0xffff), Ordering::Relaxed);
 }
 
 /// Blocks until batch `seq` was submitted to Vulkan.
@@ -9462,10 +10688,12 @@ fn completion_thread() {
         // sequence (its effects ran above).
         if CPU_WAIT_REQ.load(Ordering::SeqCst) > CPU_SIGNALED.load(Ordering::Relaxed) && b.seq > CPU_SIGNALED.load(Ordering::Relaxed) && !DEVICE_LOST.load(Ordering::Relaxed) {
             let c = ctx();
+            let tl = super::timeline::mark();
             match unsafe { c.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(c.cpu_done).value(b.seq)) } {
                 Ok(()) => CPU_SIGNALED.store(b.seq, Ordering::Relaxed),
                 Err(e) => crate::error!("gpu: signalling the effects timeline at {}: {e}", b.seq),
             }
+            super::timeline::end("gpu-complete", tl, || format!("effects signalled through #{} (asked for #{})", b.seq, CPU_WAIT_REQ.load(Ordering::Relaxed)));
         }
         *LAST_DONE_AT.lock() = Some(std::time::Instant::now());
         DONE_CV.notify_all();
@@ -9679,6 +10907,9 @@ struct Slot {
     /// Staging for the batch's uploads into the residency mirror
     /// (STAGE_SEG of host memory, made on first use).
     stage: Option<(vk::Buffer, *mut u8)>,
+    /// Front end 2's uploads listed for the copy kernel (`gpu::upk`;
+    /// upk::LIST_BYTES of system memory: buffer, mapping, device address; made on first use).
+    upk_list: Option<(vk::Buffer, *mut u8, u64)>,
     /// Mirror mode: more staging when the batch uploads more than STAGE_SEG
     /// (level loads; freed when the slot is reused).
     stage_extra: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
@@ -9796,7 +11027,8 @@ impl Slot {
             };
             // SGPR data in system memory: a copy in video memory, read by
             // every invocation, made no measurable difference (`tune ring_vram`).
-            let (ring, _mem, ring_ptr) = c.host_buffer(RING_SEG, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            let (ring, _mem, ring_ptr) = take_reserved(&RING_RESERVE, reserve_count(&RING_RESERVE_N, "DS_RING_RESERVE", 160, 128), || c.host_buffer(RING_SEG, usage))?;
             SLOT_MEM[0].fetch_add(1, Ordering::Relaxed);
             SLOT_MEM[5].fetch_add(RING_SEG, Ordering::Relaxed);
             Ok(Slot {
@@ -9833,6 +11065,7 @@ impl Slot {
                 pre_mem: vk::DeviceMemory::null(),
                 pre_cap: 0,
                 stage: None,
+                upk_list: None,
                 stage_extra: Vec::new(),
                 mm_out: [(vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut(), 0); 2],
                 xpre,
@@ -9922,6 +11155,16 @@ pub struct HeldChunk {
 /// and by an image the held work before them notes (`Exec::held_run_keys`): a fast clear of
 /// its own, an image it overwrote.
 pub static HELD_RUN_STOPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_HELD_STORAGE` (default 0, off; 1 on by default on Linux with AMD graphics, `linux_main::LINUX_AMD_DEFAULTS`): held batches bind a storage image without stopping their
+/// stretch when this thread's memo has it alone at its address (`images::storage_hit_alone`):
+/// 1 past parallel runs (where the graphics command processor otherwise waits for the run's
+/// chunks at the binding), 2 past label waits too. `HELD_STORES`: the bindings so made.
+pub fn held_storage_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_HELD_STORAGE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+pub static HELD_STORES: AtomicU64 = AtomicU64::new(0);
 
 /// Stretches past label waits checked again at their label
 /// (`Exec::past_current_for`): [stretches, ranges, found stale, ns].
@@ -11700,6 +12943,45 @@ pub(super) fn ballast_cp(kind: u8, part: u8) {
 }
 
 /// Lap timer of a command's steps (profiling only).
+/// A census counter add (`DS_STEP_LAPS` and the like) kept on this thread and added to the
+/// shared counter every `LAP_FLUSH` adds (or when another counter takes its slot): a worker
+/// draw's ~45 census adds on counters all recording threads share each cost a contended line
+/// (~100 ns), which made worker draws in census walks ~3 us slower than in normal ones (5.9 us
+/// a command in a chunk against 9.66, 2026-12-10). At most `LAP_FLUSH` adds a thread are not in
+/// the shared counters yet when they are read.
+pub(super) fn lap_add(c: &AtomicU64, v: u64) {
+    const SLOTS: usize = 256;
+    const LAP_FLUSH: u32 = 8192;
+    thread_local! {
+        static ACC: std::cell::RefCell<(Vec<(usize, u64)>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    }
+    ACC.with(|a| {
+        let mut a = a.borrow_mut();
+        let (slots, n) = &mut *a;
+        if slots.is_empty() {
+            slots.resize(SLOTS, (0, 0));
+        }
+        let key = c as *const AtomicU64 as usize;
+        let i = (key >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - 8);
+        let e = &mut slots[i];
+        if e.0 != key {
+            if e.0 != 0 && e.1 != 0 {
+                unsafe { &*(e.0 as *const AtomicU64) }.fetch_add(e.1, Ordering::Relaxed);
+            }
+            *e = (key, 0);
+        }
+        e.1 += v;
+        *n += 1;
+        if *n >= LAP_FLUSH {
+            *n = 0;
+            for e in slots.iter_mut().filter(|e| e.0 != 0 && e.1 != 0) {
+                unsafe { &*(e.0 as *const AtomicU64) }.fetch_add(e.1, Ordering::Relaxed);
+                e.1 = 0;
+            }
+        }
+    })
+}
+
 pub(super) struct Laps {
     trace: Option<i64>,
     last: Option<std::time::Instant>,
@@ -11739,7 +13021,7 @@ impl Laps {
         if let Some(t) = self.last {
             let now = std::time::Instant::now();
             let ns = (now - t).as_nanos() as u64;
-            self.steps[k].fetch_add(ns, Ordering::Relaxed);
+            lap_add(&self.steps[k], ns);
             if k < self.local.len() {
                 self.local[k] += ns;
             }
@@ -11780,9 +13062,14 @@ fn note_queue_wait(queue: &str, kind: usize, d: std::time::Duration) {
 /// CP read checks (`sync_for_reads`, DS_PROFILE_GPU): ns in [home staleness,
 /// this queue's writes, other queues' writes], then [_, checks, ranges].
 pub(super) static SYNC_STEPS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-/// Pages of the clean-page cache (`Exec::clean_pages`): 64 KiB, 512 slots.
+/// Pages of the clean-page cache (`Exec::clean_pages`): 64 KiB, `CLEAN_SLOTS` slots.
 const CLEAN_SHIFT: u32 = 16;
+/// The clean-page memo's slots, direct-mapped by page (a power of two). 4096 measured level
+/// (desktop, 2026-12-09): the pages it misses are near writes in flight, not evicted.
 const CLEAN_SLOTS: usize = 512;
+/// Writes of at least this many pages leave the memo by one pass over its slots, once per
+/// batch (`Exec::clean_evict`).
+const CLEAN_BIG: u64 = 512;
 
 fn sync_steps_line() -> String {
     let w: Vec<u64> = WAIT_NS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
@@ -11996,9 +13283,12 @@ fn collect_timestamps(bq: vk::QueryPool, pool: vk::QueryPool, shaders: &[u64], q
         // The timeline's GPU track, from the batch timestamps (with or
         // without the profiler).
         if super::timeline::on() {
-            super::timeline::gpu(queue, seq, be[0], be[1], &format!(", {} commands{}", shaders.len(), batch_contents(shaders)));
+            // (A batch submitted waiting on the GPU for an earlier one's CPU effects says so:
+            // it starts only once the completion thread ran them and signalled.)
+            let cw = cpu_wait_of(seq).map(|w| format!(" [after #{w}'s CPU effects]")).unwrap_or_default();
+            super::timeline::gpu(queue, seq, be[0], be[1], &format!(", {} commands{}{cw}", shaders.len(), batch_contents(shaders)));
             if got_pre && pre[0] != 0 {
-                super::timeline::gpu(queue, seq, pre[0], pre[1], " prologue");
+                super::timeline::gpu(queue, seq, pre[0], pre[1], &format!(" prologue{cw}"));
             }
         }
     }
@@ -12160,6 +13450,7 @@ pub fn reset_shader_profile() {
     IDLE.lock().1 = None;
     *STARVED.lock() = None;
     *SUBMIT_WHY.lock() = None;
+    draw::reset_delta_census();
 }
 
 /// `DS_STEP_LAPS=1` without the profiler: the step lines alone (the
@@ -12360,6 +13651,9 @@ pub struct Exec {
     /// work recorded since the last write-back marks dwords, and the word
     /// generations taken when the batch is queued (scratch).
     fe2_up: Vec<(u64, u64)>,
+    /// Front end 2: the batch's pages copied by the CPU (`fe2::note_cpu_copy`): runs, their
+    /// words' generations at the copies, the epoch at the first copy (u32::MAX: none).
+    fe2_cpu: (Vec<(u64, u64)>, Vec<u32>, u32),
     /// Front end 2: the parallel run and part this executor records (`par::
     /// Run::id`, 0: none; part 0 the main command processor's own, parts
     /// past `fe2::RUN_CHUNKS` share nothing): its pages an earlier part or
@@ -12370,6 +13664,12 @@ pub struct Exec {
     fe2_mine: super::fx::Set<u64>,
     /// Scratch: the runs of an upload this batch claimed (`fe2::run_claim`).
     fe2_claimed: Vec<(u64, u64)>,
+    /// `fe2::dedup_mode`: the prologue's copies its checks recorded, each with its index in
+    /// `pre_copies`, the check's view (None: kept whatever their pages' state) and the parallel
+    /// run and part it was recorded for (`fe2_share`): filtered when the prologue ends.
+    fe2_pre_marks: Vec<(u32, Option<u32>, (u64, u32))>,
+    /// The check whose uploads `fe2_upload` records now, for `fe2_pre_marks` (None: not marked).
+    fe2_mark_view: Option<Option<u32>>,
     fe2_marked: bool,
     /// Written ranges this batch placed whose import failed, each with the repage sequence at
     /// its placement: copied out after the batch's last write-back (`fallback`) and stored by the
@@ -12424,6 +13724,8 @@ pub struct Exec {
     recording: bool,
     /// When the batch being recorded was begun.
     begun_at: std::time::Instant,
+    /// The TSC then (`submit_requested`).
+    begun_tsc: u64,
     /// Its start on the timeline (`timeline::mark`).
     begun_mark: Option<i64>,
     /// The recording thread's cycles then (while the timeline records:
@@ -12462,6 +13764,12 @@ pub struct Exec {
     /// passed on. CP writes the GPU performs are submitted after those ran.
     cpu_action_seq: u64,
     cpu_dep_seq: u64,
+    /// The recording batch's deferred effects include one that writes guest memory: only those
+    /// order later GPU-performed CP writes. (The effects left after the narrow imports of
+    /// `cp_write_import` were the graphics queue's private end-of-pipe ones, the flip's commit
+    /// above all, which write no guest memory: the next GPU-performed label write waited on the
+    /// GPU for the CPU to commit the flip, ~5 batches a frame, P85 2026-12-02.)
+    actions_write: bool,
     /// The recording batch's GPU-performed CP writes follow the deferred
     /// effects of this batch: it waits for them on the GPU (`order_after_cpu`).
     cpu_wait: u64,
@@ -12495,8 +13803,6 @@ pub struct Exec {
     bound_pool: Vec<Bound>,
     /// Image keys of the command being recorded (`image_hazards`; reused).
     keys_scratch: Vec<super::images::ImageKey>,
-    /// Bumped whenever this executor's pending or in-flight writes grow.
-    own_gen: u64,
     /// The recording batch's other GPU operations (`ops_line`).
     ops: [u64; OPS],
     /// 64 KiB pages that no pending or in-flight write and no stale home part
@@ -12509,10 +13815,11 @@ pub struct Exec {
     clean_big: (u64, u64, u64),
     clean_tag: [u64; 3],
     /// Texture ranges no pending or in-flight write overlapped when last
-    /// checked, valid while the write generations are `tex_clean_tag`
-    /// (`sync_textures`, as `clean_pages` for stage reads).
+    /// checked, valid while the in-flight notes' count is `tex_clean_tag`
+    /// and the batch's pending writes do not overlap them (`sync_textures`,
+    /// as `clean_pages` for stage reads; `tex_fresh`).
     tex_clean: super::fx::Set<(u64, u64)>,
-    tex_clean_tag: [u64; 2],
+    tex_clean_tag: u64,
     /// The last full draw a buffer-delta draw can take over, and the image
     /// signature vector reused (`draw::DrawDelta`).
     delta: draw::DrawDelta,
@@ -12659,6 +13966,9 @@ pub struct Exec {
     held_over: HashSet<super::images::ImageKey>,
     /// The images its commands used.
     held_keys: HashSet<super::images::ImageKey>,
+    /// Storage images its held batches bound from the memo (`held_storage`): their address and
+    /// the generation of its images then (`held_stores_moved`).
+    held_stores: Vec<(u64, u32)>,
     /// A held executor's stretch: what the held runs' chunks it collected write (their batches
     /// are not its own, `closed_overlap` counts them as if they were; `Cp::held_collect`).
     held_extra: super::ranges::Ranges,
@@ -12694,6 +14004,9 @@ pub struct Exec {
     shared_kept: Vec<u64>,
     /// A draw's texture ranges (`texture_ranges_into`), reused per draw.
     tex_scratch: Vec<((u64, u64), super::desc::Tsharp)>,
+    /// A draw's two stages' reads together, synced in one call (each call paid its fixed
+    /// checks, and a full one its hooks and front end 4's release again).
+    reads_scratch: Vec<(u64, u64)>,
     /// The last draw's programs and hashes of its buffer resources, image
     /// resources and user data (profiling: `exec::draw::DRAW_DIFFS`).
     last_draw_sig: [u64; 5],
@@ -13373,6 +14686,9 @@ pub(super) const F3_WHY: [&str; 6] = ["the view moved since the run's first comm
 /// [ranges placed for them, their bytes; draws, dispatches recorded with
 /// CPU-resolved chains after a refusal].
 pub static F3_PLACED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// GPU-resolved commands recorded with CPU-resolved chains because GPU or CP work was still
+/// writing a range their shader-resolved buffers reach (`Exec::fe2_gpu_ranges_in`).
+pub static F3_RANGE_PENDING: AtomicU64 = AtomicU64::new(0);
 /// GPU-resolved scalar loads of the stages that passed: [at address 0,
 /// outside the span (the shader reads zeros for both), ranges placed in the
 /// mirror (`Spec::pt_linear`)].
@@ -13557,10 +14873,11 @@ pub fn f3_line() -> String {
         String::new()
     };
     format!(
-        "    front end 2's GPU-resolved chains: {} ranges placed ({} MiB); not placed: {}; recorded with CPU-resolved chains after that: {} draws, {} dispatches; their loads at address 0 {}, outside the span {} (both read zeros), loads' ranges placed in the mirror {}; loads' ranges changed before their batch ended {} of {} checked (`DS_F3_REWRITE`)\n",
+        "    front end 2's GPU-resolved chains: {} ranges placed ({} MiB); not placed: {} (of them for a reached range still written {}); recorded with CPU-resolved chains after that: {} draws, {} dispatches; their loads at address 0 {}, outside the span {} (both read zeros), loads' ranges placed in the mirror {}; loads' ranges changed before their batch ended {} of {} checked (`DS_F3_REWRITE`)\n",
         v[0],
         v[1] >> 20,
         why.join(", "),
+        F3_RANGE_PENDING.load(Ordering::Relaxed),
         v[2],
         v[3],
         F3_LOADS[0].load(Ordering::Relaxed),
@@ -13941,6 +15258,8 @@ unsafe impl Send for Exec {}
 /// A batch a deferred executor closed (see `Exec::deferred`).
 struct Closed {
     slot: usize,
+    /// Its copy-queue part (`DS_FE2_XQ=<MiB>:1`).
+    xpre: Option<vk::CommandBuffer>,
     /// Its write-backs without an import (`Exec::fallback`), stored at its completion.
     fallback: Option<super::fe2::Fallback>,
     pre: Option<vk::CommandBuffer>,
@@ -13950,6 +15269,8 @@ struct Closed {
     /// The batch whose deferred CPU effects it waits for on the GPU
     /// (`Exec::cpu_wait`: a held batch's; 0: none).
     cpu_wait: u64,
+    /// `images::upload_ticket` when it closed.
+    upload_ticket: u64,
     /// `Exec::shared_kept` of the batch.
     kept: Vec<u64>,
     /// `ops_line` of the batch.
@@ -13978,6 +15299,8 @@ struct Closed {
     /// (`Exec::fe2_spans`).
     fe2_up: Vec<(u64, u64)>,
     fe2_spans: Vec<(u64, vk::Buffer)>,
+    /// Its pages copied by the CPU (`Exec::fe2_cpu`).
+    fe2_cpu: (Vec<(u64, u64)>, Vec<u32>, u32),
     /// Its commands as lists (`vk::defer`, a worker's batch with `tune
     /// record_defer` 4 or 8): replayed when it is submitted.
     lists: Option<super::vk::defer::Lists>,
@@ -14006,7 +15329,7 @@ const SINCE_MAX: usize = 128;
 pub static INDIRECT_BARRIERS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Draws that sampled an attachment of the current rendering instance and
 /// kept it (neither written in it), and those that ended it.
-pub static FEEDBACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub static FEEDBACK: [crate::gpu::stat::Sharded; 2] = [crate::gpu::stat::Sharded::new(), crate::gpu::stat::Sharded::new()];
 /// Those draws by the attachment they sample and how they use it (see the
 /// draw path), and their pixel shaders (profiling).
 pub static FEEDBACK_KINDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
@@ -14273,9 +15596,15 @@ fn taa_probe(p: &Prepared) {
 }
 
 impl Exec {
+    /// The upload helper ticket the batch closing now carries (`images::upload_ticket`).
+    fn take_upload_ticket(&mut self) -> u64 {
+        super::images::upload_ticket()
+    }
+
     pub fn new(name: &str) -> Result<Exec, String> {
         let c = ctx();
-        let alt_id = name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        // (A compute queue's parallel workers' too: "gpu-acb0x38-par0" is queue 0x38's.)
+        let alt_id = name.strip_prefix("gpu-acb").and_then(|h| u64::from_str_radix(h.trim_start_matches("0x").split('-').next().unwrap_or(""), 16).ok()).unwrap_or(0);
         let family = c.queue_family;
         // A compute queue's executor records from pools of both families
         // when the compute family's queue exists (ordered async compute).
@@ -14313,10 +15642,13 @@ impl Exec {
                 res_need: Vec::new(),
                 stage_used: 0,
                 fe2_up: Vec::new(),
+                fe2_cpu: (Vec::new(), Vec::new(), u32::MAX),
                 fe2_run: (0, 0),
                 fe2_spans: Vec::new(),
                 fe2_mine: Default::default(),
                 fe2_claimed: Vec::new(),
+                fe2_pre_marks: Vec::new(),
+                fe2_mark_view: None,
                 fe2_marked: false,
                 unimported: Vec::new(),
                 fallback: None,
@@ -14341,6 +15673,7 @@ impl Exec {
                 ubo_align: c.limits.min_uniform_buffer_offset_alignment.max(c.limits.min_storage_buffer_offset_alignment).max(16),
                 recording: false,
                 begun_at: std::time::Instant::now(),
+                begun_tsc: 0,
                 begun_mark: None,
                 begun_cycles: 0,
                 pending_promises: Vec::new(),
@@ -14358,6 +15691,7 @@ impl Exec {
                 last_gpu_write_seq: 0,
                 cpu_action_seq: 0,
                 cpu_dep_seq: 0,
+                actions_write: false,
                 cpu_wait: 0,
                 barrier_wanted: false,
                 args_read: false,
@@ -14371,14 +15705,13 @@ impl Exec {
                 dyncache: Default::default(),
                 bound_pool: Vec::new(),
                 keys_scratch: Vec::new(),
-                own_gen: 0,
                 ops: [0; OPS],
                 clean_pages: vec![u64::MAX; CLEAN_SLOTS],
                 clean_ctrs: vec![0; CLEAN_SLOTS],
                 clean_big: (0, 0, 0),
                 clean_tag: [u64::MAX; 3],
                 tex_clean: super::fx::Set::default(),
-                tex_clean_tag: [u64::MAX; 2],
+                tex_clean_tag: u64::MAX,
                 delta: Default::default(),
                 delta_sig: Vec::new(),
                 bind_reuse: None,
@@ -14431,6 +15764,7 @@ impl Exec {
                 held_clears: HashMap::new(),
                 held_over: HashSet::new(),
                 held_keys: HashSet::new(),
+                held_stores: Vec::new(),
                 held_extra: super::ranges::Ranges::new(),
                 held_run_writes: None,
                 held_run_keys: None,
@@ -14452,6 +15786,7 @@ impl Exec {
                 shared_pending: Vec::new(),
                 shared_kept: Vec::new(),
                 tex_scratch: Vec::new(),
+                reads_scratch: Vec::new(),
                 last_draw_sig: [0; 5],
                 draw_same: false,
                 draw_same_ctx: false,
@@ -14821,7 +16156,8 @@ impl Exec {
             (true, false) => 4,
             (true, true) => 8,
         };
-        self.batch_lists = !self.held && super::vk::defer::wanted(class);
+        // (`DS_DEFER_HELD=1`: held ones too.)
+        self.batch_lists = (!self.held || defer_held()) && super::vk::defer::wanted(class);
         if self.batch_lists {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
@@ -14877,6 +16213,7 @@ impl Exec {
         self.recording = true;
         self.dyncache = Default::default();
         self.begun_at = std::time::Instant::now();
+        self.begun_tsc = unsafe { core::arch::x86_64::_rdtsc() };
         self.begun_mark = super::timeline::mark();
         self.begun_cycles = if self.begun_mark.is_some() { super::threadcpu::own_cycles() } else { 0 };
         self.pool_use = [0; 6];
@@ -15133,11 +16470,13 @@ impl Exec {
             let cpu = self.span_cpu();
             super::timeline::end(&self.name, self.begun_mark.take(), || format!("chunk batch, {} commands ({why}{cpu})", self.batch_shaders.len()));
             let lists = std::mem::take(&mut self.batch_lists).then(super::vk::defer::release);
-            self.closed.push(Closed { slot: i, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
+            let upload_ticket = self.take_upload_ticket();
+ self.closed.push(Closed { slot: i, xpre, fallback: self.fallback.take(), pre, shared: std::mem::take(&mut self.shared_pending), copy_wait, cpu_wait: std::mem::take(&mut self.cpu_wait), upload_ticket, kept: std::mem::take(&mut self.shared_kept), ops: self.ops, writes: std::mem::take(&mut self.pending), checks, shaders: std::mem::take(&mut self.batch_shaders), watch_tags: std::mem::take(&mut self.watch_tags), races: std::mem::take(&mut self.race_pending), forward_ids: std::mem::take(&mut self.forward_ids), segs: std::mem::take(&mut self.segs), res_pages: std::mem::take(&mut self.res_pages), eager_action: self.eager_action.take(), mm_own: self.mm_own.take(), promises, fe2_up: Vec::new(), fe2_spans: Vec::new(), fe2_cpu: (Vec::new(), Vec::new(), u32::MAX), lists, xq: (self.xq_dep, self.xq_why, self.xq_img), on_c: self.batch_c, pre_on_c });
             (self.xq_dep, self.xq_why, self.xq_img) = (0, 0, false);
             self.res_mine.clear();
             if let Some(b) = self.closed.last_mut() {
                 b.fe2_up = std::mem::take(&mut self.fe2_up);
+                b.fe2_cpu = std::mem::replace(&mut self.fe2_cpu, (Vec::new(), Vec::new(), u32::MAX));
                 b.fe2_spans = std::mem::take(&mut self.fe2_spans);
             }
             self.fe2_mine.clear();
@@ -15196,20 +16535,26 @@ impl Exec {
             id
         });
         let has_actions = has_actions || fb_id.is_some();
+        let orders = std::mem::take(&mut self.actions_write) || fb_id.is_some();
         if pre_on_c && !self.fe2_up.is_empty() {
             let (up, gens) = (self.fe2_up.clone(), self.fe2_gens.clone());
             actions.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
         }
+        if pre_on_c && !self.fe2_cpu.0.is_empty() {
+            let (up, gens, ep) = std::mem::replace(&mut self.fe2_cpu, (Vec::new(), Vec::new(), u32::MAX));
+            actions.push(Box::new(move || super::fe2::uploaded_cpu(&up, &gens, ep)));
+        }
+        let upload_ticket = self.take_upload_ticket();
         let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &self.pending, ups: &self.fe2_up, dep: self.xq_dep, why: self.xq_why, images: self.xq_img, pre_on_c });
         // (Pushed and its writes noted under the note gate: `NOTE_GATE`.)
-        let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+        let note_gate = note_gate_read();
         let seq = push_batch(fence, self.slots[i].queries, bq, actions, checks, std::mem::take(&mut self.batch_shaders), &self.name, gpu_labels, self.ops, std::mem::take(&mut self.segs), reset, on_c, xq, move |seq| {
             if DEVICE_LOST.load(Ordering::Relaxed) {
                 return None;
             }
             // (Deferred recording: `submit_specs` plays the lists.)
             let _ = seq;
-            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
+            Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, urgent: false, upload_ticket })
         });
         if !self.watch_tags.is_empty() {
             crate::info!("watch batch #{seq} [{}]: {}", self.name, std::mem::take(&mut self.watch_tags).join("; "));
@@ -15238,6 +16583,12 @@ impl Exec {
                 super::fe2::uploaded(&self.fe2_up, &self.fe2_gens, fe2_ep);
             }
             self.fe2_up.clear();
+        }
+        if !self.fe2_cpu.0.is_empty() {
+            let (up, gens, ep) = std::mem::replace(&mut self.fe2_cpu, (Vec::new(), Vec::new(), u32::MAX));
+            if !pre_on_c {
+                super::fe2::uploaded_cpu(&up, &gens, ep);
+            }
         }
         if !self.fe2_spans.is_empty() {
             note_span_uses(&std::mem::take(&mut self.fe2_spans), seq);
@@ -15298,12 +16649,13 @@ impl Exec {
         st.mark(9);
         self.inflight.insert_all(seq, &writes);
         st.mark(10);
-        self.own_gen += 1;
         self.clean_evict(writes.iter());
         self.last_seq = seq;
         if has_actions {
             self.last_action_seq = seq;
-            self.cpu_action_seq = seq;
+            if orders {
+                self.cpu_action_seq = seq;
+            }
         }
         self.recording = false;
         // The graphics queue's batches wait for slots most (`tune slots_gfx`).
@@ -15332,6 +16684,7 @@ impl Exec {
         self.end_rendering();
         unsafe { ctx().device.end_command_buffer(self.cmd()).ok() };
         self.actions.clear();
+        self.actions_write = false;
         self.gpu_writes_open = false;
         self.checks.clear();
         self.race_pending.clear();
@@ -15347,6 +16700,7 @@ impl Exec {
         self.resident.clear();
         super::resident::dropped(&std::mem::take(&mut self.res_pages));
         self.fe2_up.clear();
+        self.fe2_cpu = (Vec::new(), Vec::new(), u32::MAX);
         self.fe2_spans.clear();
         self.fe2_mine.clear();
         self.f3_placed.clear();
@@ -15676,9 +17030,16 @@ impl Exec {
         if !std::mem::take(&mut self.pre_open) {
             self.pre_copies.clear();
             self.pre_after.clear();
+            self.fe2_pre_marks.clear();
             return None;
         }
+        if !self.fe2_pre_marks.is_empty() {
+            self.fe2_dedup();
+        }
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
+        if super::upk::on() && !self.pre_copies.is_empty() && super::tune::skip_copies() & 4 == 0 {
+            self.upk_copies(pre);
+        }
         record_copies(pre, &mut self.pre_copies);
         // (Its trailing barrier marked for merged prologues when no copies
         // follow a middle barrier of its own.)
@@ -15993,7 +17354,8 @@ impl Exec {
             let set = place_memo_set(base, size, written);
             let found = self.place_memo_way(set, base, size, written);
             let m = found.map_or_else(PlaceMemo::default, |k| self.place_memo[k]);
-            let same = found.is_some() && m.batch == self.batch_count && m.ep == ep && m.want == want && m.map_gen == map_gen;
+            let batch_ok = m.batch == self.batch_count;
+            let same = found.is_some() && batch_ok && m.ep == ep && m.want == want && m.map_gen == map_gen;
             let gens_ok = m.gens.is_none() || m.gens == memo_gens(base, size);
             if same && !gens_ok {
                 MEMO_GEN_MISS[0].fetch_add(1, Ordering::Relaxed);
@@ -16267,6 +17629,9 @@ impl Exec {
             self.past_want_min = self.past_want_min.min(want);
             self.past_ranges.push((lo, hi));
         }
+        if written {
+            super::fe2::refresh_written(lo, hi);
+        }
         let mine = std::mem::take(&mut self.fe2_mine);
         let mut up = std::mem::take(&mut self.fe2_up);
         let first = up.len();
@@ -16279,7 +17644,14 @@ impl Exec {
         let mine_any = !mine.is_empty() || run.0 != 0;
         let m1 = rd();
         let pe = pt();
+        // (Its copies filtered when the prologue ends, `fe2::dedup_mode`; past a label wait by
+        // run claims only: the CPU may write pages again before the label, which a check by then
+        // would not see.)
+        if super::fe2::dedup_mode() != 0 {
+            self.fe2_mark_view = Some((!self.past_grow).then_some(want));
+        }
         let r = super::fe2::ensure(lo, hi, want, ep, written, &|p| (!mine.is_empty() && mine.contains(&p)) || (run.0 != 0 && super::fe2::run_shared(p, run.0, run.1)), mine_any, &mut |a, b| self.fe2_upload(mbuf, a, b, &mut up), &fe2_armable);
+        self.fe2_mark_view = None;
         super::fe2::probe_ns(super::fe2::P_ENSURE_NS, pe);
         // Past a label wait the CPU may write the pages it rewrites every
         // frame again before the label (FINDINGS.md 2026-10-29): a small
@@ -16426,7 +17798,9 @@ impl Exec {
         let t1 = tsc();
         match r {
             Ok(()) => {}
-            Err(0) => return Err(F3_UNREADABLE),
+            Err(0) => {
+                return Err(F3_UNREADABLE);
+            }
             Err(_) => {
                 GPU_FORMAT_MISSES.fetch_add(1, Ordering::Relaxed);
                 return Err(F3_FORMAT);
@@ -16456,6 +17830,26 @@ impl Exec {
         let pending = |s: &mut Self, r: &[(u64, u64)]| !r.is_empty() && (s.would_wait(r) || CP_WRITES.latest(r).is_some());
         if pending(self, reads) || pending(self, loads) {
             return Err(F3_PENDING);
+        }
+        // The ranges the shader-resolved buffers reach likewise: the shader reads them on the GPU
+        // with no hazard of the CPU path's bindings to order it after GPU or CP work still
+        // writing them (placement uploads CPU writes only). Until 2026-11-30 only the chains'
+        // words and loads were checked: at a Boletarian Palace save, `tune gpu_chains` 3 drew a
+        // pair's items from vertex data its batch's earlier work was still writing (a batch of
+        // ~170 commands ran 2 s, the next ones lost the device at the level load).
+        {
+            let clipped: Vec<(u64, u64)> = ranges
+                .iter()
+                .filter(|&&(a, n)| a != 0 && n != 0)
+                .filter_map(|&(a, n)| {
+                    let (_, e) = mapping(a)?;
+                    Some((a, if n == u64::MAX { (e - a).min(UNBOUNDED_MAX) } else { n.min(e - a) }))
+                })
+                .collect();
+            if pending(self, &clipped) {
+                F3_RANGE_PENDING.fetch_add(1, Ordering::Relaxed);
+                return Err(F3_PENDING);
+            }
         }
         if found.tr.spec.pt_linear {
             // (`Spec::pt_linear`: the shader's loads read the mirror too, so
@@ -16499,7 +17893,9 @@ impl Exec {
                     if n == 0 || a == 0 {
                         continue;
                     }
-                    let Some((_, e)) = mapping(a) else { return Err(F3_UNREADABLE) };
+                    let Some((_, e)) = mapping(a) else {
+                        return Err(F3_UNREADABLE);
+                    };
                     // (Unchecked buffers to the mapping's end, as bound in full.)
                     let n = if n == u64::MAX { (e - a).min(UNBOUNDED_MAX) } else { n.min(e - a) };
                     if !super::fe2::in_span(a, n) {
@@ -16569,6 +17965,61 @@ impl Exec {
         }
     }
 
+    /// `fe2::dedup_mode`: the prologue's copies its checks recorded (`fe2_pre_marks`) without
+    /// the pages a batch queued before this one copies (`fe2::dedup_runs`); those leave its
+    /// uploads (`fe2_up`) too, unless another of its copies covers them: it validates those when
+    /// it is queued (`fe2::uploaded`).
+    fn fe2_dedup(&mut self) {
+        use super::resident::{MIRROR_BASE, PAGE};
+        let marks = std::mem::take(&mut self.fe2_pre_marks);
+        let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
+        let copies = std::mem::take(&mut self.pre_copies);
+        let mut out = Vec::with_capacity(copies.len());
+        let mut keep: Vec<(u64, u64)> = Vec::new();
+        let mut left: Vec<(u64, u64)> = Vec::new();
+        let mut m = marks.iter().peekable();
+        for (i, (src, dst, r)) in copies.into_iter().enumerate() {
+            let mark = match m.peek() {
+                Some(&&(k, view, run)) if k as usize == i => {
+                    m.next();
+                    Some((view, run))
+                }
+                _ => None,
+            };
+            let Some((view, run)) = mark.filter(|_| dst == mbuf && r.size > 0 && (r.dst_offset | r.size) & (PAGE - 1) == 0) else {
+                out.push((src, dst, r));
+                continue;
+            };
+            let (a, b) = (r.dst_offset + MIRROR_BASE, r.dst_offset + MIRROR_BASE + r.size);
+            keep.clear();
+            super::fe2::dedup_runs(a, b, view, run, &mut keep);
+            let mut x = a;
+            for &(ka, kb) in &keep {
+                if ka > x {
+                    left.push((x, ka));
+                }
+                out.push((src, dst, vk::BufferCopy { src_offset: r.src_offset + (ka - a), dst_offset: ka - MIRROR_BASE, size: kb - ka }));
+                x = kb;
+            }
+            if x < b {
+                left.push((x, b));
+            }
+        }
+        self.pre_copies = out;
+        if left.is_empty() {
+            return;
+        }
+        // (Pages another copy into the mirror still covers stay uploaded.)
+        let mut covered: Vec<(u64, u64)> = self.pre_copies.iter().filter(|c| c.1 == mbuf).map(|c| (c.2.dst_offset + MIRROR_BASE, c.2.dst_offset + MIRROR_BASE + c.2.size)).collect();
+        covered.sort_unstable();
+        left.sort_unstable();
+        let left = runs_minus(&left, &covered);
+        if left.is_empty() {
+            return;
+        }
+        self.fe2_up = runs_minus(&self.fe2_up, &left);
+    }
+
     /// Records the copy of guest [a, b) into the mirror at its offset, in
     /// the batch's prologue: from the import windows over it (those runs
     /// appended to `up`: current once the batch is queued), else, for
@@ -16596,6 +18047,13 @@ impl Exec {
         }
         let _ = self.open_pre();
         let run = self.fe2_share();
+        // (`DS_FE2_XQ`: an upload of at least its size on the copy queue, every run of it no
+        // unfinished batch writes; the import windows split it in runs of 16 MiB at most. Those
+        // runs are not `fe2_dedup`'s: it filters the prologue's copies only, and a page copied
+        // twice is copied from the guest's words both times. A first version left runs with a
+        // check's marks out (`DS_FE2_DEDUP=3`, the Windows default with an own core): that was
+        // every run, its walks copied none.)
+        let xq_big = fe2_xq_min() > 0 && b - a >= fe2_xq_min() && (!self.deferred || fe2_xq_par()) && self.slots[self.cur].xpre != vk::CommandBuffer::null() && super::tune::copy_queue();
         let mut x = a;
         while x < b {
             let e = ((x & !(window_bytes() - 1)) + window_bytes()).min(b);
@@ -16630,7 +18088,15 @@ impl Exec {
                         super::fe2::trace_event(p, &format!("{}: an upload of {x:#x}..{e:#x} {}", self.name, if here { "copies it in this batch's prologue" } else { "leaves it out (another part's copy or held)" }));
                     }
                     for &(cx, ce) in &runs {
-                        self.pre_copies.push((buf, mbuf, vk::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx }));
+                        let region = vk::BufferCopy { src_offset: cx - start, dst_offset: cx - MIRROR_BASE, size: ce - cx };
+                        if xq_big && INFLIGHT.latest(&[(cx, ce - cx)]).is_none() {
+                            self.xcopies.push((buf, mbuf, region));
+                        } else {
+                            if let Some(view) = self.fe2_mark_view {
+                                self.fe2_pre_marks.push((self.pre_copies.len() as u32, view, run));
+                            }
+                            self.pre_copies.push((buf, mbuf, region));
+                        }
                         super::fe2::stamp_upload(cx, ce);
                         super::fe2::upload_census(cx, ce);
                         crate::engine::note_upload_prog(cx, ce - cx, self.sync_readers[0], self.sync_readers[1]);
@@ -16643,6 +18109,45 @@ impl Exec {
                     x = e;
                 }
                 None => {
+                    // (Driver-owned guest memory: its pages copied on the GPU from their chunks'
+                    // whole buffers, run by run, as an import's would be: read when the batch
+                    // runs, `Ctx::dmabuf_chunk_src`. Until 2026-11-26 they went through the CPU
+                    // below, as of the recording, ~50 million pages a run in the tutorial.)
+                    #[cfg(target_os = "linux")]
+                    while x < e {
+                        let Some((cbuf, off)) = super::vk::ctx().dmabuf_chunk_src(x, PAGE) else { break };
+                        let mut y = x + PAGE;
+                        while y < e && super::vk::ctx().dmabuf_chunk_src(y, PAGE).is_some_and(|(b, o)| b == cbuf && o == off + (y - x)) {
+                            y += PAGE;
+                        }
+                        let mut runs = std::mem::take(&mut self.fe2_claimed);
+                        runs.clear();
+                        if run.0 != 0 {
+                            super::fe2::run_claim(x, y, run.0, run.1, &mut runs);
+                        } else {
+                            runs.push((x, y));
+                        }
+                        if super::fe2::c4_any_held(x, y) {
+                            let mut kept = Vec::with_capacity(runs.len() + 4);
+                            for &(cx, ce) in &runs {
+                                super::fe2::c4_unheld_runs(cx, ce, &mut kept);
+                            }
+                            runs = kept;
+                        }
+                        for &(cx, ce) in &runs {
+                            self.pre_copies.push((cbuf, mbuf, vk::BufferCopy { src_offset: off + (cx - x), dst_offset: cx - MIRROR_BASE, size: ce - cx }));
+                            super::fe2::upload_census(cx, ce);
+                            match up.last_mut() {
+                                Some(l) if l.1 == cx => l.1 = ce,
+                                _ => up.push((cx, ce)),
+                            }
+                        }
+                        self.fe2_claimed = runs;
+                        x = y;
+                    }
+                    if x >= e {
+                        continue;
+                    }
                     // (The rest of this window page by page through the CPU, its import not asked
                     // for again: until 2026-11-22 every page asked anew, and once imports failed
                     // for want of memory each page past the failed window's 250 ms hold tried
@@ -16658,6 +18163,11 @@ impl Exec {
                             x += PAGE;
                             continue;
                         }
+                        // (Its word's generation and the epoch before the copy: `fe2::cpu_copy_gen`.)
+                        let cpu_gen = if self.held { None } else { super::fe2::cpu_copy_gen(x) };
+                        if cpu_gen.is_some() && self.fe2_cpu.0.is_empty() {
+                            self.fe2_cpu.2 = super::precache::epoch() as u32;
+                        }
                         if !(mapped || crate::mem::os_readable(x, PAGE)) || self.mirror_stage(mbuf, x).is_none() {
                             let readable = crate::mem::os_readable(x, PAGE);
                             self.report_error("front end 2: a page to copy into the mirror has no import window and cannot be copied by the CPU", || format!("{x:#x} (run {a:#x}..{b:#x}; readable {readable})"));
@@ -16665,6 +18175,9 @@ impl Exec {
                         }
                         super::fe2::note_memcpy(1);
                         super::fe2::upload_census(x, x + PAGE);
+                        if let Some(g) = cpu_gen {
+                            super::fe2::note_cpu_copy(x, g, &mut self.fe2_cpu.0, &mut self.fe2_cpu.1);
+                        }
                         if self.held {
                             // (Read now: checked when held work settles.)
                             self.held_reads.push((x, PAGE));
@@ -17199,6 +18712,37 @@ impl Exec {
         }
     }
 
+    /// Front end 2's uploads among the prologue's copies recorded as one dispatch of the copy
+    /// kernel (`gpu::upk`), listed in the slot's list (made on first use); the rest stay copies.
+    fn upk_copies(&mut self, pre: vk::CommandBuffer) {
+        let Some((mbuf, _)) = super::resident::mirror_buffer() else { return };
+        let maddr = super::resident::mirror_address();
+        if maddr == 0 {
+            return;
+        }
+        let s = &mut self.slots[self.cur];
+        if s.upk_list.is_none() {
+            // (From the lists made ahead in the boot with AMD on Linux, `DS_UPK_RESERVE`: a slot's
+            // first list is otherwise a new buffer in play, 9 a walk at the standard save.)
+            match take_reserved(&UPK_RESERVE, reserve_count(&UPK_RESERVE_N, "DS_UPK_RESERVE", 0, 128), || ctx().upload_buffer(super::upk::LIST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)) {
+                Ok((b, _m, ptr)) => {
+                    let a = ctx().buffer_address(b);
+                    if a == 0 {
+                        return;
+                    }
+                    SLOT_MEM[5].fetch_add(super::upk::LIST_BYTES, Ordering::Relaxed);
+                    s.upk_list = Some((b, ptr, a));
+                }
+                Err(e) => {
+                    crate::warn!("gpu[{}]: no list for the copy kernel ({e})", self.name);
+                    return;
+                }
+            }
+        }
+        let Some((_, ptr, a)) = s.upk_list else { return };
+        super::upk::take_and_record(pre, &mut self.pre_copies, mbuf, maddr, ptr, a);
+    }
+
     /// The slot's staging ring for mirror uploads (made on first use).
     fn stage_buffer(&mut self) -> Option<(vk::Buffer, *mut u8)> {
         let s = &mut self.slots[self.cur];
@@ -17484,6 +19028,8 @@ impl Exec {
         let zk = v == 0 && super::zk::on() && !self.batch_c && super::zk::eligible(base, len);
         let dst0 = if zk { ctx().buffer_address(buffer) } else { 0 };
         let mut zk_pipe = None;
+        // (Every part's guest stores left to the zero-store kernel.)
+        let mut all_zk = dst0 != 0;
         let mut store = |x: u64, e: u64| {
             if dst0 != 0 {
                 if let Some(p) = super::zk::record_store(cmd, dst0 + (x - start), x, e - x) {
@@ -17491,6 +19037,7 @@ impl Exec {
                     return;
                 }
             }
+            all_zk = false;
             unsafe { ctx().device.cmd_fill_buffer(cmd, buffer, x - start, e - x, v) };
             super::zk::clear(cmd, x, e - x);
         };
@@ -17520,7 +19067,8 @@ impl Exec {
         // Front end 2: the mirror too (its later write-back of dwords marked
         // before the fill copies the filled values).
         if super::fe2::on() && super::fe2::in_span(base, len) {
-            if let (Some((m, _)), Ok(())) = (super::resident::mirror_buffer(), super::resident::back(base & !4095, (base + len).next_multiple_of(4096) - (base & !4095))) {
+            let (b0, b1) = (base & !4095, (base + len).next_multiple_of(4096));
+            if let (Some((m, _)), Ok(())) = (super::resident::mirror_buffer(), super::resident::back(b0, b1 - b0)) {
                 unsafe { ctx().device.cmd_fill_buffer(self.cmd(), m, base - super::resident::MIRROR_BASE, len, v) };
             }
             if seg_stamps() {
@@ -18078,6 +19626,11 @@ impl Exec {
         self.recording || self.last_seq > done_seq()
     }
 
+    /// Whether every batch this queue submitted has completed (the GPU has none of its work).
+    pub fn submitted_done(&self) -> bool {
+        self.last_seq <= done_seq()
+    }
+
     /// GetLodStats with statistics measured by the GPU (`tune lod_stats 3`):
     /// after the work recorded so far, copies the counters into readback
     /// slot `slot` and, with `reset`, starts them again (no bank sampled).
@@ -18143,7 +19696,8 @@ impl Exec {
         }
         if self.recording {
             self.actions.push(f);
-            let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            self.actions_write |= write.is_some();
+            let note_gate = note_gate_read();
             self.submit_for("effect");
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
@@ -18153,17 +19707,18 @@ impl Exec {
                     CP_WRITES.note(self.last_seq, w);
                 }
                 self.inflight.insert(self.last_seq, w.0, w.1);
-                self.own_gen += 1;
                 self.clean_evict(std::iter::once(w));
             }
             drop(note_gate);
             Some(self.last_seq)
         } else if self.last_seq > done_seq() {
-            let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            let note_gate = note_gate_read();
             let seq = push_batch(vk::Fence::null(), vk::QueryPool::null(), vk::QueryPool::null(), vec![f], Vec::new(), Vec::new(), &self.name, Vec::new(), [0; OPS], Vec::new(), None, false, None, |_| None);
             self.last_seq = seq;
             self.last_action_seq = seq;
-            self.cpu_action_seq = seq;
+            if write.is_some() {
+                self.cpu_action_seq = seq;
+            }
             if let Some(w) = write {
                 journal_note_one(w, &self.name);
                 INFLIGHT.note(seq, w);
@@ -18172,7 +19727,6 @@ impl Exec {
                     CP_WRITES.note(seq, w);
                 }
                 self.inflight.insert(seq, w.0, w.1);
-                self.own_gen += 1;
                 self.clean_evict(std::iter::once(w));
             }
             drop(note_gate);
@@ -18294,6 +19848,23 @@ impl Exec {
     /// arguments): completes this queue's work writing into `reads` and
     /// waits for any queue's unfinished batch that does. Returns whether
     /// it waited (memory may have changed).
+    /// The texture sync memo's tag now: the in-flight notes' count (this executor's own writes
+    /// are checked against the memo's ranges instead, `tex_fresh`: a generation of its own
+    /// writes in the tag moved at nearly every draw, and emptied the memo at 0.65M of 1.43M
+    /// texture syncs, desktop 2026-12-09).
+    #[inline]
+    pub(super) fn tex_tag(&self) -> u64 {
+        INFLIGHT.notes.load(Ordering::Acquire)
+    }
+
+    /// Whether the texture sync memo holds range `r` now (under the tag already checked): while
+    /// this batch's pending writes do not overlap it (the closed batches' are not looked at, as
+    /// `sync_textures`' check does not).
+    #[inline]
+    pub(super) fn tex_fresh(&self, r: &(u64, u64)) -> bool {
+        self.tex_clean.contains(r) && !self.pending.overlaps(r.0, r.1)
+    }
+
     /// Waits for GPU writes into the guest memory of textures a stage samples
     /// (they may be uploaded from it now). A coarse bound is checked first;
     /// only textures it finds written are looked at closely: images the GPU
@@ -18315,16 +19886,16 @@ impl Exec {
             let coarse: Vec<(u64, u64)> = textures.iter().map(|x| x.0).collect();
             return self.sync_for(&coarse, why);
         }
-        // Ranges found unwritten stay so until this executor's writes or any
-        // queue's in-flight writes grow (`own_gen`, the in-flight notes):
-        // consecutive commands mostly sample the same textures, and each
-        // check of the in-flight writes takes their log's lock.
-        let tag = [self.own_gen, INFLIGHT.notes.load(Ordering::Acquire)];
+        // Ranges found unwritten stay so until any queue's in-flight writes grow (the in-flight
+        // notes): consecutive commands mostly sample the same textures, and each check of the
+        // in-flight writes takes their log's lock. This executor's own writes do not empty it:
+        // its ranges are checked against the pending ones (`tex_fresh`).
+        let tag = self.tex_tag();
         if tag != self.tex_clean_tag {
             self.tex_clean.clear();
             self.tex_clean_tag = tag;
         }
-        if textures.iter().all(|(r, _)| self.tex_clean.contains(r)) {
+        if textures.iter().all(|(r, _)| self.tex_fresh(r)) {
             return false;
         }
         let done = done_seq();
@@ -18332,12 +19903,12 @@ impl Exec {
         let written = |s: &Self, r: (u64, u64)| s.pending.overlaps(r.0, r.1) || s.inflight.latest(&[r], done).is_some() || INFLIGHT.latest(&[r]).is_some();
         let mut hit: Vec<&super::desc::Tsharp> = Vec::new();
         for (r, t) in textures {
-            if self.tex_clean.contains(r) {
+            if self.tex_fresh(r) {
                 continue;
             }
             if written(self, *r) {
                 hit.push(t);
-            } else if self.tex_clean.len() < 4096 && INFLIGHT.notes_settled(tag[1]) {
+            } else if self.tex_clean.len() < 4096 && INFLIGHT.notes_settled(tag) {
                 self.tex_clean.insert(*r);
             }
         }
@@ -18358,7 +19929,7 @@ impl Exec {
                 continue;
             }
             let (first, last) = (a >> CLEAN_SHIFT, (a + n - 1) >> CLEAN_SHIFT);
-            if last - first >= CLEAN_SLOTS as u64 {
+            if last - first >= CLEAN_BIG {
                 // A large write: the entries inside it (with `tune lane`; before, the whole memo,
                 // and the title's per-item culls write their 112 MiB output in every dispatch,
                 // so a worker's memo was empty after each one, 2026-11-16 night). Once per batch:
@@ -18534,7 +20105,7 @@ impl Exec {
         } else {
             None
         };
-        let waited = self.sync_for_reads(reads);
+        let waited = self.sync_for_reads(reads, why);
         let mut tp = self.sync_t;
         if tp != 0 {
             sync_parts_call();
@@ -18582,8 +20153,14 @@ impl Exec {
         let c = ctx();
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         if !self.pre_open {
+            let tb = super::timeline::on().then(std::time::Instant::now);
             unsafe {
                 c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            }
+            if let Some(tb) = tb {
+                super::hitch::note_since(super::hitch::Kind::Mirror, tb, || "a batch prologue's command buffer begun".into());
+            }
+            unsafe {
                 if bq != vk::QueryPool::null() && gpu_qresets() {
                     c.device.cmd_reset_query_pool(pre, bq, BQ_PRE, 2);
                 }
@@ -18613,6 +20190,20 @@ impl Exec {
     }
 
     /// Whether `sync_for_reads` would wait.
+    /// Whether indirect arguments in `r` are better read by the GPU (as
+    /// `dispatch_gpu_indirect` decides): GPU work or a deferred CP write
+    /// still writes them, or a parallel worker records (the run's earlier
+    /// chunks are not submitted yet; the GPU reads them in order).
+    pub fn args_pending(&mut self, r: &[(u64, u64)]) -> bool {
+        self.deferred || self.overlaps_pending(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some()
+    }
+
+    /// Whether GPU work or a deferred CP write still writes `r` (`args_pending` without its
+    /// parallel-worker case: where the run's planning waited for them, they are readable).
+    pub fn args_written(&mut self, r: &[(u64, u64)]) -> bool {
+        self.overlaps_pending(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some()
+    }
+
     fn would_wait(&mut self, reads: &[(u64, u64)]) -> bool {
         self.overlaps_pending(reads) || INFLIGHT.latest(reads).is_some_and(|s| s > done_seq())
     }
@@ -18620,7 +20211,7 @@ impl Exec {
     /// Waits until GPU work writing `reads` completed (homes copied back,
     /// this queue's batch submitted, other queues' batches done): when it
     /// waited, since when.
-    pub fn sync_for_reads(&mut self, reads: &[(u64, u64)]) -> Option<std::time::Instant> {
+    pub fn sync_for_reads(&mut self, reads: &[(u64, u64)], why: usize) -> Option<std::time::Instant> {
         let mut tp = std::mem::take(&mut self.sync_t);
         // Words a copy recorded earlier leaves there were read as forwarded
         // (`gpu::forward`): the copy need not complete first.
@@ -18797,8 +20388,21 @@ impl Exec {
         }
         lap(1, &mut t);
         sync_part(5, &mut tp);
+        // (A compute queue's stage reads of copies already landed: `forward::enable_compute`.)
+        let landed = |reads: &[(u64, u64)]| {
+            why != SYNC_CP && super::forward::compute_reader() && {
+                let done = done_seq();
+                let mut busy = Vec::new();
+                for &r in reads {
+                    if INFLIGHT.latest(&[r]).is_some_and(|x| x > done) {
+                        busy.push(r);
+                    }
+                }
+                super::forward::landed(&busy)
+            }
+        };
         if let Some(s) = INFLIGHT.latest(reads) {
-            if s > done_seq() {
+            if s > done_seq() && !landed(reads) {
                 waited.get_or_insert_with(std::time::Instant::now);
                 FOREIGN_WAITS.fetch_add(1, Ordering::Relaxed);
                 let tw = super::timeline::wait_start();
@@ -18857,7 +20461,6 @@ impl Exec {
             super::hscensus::wrote(a, n, self.hs_seg, self.noting);
         }
         self.note_since(a, n);
-        self.own_gen += 1;
         self.clean_evict(std::iter::once((a, n)));
         if verify::enabled() {
             self.pending_log.push((a, n));
@@ -18899,7 +20502,10 @@ impl Exec {
         }
         watch_note(|| format!("{} CP write {:x?}", self.name, &data[..data.len().min(8)]), a, 4 * data.len() as u64);
         let bytes = 4 * data.len() as u64;
-        if bytes == 0 || bytes > 65536 || a % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) || super::homes::overlaps(a, bytes) {
+        if bytes == 0 || bytes > 65536 || a % 4 != 0 || DEVICE_LOST.load(Ordering::Relaxed) {
+            return false;
+        }
+        if super::homes::overlaps(a, bytes) {
             return false;
         }
         if super::census::on() {
@@ -18914,11 +20520,14 @@ impl Exec {
         // Mirror mode: the target pages become host class first (imported
         // exactly, written in place: `resident::host_for_cp`).
         super::resident::host_for_cp(a, bytes);
-        let Some((buffer, start, _)) = span(a, bytes) else { return false };
+        let Some((buffer, start, _)) = span(a, bytes).or_else(|| cp_write_import(a, bytes)) else {
+            return false;
+        };
         // CPU-side writes deferred into the recording batch run after it
         // completes: this one would pass them. Earlier batches' run before
-        // the batch holding this one is submitted.
-        if !self.actions.is_empty() {
+        // the batch holding this one is submitted. (Effects that write no guest
+        // memory, a flip's commit, order nothing: `actions_write`.)
+        if self.actions_write {
             self.submit_for("effect order");
         }
         let cpu = self.cpu_action_seq.max(self.cpu_dep_seq);
@@ -19125,7 +20734,18 @@ impl Exec {
     /// waits for one of its labels, or the batch has recorded for `tune
     /// label_latency`.
     pub fn submit_requested(&self) -> bool {
-        self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.begun_at.elapsed() > super::tune::label_latency())
+        self.recording && !self.pending_promises.is_empty() && (self.submit_request.load(Ordering::Relaxed) || self.past_label_latency())
+    }
+
+    /// The recording batch has recorded for `tune label_latency`. (By the TSC where its rate
+    /// is known: asked at every packet while the batch holds label writes, the clock's vDSO
+    /// read there was ~1% of the graphics CP's samples, P78 2026-12-02.)
+    #[inline]
+    fn past_label_latency(&self) -> bool {
+        match label_latency_ticks() {
+            0 => self.begun_at.elapsed() > super::tune::label_latency(),
+            ticks => unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(self.begun_tsc) > ticks,
+        }
     }
 
     /// Held past a run: whether another queue waits for a label of a batch
@@ -20121,6 +21741,7 @@ impl Exec {
         self.held_reads.clear();
         self.held_kinds.clear();
         self.held_keys.clear();
+        self.held_stores.clear();
         self.held_extra.clear();
     }
 
@@ -20156,6 +21777,7 @@ impl Exec {
         self.held_reads.clear();
         self.held_kinds.clear();
         self.held_keys.clear();
+        self.held_stores.clear();
         self.held_extra.clear();
         self.repair = false;
         self.past_stale.clear();
@@ -20172,6 +21794,7 @@ impl Exec {
         self.held_clears.clear();
         self.held_over.clear();
         self.held_keys.clear();
+        self.held_stores.clear();
         self.held_extra.clear();
         self.past_stale.clear();
         self.past_stale_err = false;
@@ -20359,6 +21982,13 @@ impl Exec {
         keys.iter().any(|k| self.held_clears.contains_key(k) || self.held_over.contains(k))
     }
 
+    /// Whether the images at an address a held batch bound a storage image of from the memo
+    /// changed since (`held_storage_mode`): an image made or replaced there could read its marks
+    /// (the stretch is dropped).
+    pub fn held_stores_moved(&self) -> bool {
+        self.held_stores.iter().any(|&(base, g)| super::images::base_gen_now(base) != g)
+    }
+
     /// Stops recording into held batches (`Cp::held_stop`).
     pub fn stop_held(&mut self, why: &'static str) {
         self.stop(why);
@@ -20442,8 +22072,8 @@ impl Exec {
             }
             let (cmd, fence, queries, bq) = (self.slots[b.slot].cmd, self.slots[b.slot].fence, self.slots[b.slot].queries, self.slots[b.slot].bq);
             let name = self.name.clone();
-            let (pre, copy_wait) = (b.pre, b.copy_wait);
-            note_copy_waits(false, copy_wait);
+            let (pre, copy_wait, xpre) = (b.pre, b.copy_wait, b.xpre);
+            note_copy_waits(xpre.is_some(), copy_wait);
             let reset = self.slot_reset(b.slot);
             let own = b.mm_own;
             // Front end 2: the words its uploads touch, before it can run.
@@ -20457,6 +22087,7 @@ impl Exec {
                 }
             }
             let lists = b.lists;
+            let upload_ticket = b.upload_ticket;
             let on_c = b.on_c;
             // (Its wait for an earlier batch's CPU effects, on the GPU: as
             // `submit_for` registers it.)
@@ -20482,7 +22113,7 @@ impl Exec {
                 (b.xq.0, b.xq.1)
             };
             let xq = xq_tracking().then_some(XqBatch { compute: self.xq_c, on_c, acb: acb_id(&self.name), writes: &b.writes, ups: &b.fe2_up, dep: xdep, why: xwhy, images: b.xq.2, pre_on_c });
-            let note_gate = super::fe2::c4_on().then(|| NOTE_GATE.read_recursive());
+            let note_gate = note_gate_read();
             let mut acts: Vec<Action> = b.eager_action.into_iter().collect();
             // (Its write-backs without an import: stored first, `fe2::store_fallback`.)
             let fb_id = b.fallback.map(|f| {
@@ -20495,12 +22126,19 @@ impl Exec {
                 let (up, gens) = (b.fe2_up.clone(), self.fe2_gens.clone());
                 acts.push(Box::new(move || super::fe2::uploaded(&up, &gens, fe2_ep)));
             }
+            let cpu_up = b.fe2_cpu;
+            let cpu_up = if pre_on_c && !cpu_up.0.is_empty() {
+                acts.push(Box::new(move || super::fe2::uploaded_cpu(&cpu_up.0, &cpu_up.1, cpu_up.2)));
+                None
+            } else {
+                Some(cpu_up)
+            };
             let seq = push_batch(fence, queries, bq, acts, b.checks, b.shaders, &self.name, Vec::new(), b.ops, b.segs, reset, on_c, xq, move |_| {
                 if DEVICE_LOST.load(Ordering::Relaxed) {
                     return None;
                 }
                 // (Deferred recording: `submit_specs` plays the lists.)
-                Some(SubmitSpec { xpre: None, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name })
+                Some(SubmitSpec { xpre, pre, cmd, lists, wait: copy_wait, on_c, pre_on_c, xwait: 0, cpu_wait, name, urgent: false, upload_ticket })
             });
             if !b.watch_tags.is_empty() {
                 crate::info!("watch batch #{seq} [{}] (closed): {}", self.name, b.watch_tags.join("; "));
@@ -20519,6 +22157,9 @@ impl Exec {
             }
             if !b.fe2_up.is_empty() && !pre_on_c {
                 super::fe2::uploaded(&b.fe2_up, &self.fe2_gens, fe2_ep);
+            }
+            if let Some((up, gens, ep)) = cpu_up.filter(|c| !c.0.is_empty()) {
+                super::fe2::uploaded_cpu(&up, &gens, ep);
             }
             if !b.fe2_spans.is_empty() {
                 note_span_uses(&b.fe2_spans, seq);
@@ -20552,7 +22193,6 @@ impl Exec {
             for (a, v, n) in b.promises {
                 super::cp::promise(seq, a, v, n, false, self.promise_view());
             }
-            self.own_gen += 1;
             self.clean_evict(b.writes.iter());
             self.last_seq = seq;
             last = Some(seq);
@@ -20649,8 +22289,10 @@ impl Exec {
         let only = self.bind_only.take();
         let items = if only.is_some() { std::mem::take(&mut self.bind_items) } else { Vec::new() };
         // What the preparation found (its own block, shared with its cache
-        // entry), apart from the SGPR data written below.
-        let found = p.found.clone();
+        // entry), apart from the SGPR data written below. Borrowed, not cloned: the clone and
+        // its drop were an atomic each on a count every thread binding that stage shares,
+        // ~2.5% of the graphics CP's time at a Boletarian Palace save (2026-11-29).
+        let found = &*p.found;
         let facts = super::record_opts::static_bind().then_some(found.tr.binding_facts);
         if self.held {
             self.held_reads.extend_from_slice(&found.reads);
@@ -21198,6 +22840,8 @@ impl Exec {
             return Ok(bound);
         }
         let gens = bind_gens();
+        // (Held storage bindings from the memo: `held_storage_mode`.)
+        let mut stores: Vec<(u64, u32)> = Vec::new();
         // Sampled images and samplers from this thread's memos when every
         // one of them is there (no lock); else one image-cache lock for all.
         // Into the recycled vectors (only images and samplers fill them).
@@ -21208,7 +22852,7 @@ impl Exec {
                     (BindingKind::Image(i) | BindingKind::ImageAlt(i), Some(Resolved::Image(t))) if !d3or2d_bound(&found.tr.spec, b.kind, i, t) => {
                         bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: vk::ImageView::null(), image_layout: vk::ImageLayout::GENERAL }));
                     }
-                    (BindingKind::Image(_) | BindingKind::ImageAlt(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, frame) {
+                    (BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::CubeFaces(_), Some(Resolved::Image(t))) => match super::images::view_hit(t, frame, bound_view_type(&found.tr.spec, b, t)) {
                         Some((view, image)) => {
                             bound.imgs.push((b.binding, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
                             bound.images.push(image);
@@ -21228,6 +22872,38 @@ impl Exec {
                             break;
                         }
                     },
+                    // Held batches (`held_storage_mode`): one alone at its address from the
+                    // memo, the address's generation kept for the stretch's settling.
+                    (BindingKind::StorageImage(_), Some(Resolved::Image(t)))
+                        if self.held && match held_storage_mode() { 1 => self.past && !self.past_grow, 2 => self.past, _ => false } =>
+                    {
+                        match super::images::storage_hit_alone(t, frame, bound_view_type(&found.tr.spec, b, t)) {
+                            Some((view, image, g)) => {
+                                bound.imgs.push((b.binding, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
+                                bound.images.push(image);
+                                bound.stored.push(image);
+                                stores.push((t.base, g));
+                            }
+                            None => {
+                                all = false;
+                                break;
+                            }
+                        }
+                    }
+                    // Storage images from the thread's storage memo, marked written as the
+                    // locked binding marks them (`images::storage_hit`). Not in held batches:
+                    // the binding stops them (below).
+                    (BindingKind::StorageImage(_), Some(Resolved::Image(t))) if !self.held => match super::images::storage_hit(t, frame, bound_view_type(&found.tr.spec, b, t)) {
+                        Some((view, image)) => {
+                            bound.imgs.push((b.binding, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
+                            bound.images.push(image);
+                            bound.stored.push(image);
+                        }
+                        None => {
+                            all = false;
+                            break;
+                        }
+                    },
                     (BindingKind::CubeFaces(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_), _) => {
                         all = false;
                         break;
@@ -21237,8 +22913,14 @@ impl Exec {
             }
             all
         };
-        self.bind_note = Some((gens, memo));
+        // (A stage with storage images is not one a buffer-delta draw takes over: its reuse
+        // copies no `stored` and marks nothing.)
+        self.bind_note = Some((gens, memo && bound.stored.is_empty()));
         if memo {
+            if !stores.is_empty() {
+                HELD_STORES.fetch_add(stores.len() as u64, Ordering::Relaxed);
+                self.held_stores.extend_from_slice(&stores);
+            }
             return Ok(bound);
         }
         // Held batches: a storage image's binding marks it written in the
@@ -21265,11 +22947,7 @@ impl Exec {
                         let storage = matches!(b.kind, BindingKind::StorageImage(_));
                         // (A translation keyed by its instructions' dimension, `shaders::d2_resources`:
                         // the view its variable takes.)
-                        let want = if matches!(b.kind, BindingKind::CubeFaces(_)) { Some(vk::ImageViewType::TYPE_2D_ARRAY) } else { match b.kind_resource().and_then(|i| found.tr.spec.resources.get(i)) {
-                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2Array, .. }) if t.ty == 9 => Some(vk::ImageViewType::TYPE_2D_ARRAY),
-                            Some(rdna::translate::ResSpec::Image { dim: rdna::translate::ImageDim::D2, .. }) if t.ty == 13 => Some(vk::ImageViewType::TYPE_2D),
-                            _ => None,
-                        } };
+                        let want = bound_view_type(&found.tr.spec, b, t);
                         let (view, image) = im.view_as(t, storage, frame, want)?;
                         let ty = if storage { vk::DescriptorType::STORAGE_IMAGE } else { vk::DescriptorType::SAMPLED_IMAGE };
                         bound.imgs.push((b.binding, ty, vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }));
@@ -22123,7 +23801,6 @@ impl Exec {
             self.dispatched = true;
         }
         if repeat {
-            self.own_gen += 1;
             self.clean_evict(j.writes.iter().copied());
             for &(b, n) in &j.writes {
                 super::forward::written(b, n);
@@ -22240,8 +23917,10 @@ impl Exec {
     fn cs_kind(&self, indirect: bool) -> usize {
         // Indirect dispatches whose arguments the CPU read profile as such.
         let indirect = indirect || CPU_INDIRECT.with(|c| c.get());
+        // (By queue, its parallel workers' with it: before 2026-12-09 the compute queues'
+        // workers counted as graphics workers, their names not parsed for `alt_id`.)
         indirect as usize
-            + if self.name == "gpu-acb0x50" {
+            + if self.alt_id == 0x50 {
                 6
             } else if self.alt_id != 0 {
                 2
@@ -22314,7 +23993,7 @@ impl Exec {
         }
         // Phase times only when profiling (a clock read costs ~20 ns); the
         // total always (slow dispatches are reported).
-        let t_start = super::record_opts::Timer::start();
+        let t_start = super::record_opts::Timer::fast();
         self.fe2_min_want = u32::MAX;
         let t0 = profiling().then(std::time::Instant::now);
         let since = |t0: Option<std::time::Instant>| t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -22615,7 +24294,8 @@ impl Exec {
             if let Some(c) = self.sync_culprit.take() {
                 explain_wait(&self.name, c, &[&p]);
             }
-            READ_WAIT_WORDS[if shaders::words_unchanged(&p) { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            let same = shaders::words_unchanged(&p);
+            READ_WAIT_WORDS[if same { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             p = match lod_measure {
                 true => shaders::with_lod_stats(|| shaders::prepare_compute(cp, wave64))?,
                 false => shaders::prepare_compute(cp, wave64)?,
@@ -22710,6 +24390,22 @@ impl Exec {
         // updates, `tune copy_update`, they were level under front end 2 and
         // had corrupted meshes during loads: removed on 2026-11-01.)
         let forward_here = super::tune::forward_copies() && (!self.deferred || self.past_grow || (self.past && super::forward::held())) && indirect.is_none() && self.name == "gpu-gfx" && !super::resident::mirror_mode();
+        // `DS_COPY_SKIP=1` (`forward::skip_on`): a copy whose words memory already holds, nothing
+        // earlier in program order still to write its destination (this executor neither held
+        // nor past a parallel run: earlier work is in its pending writes or in flight), is left
+        // out; otherwise its words go on to the forwarding below.
+        let mut pre_forward: Option<(u64, Vec<u32>, super::forward::Inputs)> = None;
+        if forward_here && super::forward::skip_on() && !self.deferred && !self.held && !self.past && !super::forward::held() && super::forward::is_copy_kernel(&p) {
+            let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
+            if let Some((base, words, from)) = super::forward::compute(&p, groups, local, &busy) {
+                let n = 4 * words.len() as u64;
+                let dst_busy = busy(&[(base, n)]) || super::homes::overlaps(base, n) || self.resident.iter().any(|s| s.guest < base + n && base < s.guest + s.range) || super::forward::overlaps_entries(base, n);
+                if !dst_busy && super::forward::holds(base, &words) {
+                    return Ok(());
+                }
+                pre_forward = Some((base, words, from));
+            }
+        }
         // Diagnosis (`DS_FE2_CHECK_COPIES=1`): a copy kernel's dispatch on a
         // queue whose copies are not forwarded (compute queues, the graphics
         // queue's workers) is checked once its batch completed against the
@@ -22953,7 +24649,9 @@ impl Exec {
                     im.note_overwrites(&sized_here);
                     im.note_meta_fill(base, len, v);
                 }
-                None => im.note_writes(&writes_here, &sized_here),
+                None => {
+                    im.note_writes(&writes_here, &sized_here);
+                }
             });
         }
         lap.mark(9);
@@ -23483,7 +25181,6 @@ impl Exec {
         lap.mark(14);
         if repeat {
             // This batch's own record of them still: it may have begun since.
-            self.own_gen += 1;
             self.clean_evict(writes_here.iter().copied());
             for &(b, n) in &writes_here {
                 super::forward::written(b, n);
@@ -23537,7 +25234,12 @@ impl Exec {
         }
         if forward_here {
             let busy = |r: &[(u64, u64)]| self.overlaps_pending_ro(r) || INFLIGHT.latest(r).is_some() || CP_WRITES.latest(r).is_some();
-            let computed = super::forward::compute(&p, groups, local, busy);
+            let computed = match pre_forward.take() {
+                // (Computed before the binding, `DS_COPY_SKIP`: its inputs checked again.)
+                Some(x) if !busy(&x.2.ranges()) => Some(x),
+                Some(_) => None,
+                None => super::forward::compute(&p, groups, local, &busy),
+            };
             if let Some((base, words, from)) = computed {
                 // (Diagnostics: how this dispatch bound the destination.)
                 let how = match bound.shadows.iter().find(|s| s.guest <= base && base < s.guest + s.range) {
@@ -23564,16 +25266,16 @@ impl Exec {
         }
         if laps() {
             if first {
-                CS_STEPS_FIRST[kind][CS_STEP_COUNT].fetch_add(1, Ordering::Relaxed);
+                lap_add(&CS_STEPS_FIRST[kind][CS_STEP_COUNT], 1);
             } else {
-                CS_STEPS[kind][CS_STEP_COUNT].fetch_add(1, Ordering::Relaxed);
+                lap_add(&CS_STEPS[kind][CS_STEP_COUNT], 1);
             }
             if kind == 0 && super::forward::is_copy_kernel(&p) {
                 let a = &COPY_STEPS[first as usize];
                 for (k, c) in a[..CS_STEP_COUNT].iter().enumerate() {
-                    c.fetch_add(lap.local[k], Ordering::Relaxed);
+                    lap_add(c, lap.local[k]);
                 }
-                a[CS_STEP_COUNT].fetch_add(1, Ordering::Relaxed);
+                lap_add(&a[CS_STEP_COUNT], 1);
             }
             lap.slow(&self.name, || format!("cs {:#x}{}{}", p.addr, if indirect.is_some() { " indirect" } else { "" }, if first { ", first of its batch" } else { "" }));
         }
@@ -23670,7 +25372,7 @@ pub fn status() -> String {
         },
         GPU_CP_WRITES.load(Ordering::Relaxed),
         super::cp::TS_CPU.load(Ordering::Relaxed),
-        GPU_CP_REFUSED.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
+        GPU_CP_REFUSED.iter().chain(CP_WRITE_IMPORTS.iter()).map(|c| c.load(Ordering::Relaxed)).collect::<Vec<u64>>(),
         SHADOWED.load(Ordering::Relaxed),
         SHADOW_FULL.load(Ordering::Relaxed),
         SHADOWS_REUSED.load(Ordering::Relaxed),
@@ -23808,10 +25510,14 @@ pub fn status() -> String {
         + &super::vk::defer::status()
         + &super::pcache::status()
         + &super::trcache::status()
+        + &format!("    {}
+", super::shaders::spirv_status())
         + &super::images::scrub_status()
         + &super::images::stream_status()
         + &super::resident::back_census_line()
         + &super::resident::back_ahead_line()
+        + &import_ahead_line()
+        + &super::upk::line()
         + &super::homes::status()
         + &super::resident::status()
         + &super::fe2::status()
@@ -23841,7 +25547,7 @@ pub fn status() -> String {
             PRE_REUSED.load(Ordering::Relaxed),
             PRE_FULL.load(Ordering::Relaxed),
             XCOPY[0].load(Ordering::Relaxed),
-            XCOPY[1].load(Ordering::Relaxed) >> 20
+            XCOPY[1].load(Ordering::Relaxed) >> 20,
         )
         + &format!("    {}\n", crate::mem::commit_census())
         + &format!(
@@ -23860,12 +25566,29 @@ pub fn status() -> String {
         + &read_census_line()
         + &audit_line()
         + &format!(
-            "    gpu completion: {} ms waiting for fences, {} ms in actions, {} ms freeing and evicting after them (longest {} ms; dropped imports {} ms); batches waited for past 10 s while other GPU work completed {}\n",
+            "    gpu completion: {} ms waiting for fences, {} ms in actions, {} ms freeing and evicting after them (longest {} ms; dropped imports {} ms); batches waited for past 10 s while other GPU work completed {}; batches ordered after earlier CPU effects {}\n",
             FENCE_NS.load(Ordering::Relaxed) / 1_000_000,
             ACTION_NS.load(Ordering::Relaxed) / 1_000_000,
             REAP_NS[0].load(Ordering::Relaxed) / 1_000_000,
             REAP_NS[1].load(Ordering::Relaxed) / 1_000_000,
             REAP_NS[2].load(Ordering::Relaxed) / 1_000_000,
-            WAIT_EXTENDED.load(Ordering::Relaxed)
+            WAIT_EXTENDED.load(Ordering::Relaxed),
+            CPU_WAITS_GPU.load(Ordering::Relaxed),
         )
+}
+
+/// `tune label_latency` in TSC ticks (0: the TSC's rate unknown; the clock decides).
+#[inline]
+fn label_latency_ticks() -> u64 {
+    // (Windows too where the TSC is invariant, since 2026-12-08: `Instant::now` here was ~0.6% of
+    // the graphics CP's samples on Windows. Linux as before.)
+    static INVARIANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[allow(unused_unsafe)]
+    let invariant = cfg!(target_os = "linux") || *INVARIANT.get_or_init(|| unsafe { core::arch::x86_64::__cpuid(0x80000000).eax >= 0x80000007 && core::arch::x86_64::__cpuid(0x80000007).edx & (1 << 8) != 0 });
+    if invariant {
+        if let Some(hz) = crate::hle::kernel::time::initialized_tsc_hz() {
+            return super::tune::label_latency().as_micros() as u64 * (hz / 1_000_000);
+        }
+    }
+    0
 }

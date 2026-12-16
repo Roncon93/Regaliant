@@ -13,6 +13,9 @@
 # whose hash differs, as it would go without PGO for all of dsport's own code. So train after the
 # version change of a release, not before (0.1.2-0.1.4 and the first 0.1.6 package were built from
 # an earlier version's profile that way, ~7% slower on the 1-1 walk: FINDINGS.md 2026-11-25).
+# 2026-12-05, i9-14900KF + RTX 4090, e2830a6, 1080p Low at the 60 cap, the relay walk, 3 runs each
+# interleaved: the package without PGO 51.0 fps (1% low 25.2), dsport with a profile trained on it
+# 54.4 (28.0), every pair won. (Train with a long relay window: the instrumented build runs ~17 fps.)
 # Note: do not use ErrorActionPreference=Stop here; cargo writes progress to stderr.
 param([Parameter(Mandatory = $true)][ValidateSet('gen', 'merge', 'use')][string]$Step)
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,14 +26,18 @@ $target = 'x86_64-pc-windows-msvc'
 $cargo = Join-Path $PSScriptRoot 'cargo.ps1'
 # Arguments separated by 0x1f: the paths contain a space.
 function Set-Flags([string[]]$flags) { $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f }
-# The dsport program cargo built last with a profile: its fingerprint folder's name (dsport-<hash>,
-# the folder holding bin-dsport), or $null.
+# The dsport program cargo built last with a profile: dsport-<hash> after its unit's folder, or $null.
+# Cargo's older layout names it .fingerprint\dsport-<hash> (holding bin-dsport); cargo 1.100's
+# build-dir layout build\dsport\<hash> (holding fingerprint\bin-dsport). The hash is the same in both
+# and, like the symbols' crate hash, doesn't change with RUSTFLAGS or the cargo profile's name, but
+# does with the packages built together (`-p dsport -p launcher` unifies their dependencies' features).
 function Get-Unit([string]$prof) {
-    $fp = Join-Path $root "target\$target\$prof\.fingerprint"
-    $u = Get-ChildItem $fp -Directory -Filter 'dsport-*' -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName 'bin-dsport') } |
-        Sort-Object { (Get-Item (Join-Path $_.FullName 'bin-dsport')).LastWriteTime } -Descending |
-        Select-Object -First 1
+    $base = Join-Path $root "target\$target\$prof"
+    $units = @(Get-ChildItem (Join-Path $base '.fingerprint') -Directory -Filter 'dsport-*' -ErrorAction SilentlyContinue |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Name; Bin = Join-Path $_.FullName 'bin-dsport' } })
+    $units += @(Get-ChildItem (Join-Path $base 'build\dsport') -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { [pscustomobject]@{ Name = "dsport-$($_.Name)"; Bin = Join-Path $_.FullName 'fingerprint\bin-dsport' } })
+    $u = $units | Where-Object { Test-Path $_.Bin } | Sort-Object { (Get-Item $_.Bin).LastWriteTime } -Descending | Select-Object -First 1
     if ($u) { $u.Name } else { $null }
 }
 function Copy-Build([string]$prof) {

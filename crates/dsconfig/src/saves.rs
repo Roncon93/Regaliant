@@ -29,6 +29,9 @@ pub fn save_name(folder: &str) -> Option<&str> {
 }
 
 fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if !real_dir(dir) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -233,13 +236,13 @@ pub fn misplaced(saves: &Path, title: &str) -> Vec<PathBuf> {
     for e in rd.flatten() {
         let p = e.path();
         let n = e.file_name().to_string_lossy().to_string();
-        if !p.is_dir() || skip(&n) {
+        if !real_dir(&p) || skip(&n) {
             continue;
         }
         if n == USER {
             for u in std::fs::read_dir(&p).into_iter().flatten().flatten() {
                 let un = u.file_name().to_string_lossy().to_string();
-                if u.path().is_dir() && un != title && !skip(&un) && !marked(&u.path()) && holds(&u.path()) {
+                if real_dir(&u.path()) && un != title && !skip(&un) && !marked(&u.path()) && holds(&u.path()) {
                     out.push(u.path());
                 }
             }
