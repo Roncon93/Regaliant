@@ -6,9 +6,11 @@
 
 One PC: Ryzen 9 5900X (12 cores), 32 GB of memory, NVIDIA RTX 4090, Windows 11. Smaller PCs and cards were simulated on it, as below. That shows how much memory the game needs, but not how fast a smaller card is.
 
+For the experimental Linux build: an AMD Ryzen 5 9600X (6 cores), 32 GB of memory, an AMD Radeon RX 9060 XT 16 GB and Bazzite 45 ([results](performance.md)), and one NVIDIA PC.
+
 ## Memory
 
-Measured on that PC: the game reserves about 24 to 32 GB of memory and page file. 32 GB is recommended. In a simulation of a 16 GB PC with Chrome and Discord open, the game kept its frame rate in the tested walks with fighting and reloads. A real 16 GB PC has not been tested. With 16 GB, keep Windows' page file on automatic and about 30 GB free on the system drive.
+Measured on the Windows PC: the game reserves about 24 to 32 GB of memory and page file. 32 GB is recommended. In a simulation of a 16 GB PC with Chrome and Discord open, the game kept its frame rate in the tested walks with fighting and reloads. A real 16 GB PC has not been tested. With 16 GB, keep Windows' page file on automatic and about 30 GB free on the system drive.
 
 ## Graphics card
 
