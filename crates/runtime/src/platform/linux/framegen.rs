@@ -18,7 +18,7 @@ use std::{
 
 #[path = "framegen_constants.rs"]
 mod constants;
-use constants::FrameConstants;
+pub use constants::FrameConstants;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static CHOICE: AtomicU32 = AtomicU32::new(0);

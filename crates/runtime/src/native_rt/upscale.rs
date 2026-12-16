@@ -81,6 +81,8 @@ pub fn choice() -> Choice {
         4 => Choice::Xess,
         _ => match crate::gpu::upscale::choice() {
             crate::gpu::upscale::Kind::Fsr => Choice::Fsr,
+            #[cfg(target_os = "linux")]
+            crate::gpu::upscale::Kind::Fsr4 => Choice::Off,
             crate::gpu::upscale::Kind::Dlss => Choice::Dlss,
             crate::gpu::upscale::Kind::Xess => Choice::Xess,
             crate::gpu::upscale::Kind::Off => Choice::Off,
@@ -102,6 +104,8 @@ pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
         Kind::Fsr => !FAILED[Choice::Fsr as usize].load(Relaxed),
         Kind::Dlss => !FAILED[Choice::Dlss as usize].load(Relaxed) && if known { SL_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_DLSS") && DLSS_FILES.iter().all(|n| lib_dir().join(n).is_file()) },
         Kind::Xess => !FAILED[Choice::Xess as usize].load(Relaxed) && if known { XESS_DEVICE.load(Relaxed) } else { !env_off("DS_NATIVE_XESS") && lib_dir().join("libxess.dll").is_file() },
+        #[cfg(target_os = "linux")]
+        Kind::Fsr4 => false,
         Kind::Off => false,
     }
 }
