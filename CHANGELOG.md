@@ -2,12 +2,36 @@
 
 ## Unreleased
 
+- A steady 60 fps at 1080p with the Low preset in the busiest place tested, the valley view near
+  the start, on Linux with an AMD Ryzen 5 9600X and Radeon RX 9060 XT. The work speeds up the
+  earlier renderer, which Linux still uses. On Windows, where the native renderer draws the game
+  since 0.2.0, it applies with a `DS_RENDERER=main` line in `diagnostics.txt`; there it reached
+  59.8 fps in testing before 0.2.0, on an i9-14900KF and RTX 4090. [Performance](docs/performance.md)
+  says what changed; the [technical pages](docs/technical/README.md) have the details.
+- On Linux without an NVIDIA card, choosing the native renderer (`DS_RENDERER=native`) no longer
+  crashes in the first seconds of play. It stays much slower there than the earlier renderer
+  (about 18 fps against 60 on the test route), so Linux keeps the earlier renderer by default.
+- The earlier renderer translates a frame's drawing commands on several processor cores at once,
+  with less waiting for the graphics card and for memory copies.
 - Detail Distance has a third choice, Short: small distant models fade out sooner, and torches far
   away drop their shadows, so the Nexus holds 60 fps too.
 - New switches in SETTINGS > PC: Contact Shadows, Reflections, Surface Displacement, Wind Animation,
   and Shadow Distance Off. The Low preset turns them off and uses Detail Distance Short.
+- Linux: frames are paced by the display's real refreshes and presented from their own queue, so
+  each frame stays on screen for the same time. Settings tuned on AMD graphics are on by default
+  there.
+- Linux: FSR3 frame generation now works beside the game instead of holding it up. At 1080p with the
+  Low preset, the AMD test PC shows about 116 frames a second on a 120 Hz screen while the game runs
+  at 58 fps; before, the game fell to about 19 fps in the valley. Its bridge library must be rebuilt
+  (`scripts/linux-build-framegen.py`).
+- With the earlier renderer, the character, gates and other movable objects no longer disappear for
+  a single frame, which looked like flickering.
+- Linux: long sessions with many loading screens no longer slow down.
+- Opening a menu no longer causes two short stutters.
 - With Detail Distance on Reduced, the Dragon God no longer turns into a flat red shape or
   disappears.
+- A rare crash while textures were reloaded is fixed.
+- With the frame rate limit off, the menus and splash screens run at full speed instead of 30.
 
 ## 0.2.0
 

@@ -23,16 +23,48 @@ What works:
 - Fullscreen on fractional-scale displays.
 - The full shader-preparation tour.
 - Intro movies at their own 30 fps on any refresh rate.
-- Optional [FSR3 frame generation](docs/linux-frame-generation.md).
+- Optional [FSR3 frame generation](docs/linux-frame-generation.md): about 116 frames a second shown on a 120 Hz screen, at 1080p with the Low preset on the AMD test PC.
+- A steady 60 fps at 1080p with the Low preset on the AMD test PC ([what changed](docs/performance.md)).
 
 Still in progress:
 
-- Frame rate in busy areas.
+- Frame rate on other hardware: the defaults were tuned on AMD graphics.
 - Stutter.
 - Graphical glitches: oversized glows, stray geometry, some black textures.
 - Audio dropouts in long sessions.
 
-Testing so far has been on one NVIDIA PC. The Features, Performance and Known issues sections below describe the Windows build. Not everything there applies to Linux yet.
+Testing so far has been on one NVIDIA PC and one AMD PC. The AMD test PC, which all the Linux frame rates here come from:
+
+| | Linux test PC |
+|---|---|
+| Processor | AMD Ryzen 5 9600X (6 cores, 12 threads) |
+| Graphics card | AMD Radeon RX 9060 XT, 16 GB |
+| Memory | 32 GB |
+| Storage | Crucial T705 2 TB NVMe SSD |
+| System | Bazzite 45 in Steam Game Mode, Linux kernel 7.3.4 |
+| Graphics driver | Mesa RADV 26.2.7 (Vulkan 1.4) |
+| Screen | 4K TV at 120 Hz |
+
+Frame rates on that PC, in frames per second with the 60 fps limit on. The 1% low is the frame rate in the slowest moments. *Valley* is a walk through the start of Boletarian Palace with its wide view over the valley. *Nexus* is a walk into the Nexus' main hall with all its torches.
+
+| Preset | Resolution | Valley: average | Valley: 1% low | Nexus: average | Nexus: 1% low |
+|---|---|---|---|---|---|
+| Low | 1920x1080 | **60.0** | 58.8 | **59.9** | 55.8 |
+| Low | 2560x1440 | 57.2 | 45.9 | 56.3 | 43.9 |
+| Low | 3840x2160 | 37.1 | 30.2 | 35.4 | 29.2 |
+| Medium | 1920x1080 | 57.3 | 43.0 | 50.5 | 34.2 |
+| Medium | 2560x1440 | 51.8 | 38.0 | 44.5 | 31.1 |
+| Medium | 3840x2160 | 34.5 | 27.1 | 30.8 | 24.3 |
+| High | 1920x1080 | 56.6 | 40.6 | 50.5 | 34.5 |
+| High | 2560x1440 | 50.1 | 35.0 | 44.9 | 31.2 |
+| High | 3840x2160 | 33.8 | 25.6 | 30.8 | 24.4 |
+| Ultra | 1920x1080 | 56.4 | 40.1 | 51.2 | 34.0 |
+| Ultra | 2560x1440 | 50.0 | 36.9 | 44.2 | 30.9 |
+| Ultra | 3840x2160 | 33.1 | 26.2 | 30.4 | 24.6 |
+
+The picture is scaled up to the 4K screen by the game itself. The Linux build has no DLSS, FSR or XeSS upscaling, so the resolution (Render Scale) is the setting that plays their part. With frame generation on, Low at 1920x1080 shows about 116 frames a second on the 120 Hz screen, with the game itself at 58. At 2560x1440 it shows about 94, with the game at 47; leave it off at 3840x2160. [Performance](docs/performance.md#frame-rates-at-different-settings) has those results and the ones without the frame limit.
+
+The Features, Performance and Known issues sections below describe the Windows build. Not everything there applies to Linux yet.
 
 ## Features
 
@@ -57,7 +89,7 @@ Testing so far has been on one NVIDIA PC. The Features, Performance and Known is
 
 ## Performance
 
-On the main test PC (Ryzen 9 5900X, RTX 4090) at 1440p with the default settings, the game runs at 45 to 60 fps in most places and 35 to 45 in the busiest ones. Frame generation nearly doubles the frames shown. The processor's single-core speed matters most.
+On the main test PC (Ryzen 9 5900X, RTX 4090) at 1440p with the default settings, the game runs at 45 to 60 fps in most places and 35 to 45 in the busiest ones. Frame generation nearly doubles the frames shown. The processor's single-core speed matters most. On Linux the game still draws with the earlier renderer, which this release speeds up: with the Low preset, a walk through the busiest view near the start holds 60 fps with a Ryzen 5 9600X and a Radeon RX 9060 XT; [Performance](docs/performance.md) says what changed to get there.
 
 Shader preparation happens once. The first time you press Play, the launcher compiles the game's shaders from its files: about 20 minutes on a fast PC, longer on others. After that the game starts right away. After a graphics driver update the launcher compiles them again.
 
@@ -78,7 +110,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.
-- Linux (this fork): a steady frame rate in the busiest places, no graphical glitches, and testing on AMD and Intel graphics.
+- Linux (this fork): no graphical glitches, and testing on more hardware.
 - Mod support: a mods folder whose files the game loads in place of its own, so mods never change your game files.
 - Online play: messages, bloodstains, co-op and invasions through a community server. This is the biggest goal and the furthest off.
 
@@ -89,6 +121,7 @@ Goals, roughly in order. They are aims, not promises or dates.
 - [Settings and saves](docs/settings.md)
 - [System requirements](docs/requirements.md)
 - [How it works](docs/how-it-works.md)
+- [Performance: what changed for a steady 60](docs/performance.md) ([technical pages](docs/technical/README.md))
 - [Building from source](docs/building.md)
 - [License](docs/license.md)
 

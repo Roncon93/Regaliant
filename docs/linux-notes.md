@@ -68,11 +68,15 @@ must create devices with matching features even when preparation pins TAA and di
 
 ## Recording and frame-generation boundaries
 
-`DS_PAR_WHOLE_RUN=1` is off and must remain off: moving scenes showed flicker, green shapes
+`DS_PAR_WHOLE_RUN=1` is on by default with AMD graphics only (off with FG), since the fix of the
+pending clears a compute queue's run took (`Cp::par_plan`; one audit this note asked for): seven
+walks on the AMD test PC had no large one-frame change but scenery, fire and enemies crossing the
+view (`DS_FRAME_WATCH=2`, its saved pictures checked). Elsewhere it is
+off and must remain off until checked: before that fix, moving scenes showed flicker, green shapes
 and black pops despite plausible boundary PNGs and some faster timings. The experiment hands
 the first synchronization-free PM4 chunk to a worker and records primary batches concurrently
-in submission order. It still has an unresolved state/resource handoff error. Command-coverage
-tests alone do not establish correctness. Before revisiting it, audit pending clears, prior
+in submission order. It may still have another state/resource handoff error. Command-coverage
+tests alone do not establish correctness. Before turning it on elsewhere, audit prior
 label-only batches, FE2 visibility, end-state validation and speculative replay, then inspect
 moving gameplay with validation. FG rejects this mode.
 

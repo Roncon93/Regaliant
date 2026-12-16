@@ -1,9 +1,10 @@
 # Experimental Linux frame generation
 
-Native FSR3 interpolation is optional and off by default. Context creation and generated
-frames have been exercised, but visual quality and pacing remain experimental. It does not
-enable an upscaler or change the game's render resolution. Whole-run recording
-(`DS_PAR_WHOLE_RUN=1`) is incompatible and remains off because it draws incorrectly.
+Native FSR3 interpolation is optional and off by default. It shows one made-up frame between each
+two of the game's own, so it needs a display that refreshes faster than the game runs: at 120 Hz a
+game at 60 fps shows about 120 frames a second ([measurements](performance.md#frame-rates-at-different-settings)).
+It does not enable an upscaler or change the game's render resolution. Whole-run recording
+(`DS_PAR_WHOLE_RUN=1`) is incompatible with it and turns off while it is on.
 
 ## Backend and build
 
@@ -35,7 +36,8 @@ with thermal pauses. It uses the shared CPU-work lock, nice 10 and limited worke
 and intermediates stay under `local-data/linux-port/fsr-framegen/`; libraries, license and
 provenance go beside the runtime in `target/release/upscalers/`. Preserve that directory
 when copying the runtime. `--bridge-only` updates just the bridge/input shader against an
-existing SDK build. The current bridge ABI is 2.
+existing SDK build. The current bridge ABI is 3; a runtime and a bridge of different ABIs do not
+work together, so rebuild both.
 
 Without an environment override, **PC settings → Graphics → Frame Generation → FSR3 2x**
 saves the choice. This replaces the unsupported Linux HDR row. `DS_FRAME_GENERATION=off`
@@ -69,14 +71,23 @@ and copies that result to a private HUDless image. The ordinary composite then o
 it with the original scene and UI. Both use the title's filtering and SDR transfer function,
 including its A2B10G10R10 output. The presenter copies final colour separately. This costs
 one fullscreen draw and a copy; translucent and world-anchored UI still need visual review.
+The final, HUDless and generated images are A2B10G10R10 when the title's output has 8 or 10 bits a
+channel (RGBA16F otherwise): half the memory traffic of 16-bit floats, and exact, since the SDK
+writes only 0 or 1 into the two alpha bits.
+
+From 1440 output lines up, optical flow runs on a copy of the HUDless picture at half the width and
+height (`framegen_half.comp`), and the interpolation scales its vectors up. At 3840x2160 that took
+the flow from 3.1 ms of GPU time to 1.3 ms on the AMD test PC. Optical flow only fills in what the title's own
+motion vectors miss (particles, shadows, reflections). `DS_FG_FLOW=1` to `4` names the divisor.
 
 Snapshots follow guest command order and pair with the actual displayed image. Deferred
 callbacks use the command buffer passed at playback, not a speculative captured buffer.
 Depth copies go through a device-local buffer to preserve bits without an invalid
 depth-to-colour image copy. UI composite draws bypass delta/repeat batching; held speculative
 recording stops at capture hooks. Snapshots are retained through the interpolation fence.
-The SDK dispatches on the existing graphics queue and waits before presenting its output.
-Guest flips, completion labels and simulation ticks are unchanged.
+The SDK's work runs on a second queue of the compute family that presents, beside the game's next
+frame; without such a queue it runs on the graphics queue. Guest flips, completion labels and
+simulation ticks are unchanged.
 
 The captured motion can contain undefined previous positions. Before SDK dilation, a separate
 adapter preserves every valid vector and repairs only non-finite or greater-than-one-UV
@@ -94,13 +105,29 @@ remain allocated until exit when disabled; device/SDK failures disable further g
 
 ## Pacing and acceptance
 
-On 60 Hz FIFO, the presenter schedules 30 real plus 30 generated frames with display
-backpressure. It cannot show 48 real plus 48 generated frames on a 60 Hz display. At
-120/144 Hz it schedules at most twice the incoming real rate, capped at refresh; cadence can
-still be uneven when rates do not divide evenly. Interpolation needs the next real image,
-adds GPU work and buffering latency, and does not speed up simulation. The fence-serialized
-implementation prioritizes correctness over overlap. No fixed FPS or latency improvement is
-guaranteed.
+A flip of the game only records and submits two pieces of work: a copy of its picture, and the
+interpolation between the picture before and this one. It does not wait for them. One thread
+(`fg-done`) waits for the copy, then hands the display buffer back to the game at once, and for the
+interpolation, then queues both pictures. Another (`fg-present`) shows one picture a refresh, in
+order, on the display's own refresh times (`displayclock`).
+
+Playback trails the game's flips by half a frame, plus the time the interpolation needs rounded up
+to whole refreshes, less half a refresh: about 13 ms at 60 fps on a 120 Hz display. The half
+refresh puts each picture's time in the middle between two refreshes, so a flip that is a little
+early or late changes nothing on the screen. A picture more than a refresh and a half late is
+skipped for the newest one. After three pictures in a row without an interpolation (menus,
+loading), real pictures are shown as soon as they are ready.
+
+When the game flips at nearly every refresh, such as 60 fps on a 60 Hz display, there is no room
+for more pictures: nothing is generated and the real frames are shown alone. While a movie plays
+it is off too. It adds GPU work and the delay above, and does not speed up simulation. Every 600
+generated frames the log has a line that starts with `FG:`, with the GPU time of each part, the
+delay and the frames shown and dropped.
+
+`DS_FG_PACING=legacy` selects the first implementation, which made and presented both pictures
+inside the flip. It held the game's display buffer and its flip thread until the next refresh, so
+on the AMD test PC the game's own rate fell from 60 to about 19 fps in the valley. It is kept for
+comparisons only.
 
 Export `DS_GAME_DIR`; seed directories are copied read-only into private relay outputs:
 
@@ -126,7 +153,9 @@ creation failures. `HUDless draw skipped` counts rejected draw probes, not misse
 flips: empty attachments/scissors or asynchronous compilation cannot produce a snapshot.
 
 Compare `generated-*.png` with matching `window-*.png`, and watch moving gameplay for HUD
-smear, disocclusion, halos and flicker. `fg-inputs-*/` holds native raw texels, previews and
+smear, disocclusion, halos and flicker. `DS_FG_SHOTS=1` saves the window's pictures three in a row;
+`DS_FG_INPUT_DUMP=1` saves a frame's inputs when a check asks for it, and a larger number every
+that many generated frames, as PNGs alone. `fg-inputs-*/` holds native raw texels, previews and
 `inputs.json`: current/previous final and HUDless colour, depth, raw/prepared motion, generated
 output, camera constants, formats, extents, history IDs and reset state. Display previews are
 opaque: SDK output alpha is an inpainting weight, not display transparency. Raw dumps retain
@@ -154,8 +183,10 @@ per-second work and pacing counters. Completed snapshots from obsolete render si
 retire; temporary pool pressure skips generation and retries rather than permanently disabling
 FG. Immediate-recorded uses without a known completion sequence remain pinned for safety.
 
-`DS_FG_PACING=adaptive` is an opt-in display-thread implementation; the default remains
-`legacy`. It removes the second present from guest flip completion, uses private completed
-image copies, and delays playback by one real interval plus 4 ms to preserve temporal order.
-See the [Nexus check](linux-nexus-check.md) for the three-run comparison, source-age/repeat
-telemetry and validation requirements.
+With `DS_PLAY_TELEMETRY=1` (or `DS_FG_PACING` named outright) the display thread writes every
+refresh to `fg-adaptive.csv`: the picture shown, its age and whether it was a repeat. See the
+[Nexus check](linux-nexus-check.md) for a three-run comparison that reads it.
+
+Known limits: where something uncovers the background very fast (the camera swinging close behind
+the character), the generated frame fills the uncovered edge with a smear for 8 ms. Physical latency has not
+been measured.
