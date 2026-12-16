@@ -1,7 +1,8 @@
 #pragma once
-// What the Linux upscaling bridges share (upscale_bridge.cpp: FSR 3.1; upscale_winlib_bridge.cpp:
-// FSR 4 and XeSS): the parameters platform/linux/upscale.rs gives them, and the pass that makes
-// their own copies of the title's depth and motion (upscale_prepare.comp).
+// What the Linux upscaling bridges share (upscale_bridge.cpp: FSR 3.1; upscale_fsr4_bridge.cpp:
+// FSR 4; upscale_xess_bridge.cpp: XeSS): the parameters platform/linux/upscale.rs gives them, and
+// the pass that makes their own copies of the title's colour, depth and motion
+// (upscale_prepare.comp).
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <cstring>
@@ -23,19 +24,19 @@ static_assert(sizeof(Image)==32 && sizeof(Params)==224, "Rust bridge ABI");
 struct Own {
     VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; VkFormat format{};
 };
-/// The depth and motion the upscaler reads.
+/// The colour, depth and motion the upscaler reads.
 struct Prepared {
     VkDevice device{};
     PFN_vkCmdPushDescriptorSetKHR push{};
     VkDescriptorSetLayout descriptors{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
-    Own motion, depth;
+    Own motion, depth, colour;
     bool fresh = true;
     uint32_t render_width=0, render_height=0;
     ~Prepared() {
         if (!device) return;
-        for (auto* o : {&motion,&depth}) {
+        for (auto* o : {&motion,&depth,&colour}) {
             if (o->view) vkDestroyImageView(device,o->view,nullptr);
             if (o->image) vkDestroyImage(device,o->image,nullptr);
             if (o->memory) vkFreeMemory(device,o->memory,nullptr);
@@ -50,6 +51,7 @@ struct Prepared {
         if (auto e=prepare_pass()) return 1000-int(e);
         if (auto e=image(physical,motion,VK_FORMAT_R16G16_SFLOAT)) return 1100-int(e);
         if (auto e=image(physical,depth,VK_FORMAT_R32_SFLOAT)) return 1200-int(e);
+        if (auto e=image(physical,colour,VK_FORMAT_R16G16B16A16_SFLOAT)) return 1300-int(e);
         return 0;
     }
 
@@ -73,13 +75,14 @@ struct Prepared {
         vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
         return vkCreateImageView(device,&vi,nullptr,&o.view);
     }
+    static VkDescriptorType kind(uint32_t i) { return i<2 || i==4 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; }
     VkResult prepare_pass() {
         push=reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(device,"vkCmdPushDescriptorSetKHR"));
         if(!push) return VK_ERROR_EXTENSION_NOT_PRESENT;
-        VkDescriptorSetLayoutBinding bindings[4]{};
-        for(uint32_t i=0;i<4;++i) bindings[i]={i,i<2?VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        VkDescriptorSetLayoutBinding bindings[6]{};
+        for(uint32_t i=0;i<6;++i) bindings[i]={i,kind(i),1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
         VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        di.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;di.bindingCount=4;di.pBindings=bindings;
+        di.flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;di.bindingCount=6;di.pBindings=bindings;
         VkResult e=vkCreateDescriptorSetLayout(device,&di,nullptr,&descriptors);if(e) return e;
         const VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,72};
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -96,9 +99,9 @@ struct Prepared {
         return e;
     }
     void prepare(VkCommandBuffer cmd,const Params& p) {
-        VkImageMemoryBarrier first[2]{};
-        const Own* own[]={&motion,&depth};
-        for(int i=0;i<2;++i) {
+        VkImageMemoryBarrier first[3]{};
+        const Own* own[]={&motion,&depth,&colour};
+        for(int i=0;i<3;++i) {
             auto& b=first[i];b.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             b.srcAccessMask=VK_ACCESS_SHADER_READ_BIT;b.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
             b.oldLayout=fresh?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;
@@ -106,16 +109,17 @@ struct Prepared {
             b.image=own[i]->image;b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
         }
         fresh=false;
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,2,first);
-        const VkImageView views[]={reinterpret_cast<VkImageView>(p.motion.view),reinterpret_cast<VkImageView>(p.depth.view),motion.view,depth.view};
-        VkDescriptorImageInfo info[4]{};VkWriteDescriptorSet writes[4]{};
-        for(uint32_t i=0;i<4;++i) {
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,3,first);
+        const VkImageView views[]={reinterpret_cast<VkImageView>(p.motion.view),reinterpret_cast<VkImageView>(p.depth.view),motion.view,depth.view,
+            reinterpret_cast<VkImageView>(p.color.view),colour.view};
+        VkDescriptorImageInfo info[6]{};VkWriteDescriptorSet writes[6]{};
+        for(uint32_t i=0;i<6;++i) {
             info[i]={VK_NULL_HANDLE,views[i],VK_IMAGE_LAYOUT_GENERAL};
             writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[i].dstBinding=i;writes[i].descriptorCount=1;
-            writes[i].descriptorType=i<2?VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;writes[i].pImageInfo=&info[i];
+            writes[i].descriptorType=kind(i);writes[i].pImageInfo=&info[i];
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
-        push(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,4,writes);
+        push(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,6,writes);
         float pc[18];std::memcpy(pc,p.reprojection,64);pc[16]=p.jitter_x;pc[17]=p.jitter_y;
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),pc);
         vkCmdDispatch(cmd,(render_width+7)/8,(render_height+7)/8,1);

@@ -88,7 +88,7 @@ screen, one walk each:
 - Against full 3840x2160 (37 fps in the valley), Quality is 7 to 12 fps faster, and with FSR 3.1
   (the one compared) the standing picture looks nearly the same.
 - Against 1920x1080 without an upscaler, Performance is clearly sharper at 4K and 3 to 9 fps slower:
-  the upscaler takes about 1.6 ms (FSR 3.1) or 3.5 ms (FSR 4, XeSS) of each frame, and the game's
+  the upscaler takes about 1.7 ms (FSR 3.1) or 3.5 ms (FSR 4, XeSS) of each frame, and the game's
   last steps are drawn at 4K too.
 - FSR 4 and XeSS draw thin lines and edges more smoothly than FSR 3.1.
 - With frame generation as well, FSR 3.1 at Performance shows about 97 frames a second (the game at
