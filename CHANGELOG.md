@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Detail Distance has a third choice, Short: small distant models fade out sooner, and torches far
+  away drop their shadows, so the Nexus holds 60 fps too.
+- New switches in SETTINGS > PC: Contact Shadows, Reflections, Surface Displacement, Wind Animation,
+  and Shadow Distance Off. The Low preset turns them off and uses Detail Distance Short.
+- With Detail Distance on Reduced, the Dragon God no longer turns into a flat red shape or
+  disappears.
+
 ## 0.2.0
 
 - The native renderer, made for PC graphics cards, now draws the game. The old renderer

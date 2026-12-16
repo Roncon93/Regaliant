@@ -48,6 +48,14 @@ pub const VARS: &[Var] = &[
     v("r_aaHistorySharpeningStrength", 0x2424018, 0x2f0e0b8, Kind::Float),
     v("r_motionBlurAmount", 0x2451804, 0x2f0d0d8, Kind::Float),
     v("r_forceLod", 0x23ebbb8, 0x2f2fb30, Kind::Int),
+    // The shadows' forced LOD (int, the title's own 0; its storage beside r_forceLod's in the
+    // render settings, +0x4): the shadow casters' meshes alone (`Setting_PC_DetailDistance`).
+    v("r_forceShadowLOD", 0x24b2b7d, 0x2f2fc30, Kind::Int),
+    // The title's model fade-out override (bool, the title's own off) and its start (float, the
+    // title's own 35, range to 1080): a larger start fades out more models (60 none of the
+    // valley's, 120 a fifth of its draws, 200 over a third), so not a distance.
+    v("r_ModelFadeOutOverrideEnable", 0x24c5fb1, 0x2f2ff10, Kind::Bool),
+    v("r_ModelFadeOutStartOverride", 0x2482ef2, 0x2f30000, Kind::Float),
     // The tessellation the title's render configs set per Visual Mode (misc/renderconfig_ps5_*.txt:
     // density 8 Performance, 13 PS5 Pro, 18 Cinematic; fade-out start 12, 13, 15; smallest edge
     // 0.04, 0.04, 0.02): float ConVars built at eboot+0x961bd0, +0x961da7, +0x961d0a.

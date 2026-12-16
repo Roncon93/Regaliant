@@ -28,11 +28,6 @@ fn import_root(paths: &dsconfig::paths::Paths) -> &Path {
 #[cfg(target_os = "linux")]
 fn import_root(paths: &dsconfig::paths::Paths) -> &Path { &paths.user }
 
-/// The login user's directory (`savedata`: saves/<user>/<title>/).
-fn user() -> String {
-    crate::hle::libs::app::USER_ID.to_string()
-}
-
 #[cfg(windows)]
 fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};

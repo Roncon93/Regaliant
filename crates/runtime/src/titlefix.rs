@@ -735,6 +735,54 @@ const FIXES: &[Fix] = &[
         why: "the title steps the game by 1/59.94 s at least and in halves of it, whatever the frames' real spacing",
         only_with: None,
     },
+    // The spot lights' shadows (torches, candles; up to 16 maps a view): the title's light loop
+    // (eboot+0xaaee71 on) gives a light its shadow by the light's size on screen (larger
+    // nearer: the light's extent over its distance, scaled; in xmm4 here) against two
+    // thresholds of the light's own, +0x230 (a full shadow at or above it) and +0x234 (none
+    // below it; a fade between), in two copies (lights of type 4 and the others). Each
+    // threshold as loaded becomes max(itself x scale, 0), so far and small lights lose their
+    // shadows first and near ones keep them, with the title's own fade. Detail Distance Short
+    // sets the scale to 4 (`set_spot_shadow_scale` from `pcsettings::apply`); the other
+    // choices keep 1, the title's own thresholds. The Nexus hall: 13 lights' cube shadows, 78
+    // shadow views a frame, 52.2 fps / 1% low 45.8 facing them; x4 60.0 / 59.2, and the walk
+    // into the hall from the Nexus 60.0 / 59.0 instead of 59.1 / 47.6 (AMD test PC,
+    // 3 runs each, 2026-12-12).
+    Fix {
+        name: "spot shadow thresholds (type 4, full)",
+        offset: 0xaafb7e,
+        from: (17, 0xf1a26b7fb36b26d8),
+        change: Change::Insert { at: 9, code: spot_full_code },
+        kind: "performance, Detail Distance Short",
+        why: "the spot lights' shadows end at a larger size on screen",
+        only_with: None,
+    },
+    Fix {
+        name: "spot shadow thresholds (type 4, none)",
+        offset: 0xaafb95,
+        from: (17, 0x0ee9a343d4406743),
+        change: Change::Insert { at: 9, code: spot_none_code },
+        kind: "performance, Detail Distance Short",
+        why: "the spot lights' shadows end at a larger size on screen",
+        only_with: None,
+    },
+    Fix {
+        name: "spot shadow thresholds (others, full)",
+        offset: 0xaafe55,
+        from: (17, 0x3888027fdc05fd5c),
+        change: Change::Insert { at: 9, code: spot_full_code },
+        kind: "performance, Detail Distance Short",
+        why: "the spot lights' shadows end at a larger size on screen",
+        only_with: None,
+    },
+    Fix {
+        name: "spot shadow thresholds (others, none)",
+        offset: 0xaafe6c,
+        from: (17, 0x0ee9a343d4406743),
+        change: Change::Insert { at: 9, code: spot_none_code },
+        kind: "performance, Detail Distance Short",
+        why: "the spot lights' shadows end at a larger size on screen",
+        only_with: None,
+    },
 ];
 
 /// Whether the fix of this name was applied.
@@ -756,6 +804,43 @@ fn cmesh_unload_code(counter: u64) -> Vec<u8> {
     c.extend_from_slice(&[0xf0, 0x48, 0xff, 0x00]); // lock inc qword ptr [rax]
     c.extend_from_slice(&[0x58, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00]); // pop rax; lea rsp,[rsp+80h]
     c.extend_from_slice(&[0xc7, 0x81, 0x3c, 0x03, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]); // mov dword ptr [rcx+33Ch], -1
+    c
+}
+
+/// The spot shadows' thresholds' scale and floors for the full and the no-shadow threshold
+/// (f32 bits; the inserted code reads them at [rax], [rax+4], [rax+8]): x1 with floors of 0,
+/// the title's own thresholds, until `set_spot_shadow_scale` changes the scale.
+static SPOT_SHADOW: [std::sync::atomic::AtomicU32; 3] = [
+    std::sync::atomic::AtomicU32::new(0x3f80_0000),
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
+/// The spot lights' shadow thresholds x `scale` (`pcsettings::apply`: 4 with Detail Distance
+/// Short, else 1).
+pub fn set_spot_shadow_scale(scale: f32) {
+    if SPOT_SHADOW[0].swap(scale.to_bits(), Ordering::Relaxed) != scale.to_bits() {
+        crate::info!("spot shadows: thresholds x {scale} (Detail Distance)");
+    }
+}
+
+/// After a light's full-shadow threshold's load (xmm0): xmm0 = max(xmm0 x scale, floor)
+/// (`lea rsp,[rsp-80h]; push rax; mov rax, imm64; vmulss xmm0,xmm0,[rax];
+/// vmaxss xmm0,xmm0,[rax+4]; pop rax; lea rsp,[rsp+80h]`: no flags changed).
+fn spot_full_code(_: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0x8d, 0x64, 0x24, 0x80, 0x50, 0x48, 0xb8];
+    c.extend_from_slice(&(SPOT_SHADOW.as_ptr() as u64).to_le_bytes());
+    c.extend_from_slice(&[0xc5, 0xfa, 0x59, 0x00, 0xc5, 0xfa, 0x5f, 0x40, 0x04]);
+    c.extend_from_slice(&[0x58, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00]);
+    c
+}
+
+/// After its no-shadow threshold's load (xmm1): xmm1 = max(xmm1 x scale, floor).
+fn spot_none_code(_: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0x8d, 0x64, 0x24, 0x80, 0x50, 0x48, 0xb8];
+    c.extend_from_slice(&(SPOT_SHADOW.as_ptr() as u64).to_le_bytes());
+    c.extend_from_slice(&[0xc5, 0xf2, 0x59, 0x08, 0xc5, 0xf2, 0x5f, 0x48, 0x08]);
+    c.extend_from_slice(&[0x58, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00]);
     c
 }
 
@@ -808,8 +893,9 @@ pub fn status() -> String {
     let runs: Vec<String> = FIXES
         .iter()
         .enumerate()
-        // (The engine map's inserted code keeps no count: `engine` reports it.)
-        .filter(|(i, f)| APPLIED[*i].load(Ordering::Relaxed) && matches!(f.change, Change::Insert { .. }) && !f.kind.starts_with("engine map"))
+        // (The engine map's and the spot shadows' inserted code keeps no count: `engine`
+        // reports the first.)
+        .filter(|(i, f)| APPLIED[*i].load(Ordering::Relaxed) && matches!(f.change, Change::Insert { .. }) && !f.kind.starts_with("engine map") && !f.name.starts_with("spot shadow"))
         .map(|(i, f)| format!("'{}' ran {} times", f.name, RUNS[i].load(Ordering::Relaxed)))
         .collect();
     let fixes = if runs.is_empty() { String::new() } else { format!("    title fixes: {}\n", runs.join(", ")) };

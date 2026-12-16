@@ -199,6 +199,22 @@ pub const SHARPNESS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 /// commands there.
 pub const SHADOW_REACH: [Option<f32>; 4] = [None, Some(60.0), Some(40.0), Some(25.0)];
 
+/// Whether the title's index-buffer culling is left off: `DS_INDEX_CULLING=0|1`, else off with an
+/// AMD GPU on Linux (no NVIDIA card beside it).
+fn index_culling_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| match std::env::var("DS_INDEX_CULLING").ok().as_deref() {
+        Some("0") => true,
+        Some("1") => false,
+        _ => cfg!(target_os = "linux") && {
+            let vendors: Vec<String> = std::fs::read_dir("/sys/class/drm")
+                .map(|d| d.flatten().filter_map(|c| std::fs::read_to_string(c.path().join("device/vendor")).ok()).map(|v| v.trim().to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+            vendors.iter().any(|v| v == "0x1002") && !vendors.iter().any(|v| v == "0x10de")
+        },
+    })
+}
+
 /// The Graphics & Display list's items (a scrolling list opened from the PC tab: `GRAPHICS_LIST`).
 pub fn graphics_items() -> Vec<Item> {
     let s = |v: &str| v.to_string();
@@ -220,7 +236,17 @@ pub fn graphics_items() -> Vec<Item> {
             id: s("ShadowDistance"),
             label: s("Shadow Distance"),
             tooltip: s("How far the sun's shadows reach. Shorter runs faster."),
-            kind: ItemKind::Choice(vec![s("Full"), s("60 m"), s("40 m"), s("25 m")], 0),
+            kind: ItemKind::Choice(vec![s("Full"), s("60 m"), s("40 m"), s("25 m"), s("Off")], 0),
+        },
+        toggle("ContactShadows", "Contact Shadows", "Small shadows where objects meet surfaces.", true),
+        toggle("Reflections", "Reflections", "Screen-space reflections on water and polished surfaces.", true),
+        toggle("SurfaceDisplacement", "Surface Displacement", "Depth on stone, ground and walls. Off runs faster.", true),
+        toggle("WindAnimation", "Wind Animation", "Grass and plants swaying in the wind.", true),
+        Item {
+            id: s("DetailDistance"),
+            label: s("Detail Distance"),
+            tooltip: s("How far objects keep their full detail. Reduced runs faster; Short also fades out distant models and torch shadows sooner and runs fastest."),
+            kind: ItemKind::Choice(vec![s("Standard"), s("Reduced"), s("Short")], 0),
         },
         Item {
             id: s("TextureFiltering"),
@@ -454,6 +480,33 @@ pub fn apply() {
         _ => "off",
     }); }
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
+    // Shadow Distance Off: the sun's cascades off (spot shadows stay: torches keep to their
+    // rooms); the other graphics items' switches; the title's own values where they are on.
+    convar::want("r_enableCascadeShadows", (get("ShadowDistance") == Some(4)).then_some(0));
+    convar::want("r_contactShadowsEnabled", (get("ContactShadows") == Some(0)).then_some(0));
+    convar::want("r_ssrMaxIterations", (get("Reflections") == Some(0)).then_some(0));
+    convar::want("r_virtualGeometryDisplacement_Enable", (get("SurfaceDisplacement") == Some(0)).then_some(0));
+    convar::want("r_windSimEnable", (get("WindAnimation") == Some(0)).then_some(0));
+    // Reduced: the shadows' meshes at LOD 3 (the cascades' draws are the costly ones); the
+    // view's own LOD stays the title's. A forced view LOD broke models whose LODs are not
+    // simplified copies: the Dragon God was a flat red proxy at LOD 1 and 3 and gone at LOD 2
+    // (2026-12-08). (LOD 3 at most: 4 replaced the tutorial's floor with a coarser one, 11-27.)
+    convar::want("r_forceShadowLOD", matches!(get("DetailDistance"), Some(1 | 2)).then_some(3));
+    // Short (the Low preset's): Reduced's shadows and the title's model fade-out override on
+    // with its start at SHORT_FADE_START, distant models fading out sooner. At 200 the palace
+    // valley's draws went from ~4,550 to ~2,850 a flip and its frames from 17.23 to 16.65 ms
+    // (AMD test PC, 2026-12-10); its far ridge-top trees fade out (at 150 they stay, but ~1
+    // frame a 20 s walk is held a refresh longer: 7 in 8 walks vs 3 in 14 at 200).
+    let fade = (get("DetailDistance") == Some(2)).then_some(SHORT_FADE_START);
+    MODEL_FADE.store(fade.is_some(), std::sync::atomic::Ordering::Relaxed);
+    convar::want("r_ModelFadeOutOverrideEnable", fade.map(|_| 1));
+    convar::want("r_ModelFadeOutStartOverride", fade.map(convar::float));
+    // Short also ends the spot lights' (torches') shadows at a larger size on screen: their
+    // thresholds x SHORT_SPOT_SCALE (`titlefix`; the Nexus hall's 78 shadow views a frame).
+    crate::titlefix::set_spot_shadow_scale(if get("DetailDistance") == Some(2) { SHORT_SPOT_SCALE } else { 1.0 });
+    // The title's per-item index compaction off where it costs more than it saves (AMD: 1080p
+    // lowest 50.5 -> 53.0 fps, 2026-11-27; NVIDIA lost 0.3-5.6% without it, FINDINGS 2026-11-16).
+    convar::want("doIndexBufferCulling", index_culling_off().then_some(0));
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
     convar::want("r_vignetteScale", vignette_off.then(|| convar::float(0.0)));
@@ -1645,4 +1698,24 @@ mod frame_generation_tests {
             assert!(super::graphics_items().iter().all(|i| i.id != "FrameGeneration"));
         }
     }
+}
+
+/// Detail Distance Short's model fade-out start (`apply`; the title's own is 35, and a larger
+/// start fades out more).
+const SHORT_FADE_START: f32 = 200.0;
+
+/// Detail Distance Short's scale of the spot lights' shadow thresholds (`apply`, `titlefix`):
+/// a light's shadow fades out and ends at 4 times the title's size on screen.
+const SHORT_SPOT_SCALE: f32 = 4.0;
+
+/// Whether the model fade-out override is on (Detail Distance Short), as
+/// `apply` last set it.
+static MODEL_FADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether distant models fade out sooner than the title's own (Detail Distance Short): the
+/// Linux display clock's `DS_LINUX_VBLANK_CLOCK=2` paces by the display
+/// only then (`displayclock::pacing`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn model_fade_on() -> bool {
+    MODEL_FADE.load(std::sync::atomic::Ordering::Relaxed)
 }
