@@ -70,7 +70,7 @@ card is the limit at every preset.
 **Upscaling.** In the table above the game draws at the given resolution (Render Scale 50%, 67% or
 100% of the 4K screen) and scales the picture up itself. An upscaler builds a real 4K picture from
 the same resolution instead. On Linux there are FSR 3.1, FSR 4 (AMD RX 9000 cards) and XeSS, as
-[optional parts](linux-upscaling.md); DLSS is not available there. With the Low preset on the 4K
+[optional parts](linux-upscaling.md), and DLSS, not yet tested on an NVIDIA card. With the Low preset on the 4K
 screen, one walk each:
 
 | Upscaler | Upscaling | Resolution inside | Valley: average | Valley: 1% low | Nexus: average | Nexus: 1% low |

@@ -48,14 +48,17 @@ impl Kind {
             Kind::Fsr => Some("libregaliant_fsr.so"),
             Kind::Fsr4 => Some("libregaliant_fsr4.so"),
             Kind::Xess => Some("libregaliant_xess.so"),
-            _ => None,
+            Kind::Dlss => Some("libregaliant_dlss.so"),
+            Kind::Off => None,
         }
     }
-    /// The maker's own file its library needs beside it (a Windows one: upscale_winlib.hpp).
+    /// The maker's own file its library needs beside it (AMD's and Intel's are Windows ones:
+    /// upscale_winlib.hpp).
     fn maker_file(self) -> Option<&'static str> {
         match self {
             Kind::Fsr4 => Some("amd_fidelityfx_upscaler_vk.dll"),
             Kind::Xess => Some("libxess.dll"),
+            Kind::Dlss => Some("libnvidia-ngx-dlss.so.310.9.16"),
             _ => None,
         }
     }
@@ -149,6 +152,15 @@ struct Api {
     takes: unsafe extern "C" fn(u32) -> u32,
     /// What it said since the last call (a library may have nothing to say).
     notes: Option<unsafe extern "C" fn() -> *const libc::c_char>,
+    /// The Vulkan extensions it names itself (DLSS).
+    extensions: Option<Extensions>,
+}
+
+/// Each gives a list of names and their number (under 0: none, the notes say why).
+#[derive(Clone, Copy)]
+struct Extensions {
+    instance: unsafe extern "C" fn(*mut *const *const libc::c_char) -> i32,
+    device: unsafe extern "C" fn(vk::Instance, vk::PhysicalDevice, *mut *const *const libc::c_char) -> i32,
 }
 
 impl Api {
@@ -160,6 +172,9 @@ impl Api {
 }
 
 const ABI: u32 = 1;
+/// `create`'s answer for a view the upscaler does not take at its size: the title's TAA keeps that
+/// one, and the upscaler stays for the others (DLSS).
+const WRONG_SIZE: i32 = 7000;
 
 /// Work a library gives the game's queue itself (XeSS: its data, while its context is made),
 /// under the queue's lock.
@@ -223,6 +238,15 @@ unsafe fn load(path: &std::path::Path) -> Result<Api, String> {
             let set_submit: unsafe extern "C" fn(unsafe extern "C" fn(vk::Queue, u32, *const vk::SubmitInfo<'_>, vk::Fence) -> vk::Result) = std::mem::transmute(set_submit);
             set_submit(submit);
         }
+        let set_folder = libc::dlsym(h, c"regaliant_up_data_dir".as_ptr());
+        if !set_folder.is_null() {
+            let folder = crate::paths().cache.join("ngx");
+            let _ = std::fs::create_dir_all(&folder);
+            let folder = CString::new(folder.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+            let set_folder: unsafe extern "C" fn(*const libc::c_char) = std::mem::transmute(set_folder);
+            set_folder(folder.as_ptr());
+        }
+        let (instance, device) = (libc::dlsym(h, c"regaliant_up_instance_extensions".as_ptr()), libc::dlsym(h, c"regaliant_up_device_extensions".as_ptr()));
         Ok(Api {
             create: std::mem::transmute::<*mut libc::c_void, Create>(sym(c"regaliant_up_create")?),
             dispatch: std::mem::transmute(sym(c"regaliant_up_dispatch")?),
@@ -232,6 +256,7 @@ unsafe fn load(path: &std::path::Path) -> Result<Api, String> {
                 let p = libc::dlsym(h, c"regaliant_up_notes".as_ptr());
                 (!p.is_null()).then(|| std::mem::transmute(p))
             },
+            extensions: (!instance.is_null() && !device.is_null()).then(|| Extensions { instance: std::mem::transmute(instance), device: std::mem::transmute(device) }),
         })
     }
 }
@@ -248,6 +273,10 @@ static DEVICE_OK: AtomicBool = AtomicBool::new(false);
 static MATRICES_OK: AtomicBool = AtomicBool::new(false);
 /// And XeSS: descriptors of any type, whole-number dot products (`SdkFeatures`).
 static XESS_OK: AtomicBool = AtomicBool::new(false);
+/// And DLSS: an NVIDIA card it runs on, with the extensions it names (`dlss`).
+static DLSS_OK: AtomicBool = AtomicBool::new(false);
+/// The view an upscaler last refused for its size (`WRONG_SIZE`).
+static REFUSED: Mutex<Option<(Kind, Key)>> = Mutex::new(None);
 /// The last evaluation recorded (at replay) succeeded: only then is its output shown.
 static EVAL_OK: AtomicBool = AtomicBool::new(false);
 static MIP_BIAS16: AtomicI32 = AtomicI32::new(0);
@@ -290,7 +319,8 @@ fn ready(k: Kind) -> bool {
         Kind::Off => false,
         Kind::Fsr4 => DEVICE_OK.load(Relaxed) && MATRICES_OK.load(Relaxed),
         Kind::Xess => DEVICE_OK.load(Relaxed) && XESS_OK.load(Relaxed),
-        _ => DEVICE_OK.load(Relaxed),
+        Kind::Dlss => DEVICE_OK.load(Relaxed) && DLSS_OK.load(Relaxed),
+        Kind::Fsr => DEVICE_OK.load(Relaxed),
     };
     device && !FAILED[k as usize].load(Relaxed) && api(k).is_some()
 }
@@ -355,11 +385,13 @@ pub fn note_sizes(render: (u32, u32), out: (u32, u32)) {
     crate::jitter::set_upscaler_jitter(on.then(|| (((8.0 * ratio * ratio) as u32).max(8), 2.0)));
 }
 
+/// The render size, the output's, and whether the camera's far plane is infinite.
+type Key = (u32, u32, u32, u32, bool);
+
 /// An upscaler made for one pair of sizes.
 struct Context {
     kind: Kind,
-    /// The render size, the output's, and whether the camera's far plane is infinite.
-    key: (u32, u32, u32, u32, bool),
+    key: Key,
     handle: usize,
     frames: u64,
     last: std::time::Instant,
@@ -437,6 +469,9 @@ pub fn record(cmd: vk::CommandBuffer, inp: &Inputs) -> bool {
     }
     let cam = &inp.constants;
     let key = (render.0, render.1, inp.width, inp.height, cam.infinite);
+    if *REFUSED.lock() == Some((k, key)) {
+        return false;
+    }
     let mut g = CONTEXT.lock();
     if g.as_ref().is_some_and(|c| c.kind != k || c.key != key) {
         if let Some(old) = g.take() {
@@ -447,7 +482,18 @@ pub fn record(cmd: vk::CommandBuffer, inp: &Inputs) -> bool {
         let c = ctx();
         let t = std::time::Instant::now();
         let mut handle = 0usize;
-        let r = unsafe { (a.create)(c.instance.handle(), c.pdev, c.device.handle(), key.0, key.1, key.2, key.3, u32::from(cam.infinite), &mut handle) };
+        let mut make = || unsafe { (a.create)(c.instance.handle(), c.pdev, c.device.handle(), key.0, key.1, key.2, key.3, u32::from(cam.infinite), &mut handle) };
+        let r = if k == Kind::Dlss {
+            let _call = dlss::call();
+            crate::mem::with_cuda_window("DLSS's start", make)
+        } else {
+            make()
+        };
+        if r == WRONG_SIZE {
+            crate::info!("upscaler: {} does not take {}x{} for {}x{}, the game's TAA for this view: {}", k.name(), key.0, key.1, key.2, key.3, a.take_notes());
+            *REFUSED.lock() = Some((k, key));
+            return false;
+        }
         if r != 0 || handle == 0 {
             drop(g);
             fail(k, format_args!("it could not be made for {}x{} to {}x{} (code {r}) {}", key.0, key.1, key.2, key.3, a.take_notes()));
@@ -482,11 +528,23 @@ pub fn record(cmd: vk::CommandBuffer, inp: &Inputs) -> bool {
         reserved: 0,
         reprojection: cam.reprojection,
     };
-    let handle = c.handle;
+    let (handle, frame) = (c.handle, c.frames);
     drop(g);
     super::vk::defer::external(cmd, Box::new(move |cb| {
         times::before(cb);
-        let r = unsafe { (a.dispatch)(handle, cb, &params) };
+        let run = || unsafe { (a.dispatch)(handle, cb, &params) };
+        let r = if k == Kind::Dlss && frame <= dlss::FRAMES_ON_TRIAL {
+            // (Its networks are made in the first one.)
+            let call = dlss::call();
+            let r = if frame == 1 { crate::mem::with_cuda_window("DLSS's first frame", run) } else { run() };
+            drop(call);
+            if r == 0 && frame == dlss::FRAMES_ON_TRIAL {
+                dlss::settled();
+            }
+            r
+        } else {
+            run()
+        };
         times::after(cb);
         EVAL_OK.store(r == 0, Relaxed);
         if r != 0 {
@@ -539,7 +597,7 @@ mod times {
 #[derive(Default)]
 pub struct DeviceNeeds { pub extensions: Vec<CString>, pub mutable_descriptor: bool, pub features: Vec<String>, pub sl_graphics_queues: u32, pub sl_compute_queues: u32 }
 pub fn render_scale() -> f32 { 1.0 }
-pub fn instance_extensions(_avail: &[vk::ExtensionProperties]) -> Vec<CString> { Vec::new() }
+pub fn instance_extensions(avail: &[vk::ExtensionProperties]) -> Vec<CString> { dlss::instance_extensions(avail) }
 pub fn device_needs(_instance: &ash::Instance, _pdev: vk::PhysicalDevice) -> DeviceNeeds { DeviceNeeds::default() }
 pub fn apply_features(_f10: &mut vk::PhysicalDeviceFeatures, _f11: &mut vk::PhysicalDeviceVulkan11Features<'_>, _f12: &mut vk::PhysicalDeviceVulkan12Features<'_>, _f13: &mut vk::PhysicalDeviceVulkan13Features<'_>, _n: &DeviceNeeds) {}
 /// The features only the upscalers' own shaders use, turned on after the pipeline store's
@@ -629,6 +687,22 @@ impl SdkFeatures {
             crate::info!("upscaler: no XeSS: the card or its driver lacks a feature it needs");
         }
         XESS_OK.store(self.xess, Relaxed);
+        if let Some(wanted) = dlss::device_extensions(instance, pdev) {
+            // (The old extension of buffer addresses may not be on with Vulkan 1.2's feature of
+            // the same, which the title's renderer uses.)
+            let wanted: Vec<_> = wanted.into_iter().filter(|&w| w != ash::ext::buffer_device_address::NAME || f12.buffer_device_address == 0).collect();
+            if let Some(w) = wanted.iter().find(|w| !has(w)) {
+                crate::info!("upscaler: no DLSS: the driver has no {}", w.to_string_lossy());
+            } else {
+                crate::info!("upscaler: DLSS's device extensions: {}", wanted.iter().map(|w| w.to_string_lossy()).collect::<Vec<_>>().join(", "));
+                for w in wanted {
+                    if !extensions.iter().any(|&p| unsafe { CStr::from_ptr(p) } == w) {
+                        extensions.push(w.as_ptr());
+                    }
+                }
+                DLSS_OK.store(true, Relaxed);
+            }
+        }
     }
 
     /// Its own structures at the head of `next`, the device description's list.
@@ -646,7 +720,15 @@ impl SdkFeatures {
         next
     }
 }
-pub fn device_created(_instance: &ash::Instance, _pdev: vk::PhysicalDevice, _device: &ash::Device, _qf: u32, _queues: u32) {}
+#[path = "upscale_dlss.rs"]
+mod dlss;
+
+/// The device was made (`device_call`).
+pub fn device_created(_instance: &ash::Instance, _pdev: vk::PhysicalDevice, _device: &ash::Device, _qf: u32, _queues: u32) {
+    if DLSS_OK.load(Relaxed) {
+        dlss::end();
+    }
+}
 pub fn present_hook() -> Option<vk::PFN_vkQueuePresentKHR> { None }
 pub fn note_sl_present() {}
 pub fn set_jitter_scale(_x: f32, _y: f32) {}
@@ -656,13 +738,21 @@ mod view;
 pub use view::{main_view, SMALL_VIEWS};
 
 // Streamline (DLSS upscaling and DLSS frame generation, `gpu::upscale` and
-// `gpu::upscale::framegen` on Windows) is not loaded on Linux yet: these are the same entry
-// points, answering "not loaded / off", so the shared code runs unchanged. Linux's own frame
-// generation is FSR3's (`gpu::framegen`, platform/linux/framegen.rs).
+// `gpu::upscale::framegen` on Windows) is not loaded on Linux: these are the same entry points,
+// answering "not loaded / off", so the shared code runs unchanged. DLSS's upscaling runs here
+// through NVIDIA's own Linux library (`dlss`), and Linux's frame generation is FSR3's
+// (`gpu::framegen`, platform/linux/framegen.rs).
 
 /// A helper process (shader preparation, checks): loads no Streamline (as on Windows).
 pub static HELPER: AtomicBool = AtomicBool::new(false);
-pub fn device_call() -> impl Drop { Nothing }
+/// vkCreateDevice with DLSS's extensions is one of its calls on trial: until `device_created`, so a
+/// device refused because of them counts too.
+pub fn device_call() -> impl Drop {
+    if DLSS_OK.load(Relaxed) {
+        dlss::begin();
+    }
+    Nothing
+}
 pub fn sl_present_call() -> impl Drop { Nothing }
 pub struct Nothing;
 impl Drop for Nothing { fn drop(&mut self) {} }

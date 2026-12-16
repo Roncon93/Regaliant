@@ -238,6 +238,9 @@ test PC, valley walk, Low, 4K screen, 1920x1080 inside:
 
 What the upscaler does not explain is the title's last passes drawn at 4K and sharper textures.
 
+DLSS has a Linux library of NVIDIA's and is called through it. It has not been run on an NVIDIA card:
+there was none to test with.
+
 The title's jitter is in clip space, where y points up, and the upscalers count pixels down the
 screen. With the sign wrong, ropes and slanted edges came out wavy. Frame generation had the same
 mistake.
