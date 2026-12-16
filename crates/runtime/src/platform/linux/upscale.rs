@@ -47,6 +47,7 @@ impl Kind {
         match self {
             Kind::Fsr => Some("libregaliant_fsr.so"),
             Kind::Fsr4 => Some("libregaliant_fsr4.so"),
+            Kind::Xess => Some("libregaliant_xess.so"),
             _ => None,
         }
     }
@@ -54,6 +55,7 @@ impl Kind {
     fn maker_file(self) -> Option<&'static str> {
         match self {
             Kind::Fsr4 => Some("amd_fidelityfx_upscaler_vk.dll"),
+            Kind::Xess => Some("libxess.dll"),
             _ => None,
         }
     }
@@ -159,6 +161,14 @@ impl Api {
 
 const ABI: u32 = 1;
 
+/// Work a library gives the game's queue itself (XeSS: its data, while its context is made),
+/// under the queue's lock.
+unsafe extern "C" fn submit(queue: vk::Queue, n: u32, infos: *const vk::SubmitInfo<'_>, fence: vk::Fence) -> vk::Result {
+    let c = ctx();
+    let _held = c.queue.lock();
+    unsafe { (c.device.fp_v1_0().queue_submit)(queue, n, infos, fence) }
+}
+
 /// The upscalers' folder: `DS_UPSCALER_DIR`, else `upscalers` beside the executable.
 fn lib_dir() -> std::path::PathBuf {
     std::env::var_os("DS_UPSCALER_DIR").map(Into::into).unwrap_or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("upscalers"))).unwrap_or_default())
@@ -208,6 +218,11 @@ unsafe fn load(path: &std::path::Path) -> Result<Api, String> {
         if abi() != ABI {
             return Err(format!("{} is for another version of the game (interface {}, {ABI} wanted)", path.display(), abi()));
         }
+        let set_submit = libc::dlsym(h, c"regaliant_up_submit".as_ptr());
+        if !set_submit.is_null() {
+            let set_submit: unsafe extern "C" fn(unsafe extern "C" fn(vk::Queue, u32, *const vk::SubmitInfo<'_>, vk::Fence) -> vk::Result) = std::mem::transmute(set_submit);
+            set_submit(submit);
+        }
         Ok(Api {
             create: std::mem::transmute::<*mut libc::c_void, Create>(sym(c"regaliant_up_create")?),
             dispatch: std::mem::transmute(sym(c"regaliant_up_dispatch")?),
@@ -231,6 +246,8 @@ static FAILED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 static DEVICE_OK: AtomicBool = AtomicBool::new(false);
 /// And what FSR 4's networks need: matrices of 8-bit floats (`SdkFeatures`).
 static MATRICES_OK: AtomicBool = AtomicBool::new(false);
+/// And XeSS: descriptors of any type, whole-number dot products (`SdkFeatures`).
+static XESS_OK: AtomicBool = AtomicBool::new(false);
 /// The last evaluation recorded (at replay) succeeded: only then is its output shown.
 static EVAL_OK: AtomicBool = AtomicBool::new(false);
 static MIP_BIAS16: AtomicI32 = AtomicI32::new(0);
@@ -272,6 +289,7 @@ fn ready(k: Kind) -> bool {
     let device = match k {
         Kind::Off => false,
         Kind::Fsr4 => DEVICE_OK.load(Relaxed) && MATRICES_OK.load(Relaxed),
+        Kind::Xess => DEVICE_OK.load(Relaxed) && XESS_OK.load(Relaxed),
         _ => DEVICE_OK.load(Relaxed),
     };
     device && !FAILED[k as usize].load(Relaxed) && api(k).is_some()
@@ -531,7 +549,9 @@ pub fn apply_features(_f10: &mut vk::PhysicalDeviceFeatures, _f11: &mut vk::Phys
 pub struct SdkFeatures {
     matrices: vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>,
     float8: Float8Features,
+    descriptors: vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'static>,
     fsr4: bool,
+    xess: bool,
 }
 
 /// `VkPhysicalDeviceShaderFloat8FeaturesEXT` (VK_EXT_shader_float8: not in ash yet).
@@ -597,16 +617,33 @@ impl SdkFeatures {
             crate::info!("upscaler: no FSR 4: the card or its driver has no matrices of 8-bit floats (AMD RX 9000 cards have them)");
         }
         MATRICES_OK.store(self.fsr4, Relaxed);
+        // (What its own query of the device's needs names, the first two on for the title too.)
+        self.xess = Kind::Xess.installed()
+            && has(ash::ext::mutable_descriptor_type::NAME)
+            && [f12.shader_int8, f12.scalar_block_layout, f10.shader_storage_image_write_without_format, s13.shader_integer_dot_product].iter().all(|&v| v != 0);
+        if self.xess {
+            f13.shader_integer_dot_product = 1;
+            self.descriptors.mutable_descriptor_type = 1;
+            extensions.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+        } else if Kind::Xess.installed() {
+            crate::info!("upscaler: no XeSS: the card or its driver lacks a feature it needs");
+        }
+        XESS_OK.store(self.xess, Relaxed);
     }
 
     /// Its own structures at the head of `next`, the device description's list.
     pub fn link(&mut self, next: *const libc::c_void) -> *const libc::c_void {
-        if !self.fsr4 {
-            return next;
+        let mut next = next;
+        if self.xess {
+            self.descriptors.p_next = next.cast_mut();
+            next = (&raw const self.descriptors).cast();
         }
-        self.matrices.p_next = next.cast_mut();
-        self.float8.p_next = (&raw mut self.matrices).cast();
-        (&raw const self.float8).cast()
+        if self.fsr4 {
+            self.matrices.p_next = next.cast_mut();
+            self.float8.p_next = (&raw mut self.matrices).cast();
+            next = (&raw const self.float8).cast();
+        }
+        next
     }
 }
 pub fn device_created(_instance: &ash::Instance, _pdev: vk::PhysicalDevice, _device: &ash::Device, _qf: u32, _queues: u32) {}
