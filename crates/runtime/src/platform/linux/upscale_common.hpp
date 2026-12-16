@@ -1,8 +1,8 @@
 #pragma once
 // What the Linux upscaling bridges share (upscale_bridge.cpp: FSR 3.1; upscale_fsr4_bridge.cpp:
-// FSR 4; upscale_xess_bridge.cpp: XeSS): the parameters platform/linux/upscale.rs gives them, and
-// the pass that makes their own copies of the title's colour, depth and motion
-// (upscale_prepare.comp).
+// FSR 4; upscale_xess_bridge.cpp: XeSS; upscale_dlss_bridge.cpp: DLSS): the parameters
+// platform/linux/upscale.rs gives them, and the pass that makes their own copies of the title's
+// colour, depth and motion (upscale_prepare.comp).
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <cstring>
