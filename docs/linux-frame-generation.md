@@ -3,7 +3,8 @@
 Native FSR3 interpolation is optional and off by default. It shows one made-up frame between each
 two of the game's own, so it needs a display that refreshes faster than the game runs: at 120 Hz a
 game at 60 fps shows about 120 frames a second ([measurements](performance.md#frame-rates-at-different-settings)).
-It does not enable an upscaler or change the game's render resolution. Whole-run recording
+It does not change the game's render resolution; [upscaling](linux-upscaling.md) is a choice of its
+own, and both can be on. Whole-run recording
 (`DS_PAR_WHOLE_RUN=1`) is incompatible with it and turns off while it is on.
 
 ## Backend and build
@@ -55,7 +56,8 @@ The main-view TAA hook supplies depth and motion after program `0x100893aa00`, v
 code hash `fe9965945c763809`. Resource 2 is reversed depth; resource 4 is RG16F motion in
 current-minus-previous UV. The bridge scales it by `[-render_width, -render_height]` for
 FSR's previous-minus-current pixels. Camera near/far and FOV come from validated inverse
-projection constants. Screen-axis jitter is globals `+0x1c0.xy` times half the render extent;
+projection constants. Screen-axis jitter is globals `+0x1c0.xy` times half the render extent, y negated (the title's is in
+clip space, y up);
 the title's history-enable bit controls resets. Unreadable/unsupported constants reject that
 frame rather than substituting a camera.
 

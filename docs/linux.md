@@ -222,8 +222,9 @@ MCP. See [linux-control.md](linux-control.md).
 ## Unsupported or pending
 
 - Windows graphical launcher and archive-creation UI; use the Linux CLI.
-- DLSS, XeSS, Streamline and FSR **upscaling**, HDR, exclusive display modes and compositor VRR
-  control. Native FSR3 **frame generation** is a separate experimental feature.
+- DLSS and Streamline, HDR, exclusive display modes and compositor VRR control.
+  [FSR 3.1, FSR 4 and XeSS upscaling](linux-upscaling.md) and
+  [FSR3 frame generation](linux-frame-generation.md) are optional parts, built apart.
 - WDDM cross-process VRAM/process accounting. Image eviction still uses Vulkan memory budgets.
 - Windows Sonic, endpoint form-factor detection, Windows priority/power controls, cycle counters,
   hardware watchpoints and DLL-injection diagnostics. Linux has its own thread/mapping reports.

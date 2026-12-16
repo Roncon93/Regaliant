@@ -19,6 +19,7 @@ What works:
 - The full shader-preparation tour.
 - Intro movies at their own 30 fps on any refresh rate.
 - Optional [FSR3 frame generation](docs/linux-frame-generation.md): about 116 frames a second shown on a 120 Hz screen, at 1080p with the Low preset on the AMD test PC.
+- Optional [FSR 3.1, FSR 4 and XeSS upscaling](docs/linux-upscaling.md).
 - A steady 60 fps at 1080p with the Low preset on the AMD test PC ([what changed](docs/performance.md)).
 
 Still in progress:
@@ -57,7 +58,7 @@ Frame rates on that PC, in frames per second with the 60 fps limit on. The 1% lo
 | Ultra | 2560x1440 | 50.0 | 36.9 | 44.2 | 30.9 |
 | Ultra | 3840x2160 | 33.1 | 26.2 | 30.4 | 24.6 |
 
-The picture is scaled up to the 4K screen by the game itself. The Linux build has no DLSS, FSR or XeSS upscaling, so the resolution (Render Scale) is the setting that plays their part. With frame generation on, Low at 1920x1080 shows about 116 frames a second on the 120 Hz screen, with the game itself at 58. At 2560x1440 it shows about 94, with the game at 47; leave it off at 3840x2160. [Performance](docs/performance.md#frame-rates-at-different-settings) has those results and the ones without the frame limit.
+In this table the picture is scaled up to the 4K screen by the game itself. [FSR 3.1, FSR 4 and XeSS upscaling](docs/linux-upscaling.md) make a sharper 4K picture from the same resolutions and cost some speed: with the Low preset and 1920x1080 inside, about 57 fps with FSR 3.1 and 51 with FSR 4 or XeSS. DLSS is not available on Linux. With frame generation on, Low at 1920x1080 shows about 116 frames a second on the 120 Hz screen, with the game itself at 58. At 2560x1440 it shows about 94, with the game at 47; leave it off at 3840x2160. [Performance](docs/performance.md#frame-rates-at-different-settings) has those results and the ones without the frame limit.
 
 The Features, Performance and Known issues sections below describe the Windows build. Not everything there applies to Linux yet.
 
