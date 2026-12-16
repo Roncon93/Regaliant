@@ -222,6 +222,27 @@ Level: leaving the game's flips on their own timer, not the display's refreshes.
 flow on a quarter-size picture (58.9 fps), which sees less of small moving things. How it works now:
 [frame generation](../linux-frame-generation.md#pacing-and-acceptance).
 
+## Upscaling on Linux
+
+The upscalers take the place of the title's TAA, as on Windows
+([how it works](../linux-upscaling.md#how-it-works)). FSR 3.1 is compiled from source. FSR 4 and XeSS
+are Windows libraries only; a small loader runs the unchanged files inside the process. On the AMD
+test PC, valley walk, Low, 4K screen, 1920x1080 inside:
+
+| | Upscaler's GPU time | Whole frame's GPU time | Average fps |
+|---|---|---|---|
+| The title's TAA, shown at 1920x1080 scaled up | | 13.0 ms | 60.0 |
+| FSR 3.1 | 1.6 ms | 15.8 ms | 56.9 |
+| FSR 4 | 3.6 ms | 18.1 ms | 51.2 |
+| XeSS | 3.5 ms | 17.9 ms | 51.0 |
+
+What the upscaler does not explain is the title's last passes drawn at 4K and sharper textures.
+
+The title's jitter is in clip space, where y points up, and the upscalers count pixels down the
+screen. With the sign wrong, ropes and slanted edges came out wavy. Frame generation had the same
+mistake. A watch for one-frame changes over the walks found only leaves, a lantern, fire and enemies
+close to the camera.
+
 ## Fixes found along the way
 
 - Long sessions on Linux slowed down: the import list was walked linearly, the mapping table kept

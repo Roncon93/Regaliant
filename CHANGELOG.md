@@ -24,6 +24,9 @@
   Low preset, the AMD test PC shows about 116 frames a second on a 120 Hz screen while the game runs
   at 58 fps; before, the game fell to about 19 fps in the valley. Its bridge library must be rebuilt
   (`scripts/linux-build-framegen.py`).
+- Linux: FSR 3.1, FSR 4 (AMD RX 9000 cards) and XeSS upscaling, in the Anti-Aliasing list of
+  SETTINGS > PC as on Windows. They are optional parts ([how to add them](docs/linux-upscaling.md)).
+- Linux: frame generation reads the camera's vertical jitter the right way up.
 - With the earlier renderer, the character, gates and other movable objects no longer disappear for
   a single frame, which looked like flickering.
 - Linux: long sessions with many loading screens no longer slow down.
