@@ -86,3 +86,12 @@ See [frame generation](docs/linux-frame-generation.md) and [upscaling](docs/linu
 FSR 4 and XeSS on Linux use the Windows package's own `amd_fidelityfx_upscaler_vk.dll` and
 `libxess.dll`, unchanged and under the licenses above; keep those beside them. Neither file is
 in this repository.
+
+### NVIDIA DLSS on Linux (not shipped)
+
+`scripts/linux-build-framegen.py --dlss-accept-nvidia-license` downloads NVIDIA's DLSS SDK v310.9.16
+(headers, `libnvsdk_ngx.a`, `libnvidia-ngx-dlss.so.310.9.16`) from
+[NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) onto the PC of whoever accepts NVIDIA's RTX SDKs license,
+and checks each file's SHA-256. The license is copied beside the built library as
+`nvidia-dlss-LICENSE.txt`. None of these files, nor a library built with them, is in this repository
+or in a package.

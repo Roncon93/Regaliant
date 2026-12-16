@@ -26,6 +26,8 @@
   (`scripts/linux-build-framegen.py`).
 - Linux: FSR 3.1, FSR 4 (AMD RX 9000 cards) and XeSS upscaling, in the Anti-Aliasing list of
   SETTINGS > PC as on Windows. They are optional parts ([how to add them](docs/linux-upscaling.md)).
+- Linux: DLSS upscaling for NVIDIA RTX cards, also an optional part. It has not been run on an
+  NVIDIA card yet; if its start ends the game twice, the game leaves it out.
 - Linux: frame generation reads the camera's vertical jitter the right way up.
 - With the earlier renderer, the character, gates and other movable objects no longer disappear for
   a single frame, which looked like flickering.
