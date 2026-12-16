@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the optional MIT FSR3 Vulkan backend and Regaliant's bridges (frame generation, FSR 3.1 and FSR 4 upscaling) from pinned source."""
+"""Build the optional MIT FSR3 Vulkan backend and Regaliant's bridges (frame generation; FSR 3.1, FSR 4 and XeSS upscaling) from pinned source."""
 import argparse
 import ctypes
 import hashlib
@@ -18,7 +18,7 @@ URL=f'https://codeload.github.com/ychwch/FidelityFX-SDK-Linux/tar.gz/{PIN}'
 
 def adapter_digest(repo):
     h=hashlib.sha256()
-    for name in ('framegen_bridge.cpp','framegen_motion.hpp','framegen_motion.comp','framegen_half.comp','upscale_bridge.cpp','upscale_fsr4_bridge.cpp','upscale_common.hpp','upscale_winlib.hpp','upscale_prepare.comp'):
+    for name in ('framegen_bridge.cpp','framegen_motion.hpp','framegen_motion.comp','framegen_half.comp','upscale_bridge.cpp','upscale_fsr4_bridge.cpp','upscale_xess_bridge.cpp','upscale_common.hpp','upscale_winlib.hpp','upscale_wincpp.hpp','upscale_prepare.comp'):
         h.update((repo/'crates/runtime/src/platform/linux'/name).read_bytes())
     return h.hexdigest()
 
@@ -92,10 +92,10 @@ def main():
             with (root/f'{symbol}-build.log').open('w') as log:
                 code=linux_guard.run(['timeout','120s',*cmd],root/f'{symbol}-build',env=env,stdout=log,stderr=log)
             if code: raise ValueError(f'{name} adapter compile failed; see {symbol}-build.log')
-        for source_name,library,check,abi in (('framegen_bridge','libregaliant_fsrfg.so','regaliant_fsrfg_abi',3),('upscale_bridge','libregaliant_fsr.so','regaliant_up_abi',1),('upscale_fsr4_bridge','libregaliant_fsr4.so','regaliant_up_abi',1)):
+        for source_name,library,check,abi in (('framegen_bridge','libregaliant_fsrfg.so','regaliant_fsrfg_abi',3),('upscale_bridge','libregaliant_fsr.so','regaliant_up_abi',1),('upscale_fsr4_bridge','libregaliant_fsr4.so','regaliant_up_abi',1),('upscale_xess_bridge','libregaliant_xess.so','regaliant_up_abi',1)):
             made=out/(library+'.tmp')
-            # (FSR 4's needs no SDK: it hosts AMD's own library, which is not built here.)
-            links=['-ldl'] if source_name=='upscale_fsr4_bridge' else ['-L'+str(out),'-lffx_backend_vk_x64']
+            # (These two need no SDK: they host AMD's and Intel's own libraries, which are not built here.)
+            links=['-ldl'] if source_name in ('upscale_fsr4_bridge','upscale_xess_bridge') else ['-L'+str(out),'-lffx_backend_vk_x64']
             cmd=['c++','-std=c++20','-O2','-fPIC','-shared','-Wl,-z,defs','-I'+str(source/'sdk/include'),'-I'+str(root),str(adapters/f'{source_name}.cpp'),*links,'-lvulkan','-Wl,-rpath,$ORIGIN','-o',str(made)]
             log_name='bridge-build' if source_name=='framegen_bridge' else f'{source_name}-build'
             with (root/f'{log_name}.log').open('w') as log:
@@ -108,6 +108,6 @@ def main():
         (out/'fsr-framegen-adapter.sha256').write_text(adapter_digest(repo)+'\n')
     shutil.copy2(source/'docs/license.md',out/'fsr-framegen-LICENSE.md')
     (out/'fsr-framegen-source.txt').write_text(f'{URL}\nsha256 {SHA256}\nNative build; worker cap patch only. No downloaded binary used.\n')
-    print(*(out/name for name in ('libregaliant_fsrfg.so','libregaliant_fsr.so','libregaliant_fsr4.so')),sep='\n')
+    print(*(out/name for name in ('libregaliant_fsrfg.so','libregaliant_fsr.so','libregaliant_fsr4.so','libregaliant_xess.so')),sep='\n')
 
 if __name__=='__main__': main()

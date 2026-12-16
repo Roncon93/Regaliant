@@ -31,7 +31,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -372,11 +372,16 @@ inline std::vector<Entry>& entries() {
         VK_ONE(vkMapMemory) VK_ONE(vkMergePipelineCaches) VK_ONE(vkResetCommandPool) VK_ONE(vkResetDescriptorPool) VK_ONE(vkResetFences)
         VK_ONE(vkResetQueryPool) VK_ONE(vkSetDebugUtilsObjectNameEXT) VK_ONE(vkSignalSemaphore) VK_ONE(vkTrimCommandPool) VK_ONE(vkUnmapMemory)
         VK_ONE(vkUpdateDescriptorSets) VK_ONE(vkUpdateDescriptorSetWithTemplate) VK_ONE(vkWaitForFences) VK_ONE(vkWaitSemaphores)
+        VK_ONE(vkResetCommandBuffer) VK_ONE(vkCmdDispatchBase) VK_ONE(vkGetDeviceQueue2) VK_ONE(vkGetDescriptorSetLayoutSupport)
+        VK_ONE(vkGetEventStatus) VK_ONE(vkSetEvent) VK_ONE(vkResetEvent) VK_ONE(vkCmdSetEvent) VK_ONE(vkCmdResetEvent) VK_ONE(vkCmdWaitEvents)
+        VK_ONE(vkCmdPushDescriptorSetWithTemplateKHR) VK_ONE(vkCmdCopyBuffer2) VK_ONE(vkCmdCopyImage2) VK_ONE(vkCmdCopyBufferToImage2) VK_ONE(vkCmdCopyImageToBuffer2)
         // (The instance's.)
         VK_ONE(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) VK_ONE(vkGetPhysicalDeviceFeatures) VK_ONE(vkGetPhysicalDeviceFeatures2)
         VK_ONE(vkGetPhysicalDeviceFormatProperties) VK_ONE(vkGetPhysicalDeviceFormatProperties2) VK_ONE(vkGetPhysicalDeviceImageFormatProperties)
         VK_ONE(vkGetPhysicalDeviceMemoryProperties) VK_ONE(vkGetPhysicalDeviceMemoryProperties2) VK_ONE(vkGetPhysicalDeviceProperties)
         VK_ONE(vkGetPhysicalDeviceProperties2) VK_ONE(vkGetPhysicalDeviceQueueFamilyProperties) VK_ONE(vkGetPhysicalDeviceQueueFamilyProperties2)
+        VK_ONE(vkGetPhysicalDeviceImageFormatProperties2) VK_ONE(vkGetPhysicalDeviceToolProperties) VK_ONE(vkEnumeratePhysicalDevices)
+        VK_ONE(vkEnumerateInstanceVersion) VK_ONE(vkEnumerateInstanceExtensionProperties) VK_ONE(vkEnumerateInstanceLayerProperties)
     };
     return e;
 }
@@ -384,7 +389,7 @@ inline std::vector<Entry>& entries() {
 inline VkInstance instance{};
 inline VkDevice device{};
 /// The device extensions a library may use, of those the card has: the game's device has them on
-/// (platform/linux/upscale.rs), or they are Vulkan 1.3's own by now.
+/// (platform/linux/upscale.rs), or they are Vulkan 1.3's own by now. (None named: all it has.)
 inline std::vector<std::string_view> extensions;
 
 inline WIN VkResult device_extensions(VkPhysicalDevice p,const char* layer,uint32_t* count,VkExtensionProperties* out) {
@@ -392,22 +397,51 @@ inline WIN VkResult device_extensions(VkPhysicalDevice p,const char* layer,uint3
     if (VkResult e=vkEnumerateDeviceExtensionProperties(p,layer,&n,nullptr)) return e;
     std::vector<VkExtensionProperties> all(n),on;
     if (VkResult e=vkEnumerateDeviceExtensionProperties(p,layer,&n,all.data());e<0) return e;
-    for (auto& x : all) if (std::find(extensions.begin(),extensions.end(),x.extensionName)!=extensions.end()) on.push_back(x);
+    for (auto& x : all) if (extensions.empty() || std::find(extensions.begin(),extensions.end(),x.extensionName)!=extensions.end()) on.push_back(x);
     if (!out) { *count=uint32_t(on.size());return VK_SUCCESS; }
     const uint32_t k=std::min(*count,uint32_t(on.size()));
     std::copy_n(on.begin(),k,out);*count=k;
     return k<on.size()?VK_INCOMPLETE:VK_SUCCESS;
 }
+/// The game's way to give its queue work (under its lock: a queue takes one caller at a time).
+inline VkResult(*submit)(VkQueue,uint32_t,const VkSubmitInfo*,VkFence)=vkQueueSubmit;
+inline WIN VkResult queue_submit(VkQueue q,uint32_t n,const VkSubmitInfo* s,VkFence f) { return submit(q,n,s,f); }
+/// The queue empty: a fence behind all it has, waited for without the lock.
+inline WIN VkResult queue_wait(VkQueue q) {
+    const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};VkFence fence{};
+    VkResult e=vkCreateFence(device,&info,nullptr,&fence);if (e) return e;
+    e=submit(q,0,nullptr,fence);
+    if (!e) e=vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX);
+    vkDestroyFence(device,fence,nullptr);
+    return e;
+}
+/// A function that says what was missing once it is called.
+inline void* missing_stub(const char* name) {
+    static uint8_t* page=nullptr;static size_t used=0;
+    if (!page || used+32>65536) {
+        void* m=mmap(nullptr,65536,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        if (m==MAP_FAILED) return nullptr;
+        page=static_cast<uint8_t*>(m);used=0;
+    }
+    uint8_t* p=page+used;used+=32;
+    const char* kept=strdup(name);void* to=reinterpret_cast<void*>(missing);
+    // mov rcx, its name; mov rax, missing; jmp rax
+    p[0]=0x48;p[1]=0xb9;std::memcpy(p+2,&kept,8);p[10]=0x48;p[11]=0xb8;std::memcpy(p+12,&to,8);p[20]=0xff;p[21]=0xe0;
+    return p;
+}
 void* vulkan(std::string_view name);
 inline WIN void* proc(void*,const char* name) { return vulkan(name); }
-/// The library's entry for a Vulkan function (none: the driver has not got it, or it is not
-/// offered, which is said once).
+/// The library's entry for a Vulkan function (none: the driver has not got it).
 inline void* vulkan(std::string_view name) {
     if (name=="vkGetDeviceProcAddr" || name=="vkGetInstanceProcAddr") return reinterpret_cast<void*>(proc);
     if (name=="vkEnumerateDeviceExtensionProperties") return reinterpret_cast<void*>(device_extensions);
+    if (name=="vkQueueSubmit") return reinterpret_cast<void*>(queue_submit);
+    if (name=="vkQueueWaitIdle") return reinterpret_cast<void*>(queue_wait);
     static std::mutex lock;std::lock_guard g(lock);
     const auto real=[](const std::string& n) {
-        return n.starts_with("vkGetPhysicalDevice")?reinterpret_cast<void*>(vkGetInstanceProcAddr(instance,n.c_str())):reinterpret_cast<void*>(vkGetDeviceProcAddr(device,n.c_str()));
+        if (n.starts_with("vkEnumerateInstance")) return reinterpret_cast<void*>(vkGetInstanceProcAddr(nullptr,n.c_str()));
+        if (n.starts_with("vkGetPhysicalDevice") || n.starts_with("vkEnumerate")) return reinterpret_cast<void*>(vkGetInstanceProcAddr(instance,n.c_str()));
+        return device?reinterpret_cast<void*>(vkGetDeviceProcAddr(device,n.c_str())):nullptr;
     };
     // (A name of an extension that became Vulkan's own answers by its own name too.)
     const std::string_view core=name.ends_with("KHR") || name.ends_with("EXT")?name.substr(0,name.size()-3):name;
@@ -415,15 +449,20 @@ inline void* vulkan(std::string_view name) {
         if (!*e.real) *e.real=real(std::string(n));
         if (*e.real) return e.windows;
     }
-    static std::unordered_set<std::string> said;
-    if (said.emplace(name).second && real(std::string(name))) note("Vulkan's "+std::string(name)+" asked for (not offered)");
-    return nullptr;
+    // One the driver has and no library here has used: said, and the call ended, when it is called.
+    static std::unordered_map<std::string,void*> stubs;
+    if (!real(std::string(name))) return nullptr;
+    void*& stub=stubs[std::string(name)];
+    if (!stub) stub=missing_stub(strdup(std::string(name).c_str()));
+    return stub;
 }
 
 // ---------------------------------------------------------------------------
 // The library.
 
 struct Import { const char* name;void* to; };
+/// A library's answers of its own, looked at first (upscale_wincpp.hpp).
+inline const std::vector<Import>* more=nullptr;
 inline const std::vector<Import>& offered() {
 #define TO(n,f) {n,reinterpret_cast<void*>(f)}
     static const std::vector<Import> t={
@@ -537,22 +576,9 @@ struct Module {
     void* find(std::string_view name) const { for (auto& [n,r] : exports) if (n==name) return base+r;return nullptr; }
 
     static void* answer(const char* name) {
+        if (more) for (auto& i : *more) if (!std::strcmp(i.name,name)) return i.to;
         for (auto& i : offered()) if (!std::strcmp(i.name,name)) return i.to;
         return missing_stub(name);
-    }
-    /// A function that says what was missing once it is called.
-    static void* missing_stub(const char* name) {
-        static uint8_t* page=nullptr;static size_t used=0;
-        if (!page || used+32>65536) {
-            void* m=mmap(nullptr,65536,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-            if (m==MAP_FAILED) return nullptr;
-            page=static_cast<uint8_t*>(m);used=0;
-        }
-        uint8_t* p=page+used;used+=32;
-        const char* kept=strdup(name);void* to=reinterpret_cast<void*>(missing);
-        // mov rcx, its name; mov rax, missing; jmp rax
-        p[0]=0x48;p[1]=0xb9;std::memcpy(p+2,&kept,8);p[10]=0x48;p[11]=0xb8;std::memcpy(p+12,&to,8);p[20]=0xff;p[21]=0xe0;
-        return p;
     }
 };
 /// The libraries' per-thread storage, on a thread's first call into one.
