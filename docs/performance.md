@@ -67,69 +67,88 @@ the two: only Low's Detail Distance (Short) leaves out the shadows of far torche
 each other, so the resolution matters more than the choice between them. At 3840x2160 the graphics
 card is the limit at every preset.
 
-**Upscaling.** In the table above the game draws at the given resolution (Render Scale 50%, 67% or
-100% of the 4K screen) and scales the picture up itself. An upscaler builds a real 4K picture from
-the same resolution instead. On Linux there are FSR 3.1, FSR 4 (AMD RX 9000 cards) and XeSS, as
-[optional parts](linux-upscaling.md), and DLSS, not yet tested on an NVIDIA card. With the Low preset on the 4K
-screen, one walk each:
+**No frame limit.** The same walks with the frame rate limit set to uncapped:
 
-| Upscaler | Upscaling | Resolution inside | Valley: average | Valley: 1% low | Nexus: average | Nexus: 1% low |
-|---|---|---|---|---|---|---|
-| FSR 3.1 | Quality | 2560x1440 | 47.6 | 39.8 | 47.0 | 36.7 |
-| FSR 3.1 | Performance | 1920x1080 | 56.9 | 45.5 | 57.4 | 43.6 |
-| FSR 3.1 | Ultra Performance | 1280x720 | **59.9** | 55.0 | **59.7** | 50.7 |
-| FSR 4 | Quality | 2560x1440 | 43.8 | 36.8 | 43.1 | 34.2 |
-| FSR 4 | Performance | 1920x1080 | 51.2 | 41.0 | 50.7 | 39.7 |
-| FSR 4 | Ultra Performance | 1280x720 | 56.7 | 45.3 | 58.0 | 44.7 |
-| XeSS | Quality | 2560x1440 | 43.9 | 36.2 | 43.0 | 34.6 |
-| XeSS | Performance | 1920x1080 | 51.0 | 42.7 | 52.0 | 41.6 |
-| XeSS | Ultra Performance | 1280x720 | 57.9 | 46.5 | 58.9 | 46.6 |
+| Preset | Resolution | Valley: average | Valley: 1% low | Nexus: average | Nexus: 1% low |
+|---|---|---|---|---|---|
+| Low | 1920x1080 | **71.4** | 53.5 | **71.4** | 53.4 |
+| Low | 2560x1440 | 58.5 | 45.9 | 56.5 | 43.4 |
+| Low | 3840x2160 | 37.2 | 31.0 | 35.6 | 29.6 |
+| Medium | 1920x1080 | 62.5 | 43.1 | 50.8 | 33.2 |
+| Medium | 2560x1440 | 52.4 | 38.9 | 45.7 | 31.6 |
+| Medium | 3840x2160 | 34.5 | 26.6 | 31.1 | 25.0 |
+| High | 1920x1080 | 59.2 | 40.4 | 52.5 | 35.1 |
+| High | 2560x1440 | 50.0 | 36.7 | 45.0 | 31.2 |
+| High | 3840x2160 | 33.6 | 26.3 | 31.1 | 24.7 |
+| Ultra | 1920x1080 | 60.2 | 40.4 | 50.5 | 33.0 |
+| Ultra | 2560x1440 | 49.8 | 35.8 | 45.2 | 31.6 |
+| Ultra | 3840x2160 | 33.6 | 26.2 | 30.8 | 24.2 |
 
-- Against full 3840x2160 (37 fps in the valley), Quality is 7 to 12 fps faster, and with FSR 3.1
-  (the one compared) the standing picture looks nearly the same.
-- Against 1920x1080 without an upscaler, Performance is clearly sharper at 4K and 3 to 9 fps slower:
-  the upscaler takes about 1.7 ms (FSR 3.1) or 3.5 ms (FSR 4, XeSS) of each frame, and the game's
-  last steps are drawn at 4K too.
-- FSR 4 and XeSS draw thin lines and edges more smoothly than FSR 3.1.
+The limit mostly holds back Low at 1920x1080. At 2560x1440 and 3840x2160 the graphics card is the
+limit, so turning the frame limit off changes almost nothing. In most of these valley walks the
+character dies near the end. Where the two walks of a setting differed in that, their averages were
+within 2 frames a second.
+
+**Upscaling.** An upscaler draws the game at a lower resolution and builds a 4K picture from several
+frames. It is there to make 4K faster, so it is compared with the game drawn at full 4K. On Linux there
+are FSR 3.1, FSR 4 (AMD RX 9000 cards) and XeSS, as [optional parts](linux-upscaling.md), and DLSS,
+not yet tested on an NVIDIA card. With the Low preset on the 4K screen and no frame limit:
+
+| Setting | Resolution inside | Valley: average | Valley: 1% low | Faster than 4K | Nexus: average | Nexus: 1% low | Faster than 4K |
+|---|---|---|---|---|---|---|---|
+| **Full 4K, no upscaler** | 3840x2160 | **37.0** | 30.4 | | **34.8** | 28.5 | |
+| FSR 3.1 Quality | 2560x1440 | 47.0 | 39.5 | +27% | 46.4 | 36.5 | +34% |
+| FSR 3.1 Performance | 1920x1080 | 57.6 | 44.8 | +56% | 57.5 | 42.6 | +65% |
+| FSR 3.1 Ultra Performance | 1280x720 | 66.9 | 49.4 | +81% | 68.8 | 49.1 | +98% |
+| FSR 4 Quality | 2560x1440 | 43.2 | 35.5 | +17% | 42.6 | 33.7 | +23% |
+| FSR 4 Performance | 1920x1080 | 50.8 | 40.4 | +37% | 50.7 | 39.8 | +46% |
+| FSR 4 Ultra Performance | 1280x720 | 56.6 | 44.3 | +53% | 58.6 | 44.6 | +69% |
+| XeSS Quality | 2560x1440 | 43.2 | 35.5 | +17% | 42.5 | 34.8 | +22% |
+| XeSS Performance | 1920x1080 | 51.5 | 41.0 | +39% | 51.5 | 41.2 | +48% |
+| XeSS Ultra Performance | 1280x720 | 59.2 | 46.0 | +60% | 60.8 | 45.2 | +75% |
+
+- Every upscaler is faster than full 4K: Quality by 17 to 34%, Performance by 37 to 65%, and Ultra
+  Performance by 53 to 98%.
+- FSR 3.1 at Performance comes close to 60 with a 4K picture. With FSR 3.1 at Quality the standing
+  picture looks nearly the same as full 4K.
+- FSR 4 and XeSS draw thin lines and edges more smoothly than FSR 3.1, and take more of the
+  graphics card's time: about 3.5 ms a frame against 1.7 ms.
+- Drawing at 1920x1080 with no upscaler is faster still (71 frames a second), because the game then
+  only stretches the picture to the 4K screen. The upscalers' picture is clearly sharper.
 - With frame generation as well, FSR 3.1 at Performance shows about 97 frames a second (the game at
-  49), and at Ultra Performance about 114 (the game at 57).
+  49), and at Ultra Performance about 114 (the game at 57), with the 60 fps limit on.
 
 **Frame generation.** It adds a made-up frame between each two real ones, so motion looks smoother.
 On Linux it uses AMD's FSR 3. At Low and 1920x1080 the TV shows about 116 frames a second, and the
-game itself still runs at 58. It needs a screen faster than 60 Hz: on a 60 Hz screen a game at
+game itself runs at 59. The TV's 120 Hz is the ceiling there: every second frame is a made-up one,
+so the game cannot go above 60. It needs a screen faster than 60 Hz: on a 60 Hz screen a game at
 60 fps leaves no room for more frames.
 
 - It works best where the game already runs near 60 fps: it takes about a fifth more of the
   graphics card's time and about 1 GB of its memory.
-- At 2560x1440 it is a trade: at Low the TV shows about 94 frames a second instead of 57, but the
+- At 2560x1440 it is a trade: at Low the TV shows about 95 frames a second instead of 57, but the
   game's own rate falls from 57 to 47, so it responds a little more slowly.
 - Leave it off at 3840x2160. The graphics card has no time or memory to spare there, so the game's
-  own rate falls, and in two of five walks through the valley the game froze once for over two
+  own rate falls, and in two of six walks through the valley the game froze once for over two
   seconds.
 - The picture is shown a little later (about a hundredth of a second), since a made-up frame needs
   the real one after it.
 - When the camera swings very fast right behind the character, edges can smear for a moment.
 
+With no frame limit and no upscaler; one walk each with frame generation:
+
 | Preset | Resolution | Frame generation | Valley: game's own frames | Valley: frames shown | Nexus: game's own frames | Nexus: frames shown |
 |---|---|---|---|---|---|---|
-| Low | 1920x1080 | Off | 60.0 | 60.0 | 59.9 | 59.9 |
-| Low | 1920x1080 | FSR3 2x | 57.9 | 115.8 | 58.3 | 116.7 |
-| Low | 2560x1440 | Off | 57.2 | 57.2 | 56.3 | 56.3 |
-| Low | 2560x1440 | FSR3 2x | 47.6 | 95.3 | 46.6 | 92.7 |
-| Low | 3840x2160 | Off | 37.1 | 37.1 | 35.4 | 35.4 |
-| Low | 3840x2160 | FSR3 2x | 27.7 | 55.1 | 28.7 | 56.4 |
-| High | 1920x1080 | Off | 56.6 | 56.7 | 50.5 | 50.5 |
-| High | 1920x1080 | FSR3 2x | 50.6 | 101.3 | 45.2 | 90.6 |
-| High | 2560x1440 | Off | 50.1 | 50.1 | 44.9 | 44.8 |
-| High | 2560x1440 | FSR3 2x | 42.9 | 85.6 | 38.8 | 77.5 |
-
-**No frame limit.** With the frame rate limit set to uncapped:
-
-| Preset | Resolution | Valley: average | Valley: 1% low | Nexus: average | Nexus: 1% low |
-|---|---|---|---|---|---|
-| Low | 1920x1080 | 72.2 | 52.0 | 71.7 | 52.0 |
-| Low | 2560x1440 | 58.1 | 46.0 | 56.7 | 43.2 |
-| High | 1920x1080 | 58.7 | 39.7 | 50.8 | 33.8 |
+| Low | 1920x1080 | Off | 71.4 | 71.4 | 71.4 | 71.4 |
+| Low | 1920x1080 | FSR3 2x | 58.8 | 115.3 | 59.1 | 116.5 |
+| Low | 2560x1440 | Off | 58.5 | 58.5 | 56.5 | 56.5 |
+| Low | 2560x1440 | FSR3 2x | 48.3 | 96.5 | 46.6 | 92.7 |
+| Low | 3840x2160 | Off | 37.2 | 37.2 | 35.6 | 35.6 |
+| Low | 3840x2160 | FSR3 2x | 30.5 | 61.0 | 27.8 | 55.2 |
+| High | 1920x1080 | Off | 59.2 | 59.2 | 52.5 | 52.5 |
+| High | 1920x1080 | FSR3 2x | 49.3 | 98.5 | 44.8 | 89.7 |
+| High | 2560x1440 | Off | 50.0 | 50.0 | 45.0 | 45.0 |
+| High | 2560x1440 | FSR3 2x | 41.7 | 83.3 | 38.8 | 77.5 |
 
 ## Why it was slow
 

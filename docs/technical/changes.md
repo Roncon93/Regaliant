@@ -231,7 +231,8 @@ test PC, valley walk, Low, 4K screen, 1920x1080 inside:
 
 | | Upscaler's GPU time | Whole frame's GPU time | Average fps |
 |---|---|---|---|
-| The title's TAA, shown at 1920x1080 scaled up | | 13.0 ms | 60.0 |
+| The title's TAA at 3840x2160, no upscaler | | 25.9 ms | 37.0 |
+| The title's TAA, shown at 1920x1080 scaled up | | 13.0 ms | 60.0 (the limit) |
 | FSR 3.1 | 1.7 ms | 15.8 ms | 56.9 |
 | FSR 4 | 3.6 ms | 18.1 ms | 51.2 |
 | XeSS | 3.5 ms | 17.9 ms | 51.0 |
