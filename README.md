@@ -63,7 +63,7 @@ Frame rates on that PC, in frames per second with the 60 fps limit on. The 1% lo
 | Ultra | 2560x1440 | 50.0 | 36.9 | 44.2 | 30.9 |
 | Ultra | 3840x2160 | 33.1 | 26.2 | 30.4 | 24.6 |
 
-In this table the picture is scaled up to the 4K screen by the game itself. [FSR 3.1, FSR 4 and XeSS upscaling](docs/linux-upscaling.md) make a sharper 4K picture from the same resolutions and cost some speed: with the Low preset and 1920x1080 inside, about 57 fps with FSR 3.1 and 51 with FSR 4 or XeSS. DLSS on Linux is there to try, but nobody has run it on an NVIDIA card yet. With frame generation on, Low at 1920x1080 shows about 116 frames a second on the 120 Hz screen, with the game itself at 58. At 2560x1440 it shows about 94, with the game at 47; leave it off at 3840x2160. [Performance](docs/performance.md#frame-rates-at-different-settings) has those results and the ones without the frame limit.
+In this table the picture is scaled up to the 4K screen by the game itself. [FSR 3.1, FSR 4 and XeSS upscaling](docs/linux-upscaling.md) make a 4K picture much faster than drawing it at full 4K: with the Low preset and the upscaler at Performance, about 57 fps with FSR 3.1 and 51 with FSR 4 or XeSS, against 35 to 37 at full 4K. DLSS on Linux is there to try, but nobody has run it on an NVIDIA card yet. With frame generation on, Low at 1920x1080 shows about 116 frames a second on the 120 Hz screen, with the game itself at 58. At 2560x1440 it shows about 94, with the game at 47; leave it off at 3840x2160. [Performance](docs/performance.md#frame-rates-at-different-settings) has those results and the ones without the frame limit.
 
 The Features, Performance and Known issues sections below describe the Windows build. Not everything there applies to Linux yet.
 
