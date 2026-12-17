@@ -77,9 +77,12 @@ The Linux figure is five walks of this release's own Linux build (15 December), 
 the pending clears ([changes](changes.md#fixes-found-along-the-way)). The same build before that fix
 did 60.0 / 58.5 the day before, and so did the same work before the port's 0.2.0 was merged.
 [Frame rates at different settings](../performance.md#frame-rates-at-different-settings) has the
-other presets, resolutions, frame generation and no limit: two walks each in two places, in two
-rounds of all 36 combinations, with the shaders made in a walk before them. `DS_RELAY_WALK=1` with
-the presets' settings, Render Scale 50, 67 and 100% of a 4K screen; frames shown are the presents.
+other presets, resolutions, upscalers, frame generation and no limit: two walks each in two places,
+in two rounds, with the shaders made in a walk before them (frame generation without the limit: one
+walk each). `DS_RELAY_WALK=1` with the presets' settings, Render Scale 50, 67 and 100% of a 4K
+screen; frames shown are the presents. Full 4K in the upscaler table uses the title's own TAA, the
+step an upscaler replaces; the preset tables have Anti-Aliasing off. Six walks without the limit in
+which another process was busy were run again and left out.
 
 The Windows figures are three walks of the 8 December test build, before Detail Distance Short
 existed and before 0.2.0. This release carries the same Windows defaults for the earlier renderer
