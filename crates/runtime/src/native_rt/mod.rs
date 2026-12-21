@@ -20,6 +20,8 @@ pub mod compare;
 pub mod draws;
 pub mod exec;
 pub mod images;
+// (Linux pins pages without writing them: a pass-through there.)
+#[cfg_attr(target_os = "linux", path = "../platform/linux/importgate.rs")]
 pub mod importgate;
 pub mod imports;
 pub mod livecheck;

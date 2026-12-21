@@ -53,6 +53,14 @@ pub fn thread_times() -> HashMap<u32, (u64, u64, u64)> {
     out
 }
 
+/// This process's page faults that read the disk since its start (as Windows' hard faults:
+/// /proc/self/stat's majflt, field 12). For the memory line only.
+pub fn hard_faults() -> Option<u32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(9)?.parse::<u64>().ok().map(|n| n as u32)
+}
+
 /// Scheduled CPU time of this thread, for sampled driver-call diagnostics.
 pub fn own_ns() -> u64 {
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };

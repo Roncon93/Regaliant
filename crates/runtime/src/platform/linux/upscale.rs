@@ -55,6 +55,8 @@ pub fn pin_taa(_why: &'static str) {}
 pub fn note_sl_present() {}
 pub fn offered(_name: &str) -> bool { false }
 pub fn choices() -> Vec<(String, String)> { Vec::new() }
+/// A Windows file's version resource (the native renderer's log line): none read on Linux.
+pub fn file_version(_path: &std::path::Path) -> Option<String> { None }
 pub fn render_scale() -> f32 { 1.0 }
 pub fn mip_bias() -> f32 { 0.0 }
 pub fn mip_bias16() -> i32 { 0 }

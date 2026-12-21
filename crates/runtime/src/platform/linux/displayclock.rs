@@ -21,6 +21,11 @@ pub fn lock() -> Option<Snap> {
 pub fn forced_refreshes() -> Option<u32> {
     None
 }
+/// Windows' mix of two whole refresh counts a frame on fast fixed-refresh screens (0.2.1, GitHub
+/// issue 60): Linux paces by its own vblank clock, so a whole number always.
+pub fn mixed_refreshes(_display_hz: f64, _limit_fps: f64) -> Option<f64> {
+    None
+}
 pub fn vrr_seen() -> bool {
     false
 }
